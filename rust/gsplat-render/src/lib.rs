@@ -233,14 +233,30 @@ impl Renderer {
             .collect();
 
         let view_m = camera.view;
-        let mut depth: Vec<f32> = gaussians
-            .positions
-            .iter()
-            .map(|p| (view_m * p.extend(1.0)).z)
-            .collect();
-        let mut sort_idx: Vec<u32> = (0..count as u32).collect();
-        sort_idx.sort_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
-        depth.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut sort_idx: Vec<u32> = {
+            use rayon::prelude::*;
+            let depth: Vec<f32> = gaussians
+                .positions
+                .par_iter()
+                .map(|p| (view_m * p.extend(1.0)).z)
+                .collect();
+            let mut idx: Vec<u32> = (0..count as u32).collect();
+            idx.par_sort_unstable_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
+            idx
+        };
+        #[cfg(target_arch = "wasm32")]
+        let mut sort_idx: Vec<u32> = {
+            let depth: Vec<f32> = gaussians
+                .positions
+                .iter()
+                .map(|p| (view_m * p.extend(1.0)).z)
+                .collect();
+            let mut idx: Vec<u32> = (0..count as u32).collect();
+            idx.sort_unstable_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
+            idx
+        };
+        sort_idx.shrink_to_fit();
 
         let camera_ubo = SplatsCameraUbo::from((
             camera,
