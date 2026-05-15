@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use gsplat_io::read_scene;
-use gsplat_render::{create_default_device, Bbox, Camera, Renderer, SplatsResources};
+use gsplat_render::{Bbox, Camera, Renderer, SplatsResources};
 use gsplat_types::Gaussians;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -94,9 +94,23 @@ impl ApplicationHandler for App {
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
         });
         let surface = instance.create_surface(window.clone()).unwrap();
-        let (device, queue) = create_default_device(Some(&surface));
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+        }))
+        .unwrap();
         let size = window.inner_size();
-        let surface_caps = surface.get_capabilities(&adapter_from_device(&device));
+        let surface_caps = surface.get_capabilities(&adapter);
         let format = surface_caps
             .formats
             .iter()
@@ -219,24 +233,6 @@ impl ApplicationHandler for App {
             _unhandled => {}
         }
     }
-}
-
-fn adapter_from_device(_device: &wgpu::Device) -> wgpu::Adapter {
-    // wgpu doesn't expose Adapter from Device cleanly; we re-derive it through the instance
-    // by requesting a compatible adapter again. Acceptable: called once in resumed().
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        flags: wgpu::InstanceFlags::empty(),
-        backend_options: wgpu::BackendOptions::default(),
-        display: None,
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-    });
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .unwrap()
 }
 
 fn main() {
