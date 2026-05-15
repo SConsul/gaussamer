@@ -29,6 +29,7 @@ gsplat-profiler = { path = "gsplat-profiler", version = "0.1.0" }
 gsplat-render = { path = "gsplat-render", version = "0.1.0" }
 gsplat-types = { path = "gsplat-types", version = "0.1.0" }
 hdrhistogram = "7"
+memmap2 = "0.9"
 memory-stats = "1"
 ply-rs = "0.1"
 thiserror = "1"
