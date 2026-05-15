@@ -13,11 +13,12 @@ authors = ["Sarthak <sarthak@maticrobots.com>"]
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SConsul/gsplat_rs"
-rust-version = "1.84"
+rust-version = "1.88"
 version = "0.1.0"
 
 [workspace.lints.clippy]
 missing_const_for_fn = "warn"
+new_without_default = "allow"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -27,8 +28,16 @@ gsplat-io = { path = "gsplat-io", version = "0.1.0" }
 gsplat-profiler = { path = "gsplat-profiler", version = "0.1.0" }
 gsplat-render = { path = "gsplat-render", version = "0.1.0" }
 gsplat-types = { path = "gsplat-types", version = "0.1.0" }
+hdrhistogram = "7"
+memmap2 = "0.9"
+memory-stats = "1"
+ply-rs = "0.1"
 thiserror = "1"
+tokio = { version = "1", default-features = false }
 tracing = "0.1"
+tracing-chrome = "0.7"
+tracing-subscriber = "0.3"
+wasm-bindgen-futures = "0.4"
 
 [profile.release]
 codegen-units = 1
