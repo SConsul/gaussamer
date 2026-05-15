@@ -11,41 +11,45 @@ pub use crate::camera::{Bbox, Camera};
 
 mod camera;
 
-const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 pub struct Renderer {
     centers_pipeline: wgpu::RenderPipeline,
     centers_uniform_layout: wgpu::BindGroupLayout,
     device: wgpu::Device,
+    output_format: wgpu::TextureFormat,
     queue: wgpu::Queue,
     splats_layout: wgpu::BindGroupLayout,
     splats_pipeline: wgpu::RenderPipeline,
 }
 
+pub struct SplatsResources {
+    count: u32,
+    gbuf: wgpu::Buffer,
+    sh_degree: u8,
+    sh_rest_buf: wgpu::Buffer,
+}
+
 impl Renderer {
     pub fn new() -> Self {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            flags: wgpu::InstanceFlags::empty(),
-            backend_options: wgpu::BackendOptions::default(),
-            display: None,
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: adapter.limits(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::default(),
-        }))
-        .unwrap();
+        let (device, queue) = create_default_device(None);
+        Self::from_device(device, queue, HEADLESS_FORMAT)
+    }
+
+    pub const fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub const fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn from_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        output_format: wgpu::TextureFormat,
+    ) -> Self {
+        let output_format_for_pipeline = output_format;
 
         let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/centers.wgsl"));
         let centers_uniform_layout =
@@ -95,7 +99,7 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: OUTPUT_FORMAT,
+                    format: output_format_for_pipeline,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -181,7 +185,7 @@ impl Renderer {
                 module: &splats_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: OUTPUT_FORMAT,
+                    format: output_format_for_pipeline,
                     blend: Some(wgpu::BlendState {
                         color: wgpu::BlendComponent {
                             src_factor: wgpu::BlendFactor::One,
@@ -206,22 +210,14 @@ impl Renderer {
             centers_pipeline,
             centers_uniform_layout,
             device,
+            output_format,
             queue,
             splats_layout,
             splats_pipeline,
         }
     }
 
-    pub fn render_splats(
-        &self,
-        gaussians: &Gaussians,
-        camera: &Camera,
-        width: u32,
-        height: u32,
-    ) -> Vec<u8> {
-        let texture = self.make_output_texture(width, height);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
+    pub fn build_splats_resources(&self, gaussians: &Gaussians) -> SplatsResources {
         let count = gaussians.count();
         let gpu_data: Vec<GaussianGpu> = (0..count)
             .map(|i| GaussianGpu {
@@ -231,45 +227,6 @@ impl Renderer {
                 scale_opacity: gaussians.scale[i].extend(gaussians.opacity[i]).into(),
             })
             .collect();
-
-        let view_m = camera.view;
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut sort_idx: Vec<u32> = {
-            use rayon::prelude::*;
-            let depth: Vec<f32> = gaussians
-                .positions
-                .par_iter()
-                .map(|p| (view_m * p.extend(1.0)).z)
-                .collect();
-            let mut idx: Vec<u32> = (0..count as u32).collect();
-            idx.par_sort_unstable_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
-            idx
-        };
-        #[cfg(target_arch = "wasm32")]
-        let mut sort_idx: Vec<u32> = {
-            let depth: Vec<f32> = gaussians
-                .positions
-                .iter()
-                .map(|p| (view_m * p.extend(1.0)).z)
-                .collect();
-            let mut idx: Vec<u32> = (0..count as u32).collect();
-            idx.sort_unstable_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
-            idx
-        };
-        sort_idx.shrink_to_fit();
-
-        let camera_ubo = SplatsCameraUbo::from((
-            camera,
-            [width as f32, height as f32],
-            gaussians.sh_degree.get(),
-        ));
-        let ubuf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("splats.ubo"),
-                contents: bytemuck::bytes_of(&camera_ubo),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
         let gbuf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -277,19 +234,70 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&gpu_data),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        let sh_rest_padded = pad_sh_rest_to_deg3(&gaussians.sh_rest, count, gaussians.sh_degree);
+        let sh_rest_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splats.sh_rest"),
+                contents: bytemuck::cast_slice(&sh_rest_padded),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        SplatsResources {
+            count: count as u32,
+            gbuf,
+            sh_degree: gaussians.sh_degree.get(),
+            sh_rest_buf,
+        }
+    }
+
+    pub fn render_splats_to_view(
+        &self,
+        view: &wgpu::TextureView,
+        resources: &SplatsResources,
+        positions: &[glam::Vec3],
+        camera: &Camera,
+        viewport: (u32, u32),
+    ) {
+        assert_eq!(positions.len() as u32, resources.count);
+        let (width, height) = viewport;
+
+        let view_m = camera.view;
+        #[cfg(not(target_arch = "wasm32"))]
+        let sort_idx: Vec<u32> = {
+            use rayon::prelude::*;
+            let depth: Vec<f32> = positions
+                .par_iter()
+                .map(|p| (view_m * p.extend(1.0)).z)
+                .collect();
+            let mut idx: Vec<u32> = (0..resources.count).collect();
+            idx.par_sort_unstable_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
+            idx
+        };
+        #[cfg(target_arch = "wasm32")]
+        let sort_idx: Vec<u32> = {
+            let depth: Vec<f32> = positions
+                .iter()
+                .map(|p| (view_m * p.extend(1.0)).z)
+                .collect();
+            let mut idx: Vec<u32> = (0..resources.count).collect();
+            idx.sort_unstable_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
+            idx
+        };
+
+        let camera_ubo =
+            SplatsCameraUbo::from((camera, [width as f32, height as f32], resources.sh_degree));
+        let ubuf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splats.ubo"),
+                contents: bytemuck::bytes_of(&camera_ubo),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
         let sbuf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("splats.sort"),
                 contents: bytemuck::cast_slice(&sort_idx),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let sh_rest_padded = pad_sh_rest_to_deg3(&gaussians.sh_rest, count, gaussians.sh_degree);
-        let shbuf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("splats.sh_rest"),
-                contents: bytemuck::cast_slice(&sh_rest_padded),
                 usage: wgpu::BufferUsages::STORAGE,
             });
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -302,7 +310,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: gbuf.as_entire_binding(),
+                    resource: resources.gbuf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -310,7 +318,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: shbuf.as_entire_binding(),
+                    resource: resources.sh_rest_buf.as_entire_binding(),
                 },
             ],
         });
@@ -322,7 +330,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("splats"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(BG),
@@ -337,9 +345,29 @@ impl Renderer {
             });
             pass.set_pipeline(&self.splats_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..6, 0..count as u32);
+            pass.draw(0..6, 0..resources.count);
         }
-        self.read_back(width, height, &texture, encoder)
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    pub fn render_splats(
+        &self,
+        gaussians: &Gaussians,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let resources = self.build_splats_resources(gaussians);
+        let texture = self.make_output_texture(width, height);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.render_splats_to_view(
+            &view,
+            &resources,
+            &gaussians.positions,
+            camera,
+            (width, height),
+        );
+        self.read_back_texture(width, height, &texture)
     }
 
     pub fn render_clear(&self, width: u32, height: u32, color: Color) -> Vec<u8> {
@@ -367,7 +395,8 @@ impl Renderer {
                 multiview_mask: None,
             });
         }
-        self.read_back(width, height, &texture, encoder)
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.read_back_texture(width, height, &texture)
     }
 
     pub fn render_centers(
@@ -430,7 +459,8 @@ impl Renderer {
             pass.set_vertex_buffer(0, vbuf.slice(..));
             pass.draw(0..gaussians.count() as u32, 0..1);
         }
-        self.read_back(width, height, &texture, encoder)
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.read_back_texture(width, height, &texture)
     }
 
     fn make_output_texture(&self, width: u32, height: u32) -> wgpu::Texture {
@@ -444,19 +474,16 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: OUTPUT_FORMAT,
+            format: self.output_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     }
 
-    fn read_back(
-        &self,
-        width: u32,
-        height: u32,
-        texture: &wgpu::Texture,
-        mut encoder: wgpu::CommandEncoder,
-    ) -> Vec<u8> {
+    fn read_back_texture(&self, width: u32, height: u32, texture: &wgpu::Texture) -> Vec<u8> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let row_unpadded = width as usize * 4;
         let row_padded = row_unpadded.next_multiple_of(256);
         let buffer_size = (row_padded * height as usize) as u64;
@@ -510,6 +537,33 @@ impl Renderer {
         buffer.unmap();
         out
     }
+}
+
+pub fn create_default_device(
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+) -> (wgpu::Device, wgpu::Queue) {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        flags: wgpu::InstanceFlags::empty(),
+        backend_options: wgpu::BackendOptions::default(),
+        display: None,
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface,
+        force_fallback_adapter: false,
+    }))
+    .unwrap();
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: adapter.limits(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+        experimental_features: wgpu::ExperimentalFeatures::default(),
+    }))
+    .unwrap()
 }
 
 const BG: Color = Color {

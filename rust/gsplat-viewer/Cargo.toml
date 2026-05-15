@@ -13,3 +13,12 @@ workspace = true
 [[bin]]
 name = "gsplat-viewer"
 path = "src/main.rs"
+
+[dependencies]
+glam.workspace = true
+gsplat-io.workspace = true
+gsplat-render.workspace = true
+gsplat-types.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+winit.workspace = true
