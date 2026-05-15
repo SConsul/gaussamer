@@ -209,6 +209,7 @@ impl Renderer {
         let gpu_data: Vec<GaussianGpu> = (0..count)
             .map(|i| GaussianGpu {
                 pos: gaussians.positions[i].extend(0.0).into(),
+                rot: gaussians.rotation[i],
                 sh_dc: gaussians.sh_dc[i].extend(0.0).into(),
                 scale_opacity: gaussians.scale[i].extend(gaussians.opacity[i]).into(),
             })
@@ -487,6 +488,7 @@ impl From<&Camera> for CameraUniform {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GaussianGpu {
     pos: [f32; 4],
+    rot: [f32; 4],
     sh_dc: [f32; 4],
     scale_opacity: [f32; 4],
 }
@@ -497,17 +499,23 @@ struct SplatsCameraUbo {
     view_proj: [[f32; 4]; 4],
     view: [[f32; 4]; 4],
     viewport: [f32; 2],
-    _pad: [f32; 2],
+    focal: [f32; 2],
 }
 
 impl From<(&Camera, [f32; 2])> for SplatsCameraUbo {
     fn from(input: (&Camera, [f32; 2])) -> Self {
         let (camera, viewport) = input;
+        // Inria-style perspective: focal_x = (viewport.x / 2) * proj[0][0], same for y.
+        let proj = camera.proj.to_cols_array_2d();
+        let focal = [
+            viewport[0] * 0.5 * proj[0][0],
+            viewport[1] * 0.5 * proj[1][1],
+        ];
         Self {
             view_proj: camera.view_proj().to_cols_array_2d(),
             view: camera.view.to_cols_array_2d(),
             viewport,
-            _pad: [0.0, 0.0],
+            focal,
         }
     }
 }
