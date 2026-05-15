@@ -28,7 +28,9 @@ gsplat-profiler = { path = "gsplat-profiler", version = "0.1.0" }
 gsplat-render = { path = "gsplat-render", version = "0.1.0" }
 gsplat-types = { path = "gsplat-types", version = "0.1.0" }
 thiserror = "1"
+tokio = { version = "1", default-features = false }
 tracing = "0.1"
+wasm-bindgen-futures = "0.4"
 
 [profile.release]
 codegen-units = 1
