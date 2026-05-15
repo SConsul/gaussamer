@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use gsplat_types::Gaussians;
 use wgpu::util::DeviceExt;
 
@@ -18,6 +18,8 @@ pub struct Renderer {
     centers_uniform_layout: wgpu::BindGroupLayout,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    splats_layout: wgpu::BindGroupLayout,
+    splats_pipeline: wgpu::RenderPipeline,
 }
 
 impl Renderer {
@@ -96,12 +98,198 @@ impl Renderer {
             multiview_mask: None,
         });
 
+        let splats_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/splats.wgsl"));
+        let splats_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("splats.bind_group_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let splats_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("splats.pipeline_layout"),
+                bind_group_layouts: &[Some(&splats_layout)],
+                immediate_size: 0,
+            });
+        let splats_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("splats"),
+            layout: Some(&splats_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &splats_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &splats_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: OUTPUT_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            cache: None,
+            multiview_mask: None,
+        });
+
         Self {
             centers_pipeline,
             centers_uniform_layout,
             device,
             queue,
+            splats_layout,
+            splats_pipeline,
         }
+    }
+
+    pub fn render_splats(
+        &self,
+        gaussians: &Gaussians,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let texture = self.make_output_texture(width, height);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let count = gaussians.count();
+        let gpu_data: Vec<GaussianGpu> = (0..count)
+            .map(|i| GaussianGpu {
+                pos: gaussians.positions[i].extend(0.0).into(),
+                sh_dc: gaussians.sh_dc[i].extend(0.0).into(),
+                scale_opacity: gaussians.scale[i].extend(gaussians.opacity[i]).into(),
+            })
+            .collect();
+
+        let view_m = camera.view;
+        let mut depth: Vec<f32> = gaussians
+            .positions
+            .iter()
+            .map(|p| (view_m * p.extend(1.0)).z)
+            .collect();
+        let mut sort_idx: Vec<u32> = (0..count as u32).collect();
+        sort_idx.sort_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
+        depth.clear();
+
+        let camera_ubo = SplatsCameraUbo::from((camera, [width as f32, height as f32]));
+        let ubuf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splats.ubo"),
+                contents: bytemuck::bytes_of(&camera_ubo),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let gbuf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splats.gaussians"),
+                contents: bytemuck::cast_slice(&gpu_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let sbuf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splats.sort"),
+                contents: bytemuck::cast_slice(&sort_idx),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("splats.bind_group"),
+            layout: &self.splats_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: sbuf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("splats"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(BG),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.splats_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..6, 0..count as u32);
+        }
+        self.read_back(width, height, &texture, encoder)
     }
 
     pub fn render_clear(&self, width: u32, height: u32, color: Color) -> Vec<u8> {
@@ -294,6 +482,40 @@ impl From<&Camera> for CameraUniform {
         }
     }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GaussianGpu {
+    pos: [f32; 4],
+    sh_dc: [f32; 4],
+    scale_opacity: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SplatsCameraUbo {
+    view_proj: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
+    viewport: [f32; 2],
+    _pad: [f32; 2],
+}
+
+impl From<(&Camera, [f32; 2])> for SplatsCameraUbo {
+    fn from(input: (&Camera, [f32; 2])) -> Self {
+        let (camera, viewport) = input;
+        Self {
+            view_proj: camera.view_proj().to_cols_array_2d(),
+            view: camera.view.to_cols_array_2d(),
+            viewport,
+            _pad: [0.0, 0.0],
+        }
+    }
+}
+
+const _: fn() = || {
+    const fn assert_pod<T: Pod>() {}
+    assert_pod::<Vec4>();
+};
 
 // Vec3 needs to be Pod for cast_slice on Vec<Vec3>; glam exposes this via its `bytemuck` feature.
 const _: fn() = || {
