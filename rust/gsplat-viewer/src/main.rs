@@ -248,14 +248,14 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x, position.y);
-                if state.drag {
-                    if let Some((px, py)) = state.last_mouse {
-                        let dx = (x - px) as f32;
-                        let dy = (y - py) as f32;
-                        state.orbit.yaw -= dx * 0.005;
-                        state.orbit.pitch += dy * 0.005;
-                        state.window.request_redraw();
-                    }
+                if state.drag
+                    && let Some((px, py)) = state.last_mouse
+                {
+                    let dx = (x - px) as f32;
+                    let dy = (y - py) as f32;
+                    state.orbit.yaw -= dx * 0.005;
+                    state.orbit.pitch += dy * 0.005;
+                    state.window.request_redraw();
                 }
                 state.last_mouse = Some((x, y));
             }

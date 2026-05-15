@@ -10,7 +10,7 @@ resolver = "2"
 
 [workspace.package]
 authors = ["Sarthak <sarthak@maticrobots.com>"]
-edition = "2021"
+edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SConsul/gsplat_rs"
 rust-version = "1.88"
