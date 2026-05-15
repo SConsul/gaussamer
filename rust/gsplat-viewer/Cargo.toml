@@ -15,8 +15,12 @@ name = "gsplat-viewer"
 path = "src/main.rs"
 
 [dependencies]
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
 glam.workspace = true
 gsplat-io.workspace = true
+gsplat-profiler.workspace = true
 gsplat-render.workspace = true
 gsplat-types.workspace = true
 pollster.workspace = true

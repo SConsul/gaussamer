@@ -23,6 +23,9 @@ new_without_default = "allow"
 [workspace.dependencies]
 anyhow = "1"
 bytemuck = { version = "1.18", features = ["derive"] }
+egui = "0.34"
+egui-wgpu = "0.34"
+egui-winit = "0.34"
 glam = { version = "0.29", features = ["bytemuck"] }
 gsplat-io = { path = "gsplat-io", version = "0.1.0" }
 gsplat-profiler = { path = "gsplat-profiler", version = "0.1.0" }
