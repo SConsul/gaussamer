@@ -43,10 +43,14 @@ impl Orbit {
             self.pitch.cos() * self.yaw.cos(),
         );
         let eye = self.target + dir * self.radius;
+        // Up = cross(dir, horizontal_side). At pitch=0 this gives +Y; rotates
+        // consistently through the poles so we can flip past ±π/2.
+        let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+        let up = dir.cross(side);
         Camera::look_at(
             eye,
             self.target,
-            Vec3::Y,
+            up,
             self.fov_y,
             aspect,
             self.near,
@@ -184,7 +188,7 @@ impl ApplicationHandler for App {
                         let dx = (x - px) as f32;
                         let dy = (y - py) as f32;
                         state.orbit.yaw -= dx * 0.005;
-                        state.orbit.pitch = (state.orbit.pitch + dy * 0.005).clamp(-1.5, 1.5);
+                        state.orbit.pitch += dy * 0.005;
                         state.window.request_redraw();
                     }
                 }
