@@ -1,0 +1,11 @@
+
+# Rust
+target/
+
+# Claude local files
+CLAUDE.md
+**/.claude
+
+# data
+data/
+scratch/

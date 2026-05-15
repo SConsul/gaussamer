@@ -1,0 +1,15 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "gsplat-render"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgsl = []
