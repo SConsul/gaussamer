@@ -1,8 +1,13 @@
 struct Camera {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
+    eye: vec4<f32>,
     viewport: vec2<f32>,
     focal: vec2<f32>,
+    sh_degree: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 struct GaussianGpu {
@@ -15,6 +20,7 @@ struct GaussianGpu {
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> gaussians: array<GaussianGpu>;
 @group(0) @binding(2) var<storage, read> sort: array<u32>;
+@group(0) @binding(3) var<storage, read> sh_rest: array<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -25,6 +31,20 @@ struct VsOut {
 };
 
 const SH_C0: f32 = 0.2820948;
+const SH_C1: f32 = 0.4886025;
+const SH_C2_0: f32 =  1.0925484;
+const SH_C2_1: f32 = -1.0925484;
+const SH_C2_2: f32 =  0.31539157;
+const SH_C2_3: f32 = -1.0925484;
+const SH_C2_4: f32 =  0.54627418;
+const SH_C3_0: f32 = -0.5900436;
+const SH_C3_1: f32 =  2.8906114;
+const SH_C3_2: f32 = -0.4570458;
+const SH_C3_3: f32 =  0.3731763;
+const SH_C3_4: f32 = -0.4570458;
+const SH_C3_5: f32 =  1.4453057;
+const SH_C3_6: f32 = -0.5900436;
+
 const QUAD_VERTS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
     vec2<f32>(-1.0, -1.0),
     vec2<f32>( 1.0, -1.0),
@@ -47,6 +67,63 @@ fn quat_to_mat3(q: vec4<f32>) -> mat3x3<f32> {
     );
 }
 
+fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32) -> vec3<f32> {
+    let x = dir.x;
+    let y = dir.y;
+    let z = dir.z;
+    var color = SH_C0 * dc;
+
+    if camera.sh_degree >= 1u {
+        let r1 = vec3<f32>(sh_rest[base +  0u], sh_rest[base +  1u], sh_rest[base +  2u]);
+        let g1 = vec3<f32>(sh_rest[base + 15u], sh_rest[base + 16u], sh_rest[base + 17u]);
+        let b1 = vec3<f32>(sh_rest[base + 30u], sh_rest[base + 31u], sh_rest[base + 32u]);
+        let basis = vec3<f32>(-y, z, -x) * SH_C1;
+        color.r += dot(basis, r1);
+        color.g += dot(basis, g1);
+        color.b += dot(basis, b1);
+    }
+    if camera.sh_degree >= 2u {
+        let xx = x*x;
+        let yy = y*y;
+        let zz = z*z;
+        let xy = x*y;
+        let yz = y*z;
+        let xz = x*z;
+        let basis2 = array<f32, 5>(
+            SH_C2_0 * xy,
+            SH_C2_1 * yz,
+            SH_C2_2 * (2.0 * zz - xx - yy),
+            SH_C2_3 * xz,
+            SH_C2_4 * (xx - yy),
+        );
+        for (var i = 0u; i < 5u; i = i + 1u) {
+            color.r += basis2[i] * sh_rest[base +  3u + i];
+            color.g += basis2[i] * sh_rest[base + 18u + i];
+            color.b += basis2[i] * sh_rest[base + 33u + i];
+        }
+    }
+    if camera.sh_degree >= 3u {
+        let xx = x*x;
+        let yy = y*y;
+        let zz = z*z;
+        let basis3 = array<f32, 7>(
+            SH_C3_0 * y * (3.0 * xx - yy),
+            SH_C3_1 * x * y * z,
+            SH_C3_2 * y * (4.0 * zz - xx - yy),
+            SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy),
+            SH_C3_4 * x * (4.0 * zz - xx - yy),
+            SH_C3_5 * z * (xx - yy),
+            SH_C3_6 * x * (xx - 3.0 * yy),
+        );
+        for (var i = 0u; i < 7u; i = i + 1u) {
+            color.r += basis3[i] * sh_rest[base +  8u + i];
+            color.g += basis3[i] * sh_rest[base + 23u + i];
+            color.b += basis3[i] * sh_rest[base + 38u + i];
+        }
+    }
+    return max(color + vec3<f32>(0.5), vec3<f32>(0.0));
+}
+
 fn degenerate() -> VsOut {
     var out: VsOut;
     out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -59,30 +136,26 @@ fn degenerate() -> VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
-    let g = gaussians[sort[iid]];
+    let g_idx = sort[iid];
+    let g = gaussians[g_idx];
     let world_pos = g.pos.xyz;
     let opacity_logit = g.scale_opacity.w;
 
-    // Opacity skip: gaussian contributes less than ~1/255 even at peak.
     let opacity = 1.0 / (1.0 + exp(-opacity_logit));
     if opacity < 0.01 {
         return degenerate();
     }
 
-    let view_pos4 = camera.view * vec4<f32>(world_pos, 1.0);
-    let view_pos = view_pos4.xyz;
-    // Behind-camera cull.
+    let view_pos = (camera.view * vec4<f32>(world_pos, 1.0)).xyz;
     if view_pos.z >= -0.01 {
         return degenerate();
     }
 
-    // 3D covariance Σ = M * M^T, where M = R * diag(exp(log_scale)).
     let scale = exp(g.scale_opacity.xyz);
     let rotation = quat_to_mat3(g.rot);
     let m = mat3x3<f32>(rotation[0] * scale.x, rotation[1] * scale.y, rotation[2] * scale.z);
     let cov3d = m * transpose(m);
 
-    // Jacobian of perspective projection at view_pos. View space uses -z forward (RH).
     let z = view_pos.z;
     let z2 = z * z;
     let j = mat3x3<f32>(
@@ -97,7 +170,6 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     );
     let t = j * view_rot;
     let cov2d_full = t * cov3d * transpose(t);
-    // Low-pass filter (Inria) — biases small splats up so they cover >= 1 pixel.
     let a = cov2d_full[0][0] + 0.3;
     let b = cov2d_full[0][1];
     let c = cov2d_full[1][1] + 0.3;
@@ -108,11 +180,9 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let inv_det = 1.0 / det;
     let conic = vec3<f32>(c * inv_det, -b * inv_det, a * inv_det);
 
-    // Quad radius in pixels = 3 * sqrt(max eigenvalue of Σ2D).
     let mid = 0.5 * (a + c);
     let disc = sqrt(max(mid * mid - det, 0.0));
-    let lambda_max = mid + disc;
-    let radius_px = 3.0 * sqrt(max(lambda_max, 0.0));
+    let radius_px = 3.0 * sqrt(max(mid + disc, 0.0));
 
     let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
     let ndc_xy = clip_center.xy / clip_center.w;
@@ -120,11 +190,13 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         radius_px * 2.0 / camera.viewport.x,
         radius_px * 2.0 / camera.viewport.y,
     );
-    // Frustum cull: the splat's NDC AABB is entirely outside [-1,1] on x or y.
     if ndc_xy.x + radius_ndc.x < -1.0 || ndc_xy.x - radius_ndc.x > 1.0
         || ndc_xy.y + radius_ndc.y < -1.0 || ndc_xy.y - radius_ndc.y > 1.0 {
         return degenerate();
     }
+
+    let view_dir = normalize(world_pos - camera.eye.xyz);
+    let sh_base = g_idx * 45u;
 
     let qv = QUAD_VERTS[vid];
     var out: VsOut;
@@ -136,7 +208,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     );
     out.screen_offset = qv * radius_px;
     out.conic = conic;
-    out.color = clamp(g.sh_dc.xyz * SH_C0 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    out.color = eval_sh(view_dir, g.sh_dc.xyz, sh_base);
     out.opacity = opacity;
     return out;
 }

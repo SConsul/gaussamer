@@ -37,8 +37,15 @@ impl Renderer {
             force_fallback_adapter: false,
         }))
         .unwrap();
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+        }))
+        .unwrap();
 
         let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/centers.wgsl"));
         let centers_uniform_layout =
@@ -124,6 +131,16 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
                     visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -225,7 +242,11 @@ impl Renderer {
         sort_idx.sort_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
         depth.clear();
 
-        let camera_ubo = SplatsCameraUbo::from((camera, [width as f32, height as f32]));
+        let camera_ubo = SplatsCameraUbo::from((
+            camera,
+            [width as f32, height as f32],
+            gaussians.sh_degree.get(),
+        ));
         let ubuf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -247,6 +268,14 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&sort_idx),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        let sh_rest_padded = pad_sh_rest_to_deg3(&gaussians.sh_rest, count, gaussians.sh_degree);
+        let shbuf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splats.sh_rest"),
+                contents: bytemuck::cast_slice(&sh_rest_padded),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("splats.bind_group"),
             layout: &self.splats_layout,
@@ -262,6 +291,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: sbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: shbuf.as_entire_binding(),
                 },
             ],
         });
@@ -498,14 +531,16 @@ struct GaussianGpu {
 struct SplatsCameraUbo {
     view_proj: [[f32; 4]; 4],
     view: [[f32; 4]; 4],
+    eye: [f32; 4],
     viewport: [f32; 2],
     focal: [f32; 2],
+    sh_degree: u32,
+    _pad: [u32; 3],
 }
 
-impl From<(&Camera, [f32; 2])> for SplatsCameraUbo {
-    fn from(input: (&Camera, [f32; 2])) -> Self {
-        let (camera, viewport) = input;
-        // Inria-style perspective: focal_x = (viewport.x / 2) * proj[0][0], same for y.
+impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
+    fn from(input: (&Camera, [f32; 2], u8)) -> Self {
+        let (camera, viewport, sh_degree) = input;
         let proj = camera.proj.to_cols_array_2d();
         let focal = [
             viewport[0] * 0.5 * proj[0][0],
@@ -514,10 +549,30 @@ impl From<(&Camera, [f32; 2])> for SplatsCameraUbo {
         Self {
             view_proj: camera.view_proj().to_cols_array_2d(),
             view: camera.view.to_cols_array_2d(),
+            eye: camera.eye.extend(1.0).into(),
             viewport,
             focal,
+            sh_degree: sh_degree as u32,
+            _pad: [0; 3],
         }
     }
+}
+
+fn pad_sh_rest_to_deg3(sh_rest: &[f32], count: usize, degree: gsplat_types::ShDegree) -> Vec<f32> {
+    let rest_per = degree.rest_floats_per_gaussian();
+    let mut padded = vec![0.0_f32; count * 45];
+    if rest_per == 0 {
+        return padded;
+    }
+    assert_eq!(sh_rest.len(), count * rest_per);
+    if rest_per == 45 {
+        padded.copy_from_slice(sh_rest);
+        return padded;
+    }
+    panic!(
+        "sh_degree {} pad-to-45 not implemented; seed corpus only has 0 and 3",
+        degree.get(),
+    );
 }
 
 const _: fn() = || {

@@ -25,6 +25,7 @@ impl Bbox {
 }
 
 pub struct Camera {
+    pub eye: Vec3,
     pub proj: Mat4,
     pub view: Mat4,
 }
@@ -40,6 +41,7 @@ impl Camera {
         far: f32,
     ) -> Self {
         Self {
+            eye,
             proj: Mat4::perspective_rh(fov_y, aspect, near, far),
             view: Mat4::look_at_rh(eye, target, up),
         }
