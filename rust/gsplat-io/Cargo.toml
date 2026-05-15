@@ -9,3 +9,8 @@ version.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+glam.workspace = true
+gsplat-types.workspace = true
+ply-rs.workspace = true
