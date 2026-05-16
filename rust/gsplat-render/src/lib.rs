@@ -30,6 +30,14 @@ pub struct SplatsResources {
     sh_rest_buf: wgpu::Buffer,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RenderTimings {
+    pub encode_ns: u64,
+    pub sort_ns: u64,
+    pub submit_ns: u64,
+    pub total_ns: u64,
+}
+
 impl Renderer {
     pub fn new() -> Self {
         let (device, queue) = create_default_device(None);
@@ -257,11 +265,25 @@ impl Renderer {
         positions: &[glam::Vec3],
         camera: &Camera,
         viewport: (u32, u32),
-    ) {
+    ) -> RenderTimings {
+        self.render_splats_to_view_inner(view, resources, positions, camera, viewport)
+    }
+
+    fn render_splats_to_view_inner(
+        &self,
+        view: &wgpu::TextureView,
+        resources: &SplatsResources,
+        positions: &[glam::Vec3],
+        camera: &Camera,
+        viewport: (u32, u32),
+    ) -> RenderTimings {
+        use std::time::Instant;
+        let total_start = Instant::now();
         assert_eq!(positions.len() as u32, resources.count);
         let (width, height) = viewport;
 
         let view_m = camera.view;
+        let sort_start = Instant::now();
         #[cfg(not(target_arch = "wasm32"))]
         let sort_idx: Vec<u32> = {
             use rayon::prelude::*;
@@ -283,7 +305,9 @@ impl Renderer {
             idx.sort_unstable_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
             idx
         };
+        let sort_elapsed = sort_start.elapsed();
 
+        let encode_start = Instant::now();
         let camera_ubo =
             SplatsCameraUbo::from((camera, [width as f32, height as f32], resources.sh_degree));
         let ubuf = self
@@ -347,7 +371,16 @@ impl Renderer {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..6, 0..resources.count);
         }
+        let encode_elapsed = encode_start.elapsed();
+        let submit_start = Instant::now();
         self.queue.submit(std::iter::once(encoder.finish()));
+        let submit_elapsed = submit_start.elapsed();
+        RenderTimings {
+            encode_ns: encode_elapsed.as_nanos() as u64,
+            sort_ns: sort_elapsed.as_nanos() as u64,
+            submit_ns: submit_elapsed.as_nanos() as u64,
+            total_ns: total_start.elapsed().as_nanos() as u64,
+        }
     }
 
     pub fn render_splats(

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -99,20 +100,15 @@ fn health_color(ms: f64) -> egui::Color32 {
     }
 }
 
-fn metric_row(ui: &mut egui::Ui, label: &str, ms: f64, color_coded: bool) {
-    ui.horizontal(|ui| {
-        ui.set_min_width(80.0);
-        ui.label(label);
-        let progress = (ms / MS_BUDGET).clamp(0.0, 1.0) as f32;
-        let fill = if color_coded {
-            health_color(ms)
-        } else {
-            egui::Color32::from_rgb(100, 149, 237)
-        };
-        ui.add_sized([220.0, 16.0], egui::ProgressBar::new(progress).fill(fill));
-        ui.label(format!("{ms:7.3} ms"));
-    });
+#[derive(Clone, Copy)]
+struct FrameRecord {
+    encode_ms: f64,
+    frame_ms: f64,
+    sort_ms: f64,
+    submit_ms: f64,
 }
+
+const FRAME_HISTORY_LEN: usize = 256;
 
 struct State {
     drag: bool,
@@ -121,12 +117,15 @@ struct State {
     egui_state: EguiState,
     expanded: bool,
     expansion_t: f32,
+    frame_history: VecDeque<FrameRecord>,
     frame_stats: FrameStats,
     gaussians: Gaussians,
     last_anim_at: Instant,
     last_frame_at: Instant,
     last_mouse: Option<(f64, f64)>,
     orbit: Orbit,
+    paused: bool,
+    pinned_frame: Option<usize>,
     renderer: Renderer,
     resources: SplatsResources,
     selected_tab: ProfilerTab,
@@ -231,12 +230,15 @@ impl ApplicationHandler for App {
             egui_state,
             expanded: false,
             expansion_t: 0.0,
+            frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
             frame_stats: FrameStats::new(),
             gaussians,
             last_anim_at: now,
             last_frame_at: now,
             last_mouse: None,
             orbit,
+            paused: false,
+            pinned_frame: None,
             renderer,
             resources,
             selected_tab: ProfilerTab::Performance,
@@ -274,6 +276,7 @@ impl ApplicationHandler for App {
                 KeyCode::ArrowRight if state.expanded => {
                     state.selected_tab = state.selected_tab.cycle(1);
                 }
+                KeyCode::KeyP if state.expanded => state.paused = !state.paused,
                 _other => handled = false,
             }
             if handled {
@@ -386,15 +389,31 @@ fn redraw(state: &mut State) {
     let camera = state.orbit.camera(w as f32 / h as f32);
 
     let sort_start = Instant::now();
-    state.renderer.render_splats_to_view(
+    let timings = state.renderer.render_splats_to_view(
         &view,
         &state.resources,
         &state.gaussians.positions,
         &camera,
         (w, h),
     );
-    let sort_ns = sort_start.elapsed().as_nanos() as u64;
-    state.sort_stats.record_ns(sort_ns);
+    let render_total_ns = sort_start.elapsed().as_nanos() as u64;
+    state.sort_stats.record_ns(render_total_ns);
+
+    if !state.paused {
+        let record = FrameRecord {
+            encode_ms: timings.encode_ns as f64 / 1e6,
+            frame_ms: (dt_ns.max(1)) as f64 / 1e6,
+            sort_ms: timings.sort_ns as f64 / 1e6,
+            submit_ms: timings.submit_ns as f64 / 1e6,
+        };
+        if state.frame_history.len() >= FRAME_HISTORY_LEN {
+            state.frame_history.pop_front();
+            if let Some(idx) = state.pinned_frame {
+                state.pinned_frame = idx.checked_sub(1);
+            }
+        }
+        state.frame_history.push_back(record);
+    }
 
     let raw_input = state.egui_state.take_egui_input(state.window.as_ref());
     let full_output = state.egui_ctx.clone().run_ui(raw_input, |ui| {
@@ -536,14 +555,6 @@ fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
     } else {
         0.0
     };
-    let frame_mean = state.frame_stats.mean_ns() / 1e6;
-    let frame_p50 = state.frame_stats.p50_ns() as f64 / 1e6;
-    let frame_p95 = state.frame_stats.p95_ns() as f64 / 1e6;
-    let frame_p99 = state.frame_stats.p99_ns() as f64 / 1e6;
-    let render_mean = state.sort_stats.mean_ns() / 1e6;
-    let render_p50 = state.sort_stats.p50_ns() as f64 / 1e6;
-    let render_p95 = state.sort_stats.p95_ns() as f64 / 1e6;
-    let render_p99 = state.sort_stats.p99_ns() as f64 / 1e6;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -556,29 +567,49 @@ fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
                 if ui.button("reset stats").clicked() {
                     state.frame_stats.clear();
                     state.sort_stats.clear();
+                    state.frame_history.clear();
+                    state.pinned_frame = None;
+                }
+                let pause_label = if state.paused { "▶ resume (P)" } else { "⏸ pause (P)" };
+                if ui.button(pause_label).clicked() {
+                    state.paused = !state.paused;
                 }
             });
         });
-        ui.add_space(4.0);
-        ui.label(format!(
-            "frame samples: {}   |   render samples: {}",
-            state.frame_stats.count(),
-            state.sort_stats.count(),
-        ));
+        ui.add_space(2.0);
+
+        // Per-frame health bars. Click any bar to pin it for inspection.
+        ui.label(egui::RichText::new("Frame timeline · click a bar to inspect").strong());
+        frame_bars(ui, state);
+
+        if let Some(idx) = state.pinned_frame
+            && let Some(rec) = state.frame_history.get(idx)
+        {
+            let from_end = state.frame_history.len().saturating_sub(idx + 1);
+            ui.colored_label(
+                health_color(rec.frame_ms),
+                format!(
+                    "frame -{from_end:3}  total {:6.2} ms   sort {:5.2} ms   encode {:5.2} ms   submit {:5.2} ms",
+                    rec.frame_ms, rec.sort_ms, rec.encode_ms, rec.submit_ms,
+                ),
+            );
+        } else if let Some(rec) = state.frame_history.back() {
+            ui.label(format!(
+                "latest:      total {:6.2} ms   sort {:5.2} ms   encode {:5.2} ms   submit {:5.2} ms",
+                rec.frame_ms, rec.sort_ms, rec.encode_ms, rec.submit_ms,
+            ));
+        }
         ui.separator();
 
-        ui.label(egui::RichText::new("Frame time (wall clock)").strong());
-        metric_row(ui, "mean", frame_mean, true);
-        metric_row(ui, "p50", frame_p50, true);
-        metric_row(ui, "p95", frame_p95, true);
-        metric_row(ui, "p99", frame_p99, true);
-        ui.add_space(4.0);
-
-        ui.label(egui::RichText::new("Render CPU (sort + upload + encode + submit)").strong());
-        metric_row(ui, "mean", render_mean, false);
-        metric_row(ui, "p50", render_p50, false);
-        metric_row(ui, "p95", render_p95, false);
-        metric_row(ui, "p99", render_p99, false);
+        // Tracks: main thread vs sort workers.
+        ui.label(egui::RichText::new("Thread tracks (last frame)").strong());
+        let latest = state.frame_history.back().copied();
+        let (sort_ms, main_ms) = match latest {
+            Some(r) => (r.sort_ms, r.encode_ms + r.submit_ms),
+            None => (0.0, 0.0),
+        };
+        track_row(ui, "main (encode+submit)", main_ms);
+        track_row(ui, "rayon workers (sort)", sort_ms);
         ui.add_space(4.0);
 
         ui.label(egui::RichText::new("Memory").strong());
@@ -611,6 +642,89 @@ fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
             state.surface_config.width,
             state.surface_config.height,
         ));
+    });
+}
+
+fn frame_bars(ui: &mut egui::Ui, state: &mut State) {
+    let desired = egui::vec2(ui.available_width().min(800.0), 90.0);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(18));
+
+    let n = state.frame_history.len();
+    if n == 0 {
+        return;
+    }
+    let slot_w = rect.width() / FRAME_HISTORY_LEN as f32;
+    let bar_w = (slot_w - 1.0).max(1.0);
+    let y_max = MS_BUDGET as f32 * 1.5;
+
+    // 60 FPS guideline.
+    let y_60 = rect.bottom() - rect.height() * (MS_GOOD as f32 / y_max);
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), y_60),
+            egui::pos2(rect.right(), y_60),
+        ],
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(46, 204, 113)),
+    );
+    let y_30 = rect.bottom() - rect.height() * (MS_BUDGET as f32 / y_max);
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), y_30),
+            egui::pos2(rect.right(), y_30),
+        ],
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(231, 76, 60)),
+    );
+
+    let base_x = rect.right() - (n as f32) * slot_w;
+    for (i, rec) in state.frame_history.iter().enumerate() {
+        let x = base_x + (i as f32) * slot_w;
+        let h = (rec.frame_ms as f32 / y_max).clamp(0.02, 1.0) * rect.height();
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x, rect.bottom() - h),
+            egui::pos2(x + bar_w, rect.bottom()),
+        );
+        painter.rect_filled(bar, 0.0, health_color(rec.frame_ms));
+    }
+
+    if let Some(idx) = state.pinned_frame
+        && idx < n
+    {
+        let x = base_x + (idx as f32) * slot_w + bar_w * 0.5;
+        painter.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            egui::Stroke::new(1.5, egui::Color32::WHITE),
+        );
+    }
+
+    if let Some(pos) = response.hover_pos() {
+        let rel = (pos.x - base_x) / slot_w;
+        if rel >= 0.0 && (rel as usize) < n {
+            let idx = rel as usize;
+            let x = base_x + (idx as f32) * slot_w + bar_w * 0.5;
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                egui::Stroke::new(1.0, egui::Color32::from_gray(200)),
+            );
+            if response.clicked() {
+                state.pinned_frame = Some(idx);
+                state.paused = true;
+            }
+        }
+    }
+}
+
+fn track_row(ui: &mut egui::Ui, label: &str, ms: f64) {
+    ui.horizontal(|ui| {
+        ui.set_min_width(180.0);
+        ui.label(label);
+        let progress = (ms / MS_BUDGET).clamp(0.0, 1.0) as f32;
+        ui.add_sized(
+            [220.0, 14.0],
+            egui::ProgressBar::new(progress).fill(egui::Color32::from_rgb(100, 149, 237)),
+        );
+        ui.label(format!("{ms:6.3} ms"));
     });
 }
 
