@@ -1,3 +1,4 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use gsplat_types::Gaussians;
@@ -12,5 +13,15 @@ pub fn read_scene(path: &Path) -> Gaussians {
         Some("splat") => splat::read_splat_file(path),
         Some(ext) => panic!("unsupported scene extension: {ext}"),
         None => panic!("scene path has no extension: {}", path.display()),
+    }
+}
+
+pub fn read_scene_bytes(name: &str, bytes: &[u8]) -> Gaussians {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("ply") => ply::read_ply_bytes(bytes),
+        Some("splat") => splat::read_splat_bytes(bytes),
+        Some(other) => panic!("unsupported scene extension: {other}"),
+        None => panic!("scene name has no extension: {name}"),
     }
 }

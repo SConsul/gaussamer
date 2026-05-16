@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>gsplat-viewer</title>
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; }
+    canvas#gsplat-canvas { display: block; width: 100vw; height: 100vh; }
+    #status {
+      position: fixed; top: 12px; left: 12px;
+      color: #ddd; font: 13px/1.4 system-ui, sans-serif;
+      background: rgba(0,0,0,0.4); padding: 8px 12px; border-radius: 4px;
+      pointer-events: none;
+    }
+    #status.hidden { display: none; }
+  </style>
+</head>
+<body>
+  <canvas id="gsplat-canvas"></canvas>
+  <div id="status">loading…</div>
+  <script type="module">
+    import init from './pkg/gsplat_web.js';
+
+    const status = document.getElementById('status');
+    const params = new URLSearchParams(window.location.search);
+    const scene = params.get('scene') || 'scene.ply';
+    status.textContent = `fetching ${scene}…`;
+
+    init()
+      .then(() => {
+        // The wasm start fn runs the event loop; hide status once the canvas takes over.
+        setTimeout(() => status.classList.add('hidden'), 2000);
+      })
+      .catch(err => {
+        status.textContent = 'error: ' + err;
+        console.error(err);
+      });
+  </script>
+</body>
+</html>
