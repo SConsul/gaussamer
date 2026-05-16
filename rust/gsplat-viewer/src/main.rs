@@ -65,29 +65,17 @@ impl Orbit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProfilerTab {
     Camera,
-    Frame,
-    Memory,
-    Overview,
-    Render,
+    Performance,
 }
 
 impl ProfilerTab {
     // Display order (intentionally NOT alphabetical).
-    const ORDER: [Self; 5] = [
-        Self::Overview,
-        Self::Frame,
-        Self::Render,
-        Self::Memory,
-        Self::Camera,
-    ];
+    const ORDER: [Self; 2] = [Self::Performance, Self::Camera];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Camera => "Camera",
-            Self::Frame => "Frame",
-            Self::Memory => "Memory",
-            Self::Overview => "Overview",
-            Self::Render => "Render",
+            Self::Performance => "Performance",
         }
     }
 
@@ -96,6 +84,34 @@ impl ProfilerTab {
         let i = Self::ORDER.iter().position(|t| *t == self).unwrap() as i32;
         Self::ORDER[((i + delta).rem_euclid(n)) as usize]
     }
+}
+
+const MS_BUDGET: f64 = 33.333; // 30 FPS — anything above this is red.
+const MS_GOOD: f64 = 16.667; // 60 FPS — anything below this is green.
+
+fn health_color(ms: f64) -> egui::Color32 {
+    if ms < MS_GOOD {
+        egui::Color32::from_rgb(46, 204, 113) // green
+    } else if ms < MS_BUDGET {
+        egui::Color32::from_rgb(241, 196, 15) // yellow
+    } else {
+        egui::Color32::from_rgb(231, 76, 60) // red
+    }
+}
+
+fn metric_row(ui: &mut egui::Ui, label: &str, ms: f64, color_coded: bool) {
+    ui.horizontal(|ui| {
+        ui.set_min_width(80.0);
+        ui.label(label);
+        let progress = (ms / MS_BUDGET).clamp(0.0, 1.0) as f32;
+        let fill = if color_coded {
+            health_color(ms)
+        } else {
+            egui::Color32::from_rgb(100, 149, 237)
+        };
+        ui.add_sized([220.0, 16.0], egui::ProgressBar::new(progress).fill(fill));
+        ui.label(format!("{ms:7.3} ms"));
+    });
 }
 
 struct State {
@@ -223,7 +239,7 @@ impl ApplicationHandler for App {
             orbit,
             renderer,
             resources,
-            selected_tab: ProfilerTab::Overview,
+            selected_tab: ProfilerTab::Performance,
             sort_stats: FrameStats::new(),
             surface,
             surface_config,
@@ -508,108 +524,116 @@ fn tabs_bar(ui: &mut egui::Ui, state: &mut State) {
 }
 
 fn tab_content(ui: &mut egui::Ui, state: &mut State) {
+    match state.selected_tab {
+        ProfilerTab::Performance => perf_tab(ui, state),
+        ProfilerTab::Camera => camera_tab(ui, state),
+    }
+}
+
+fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
     let fps = if state.frame_stats.count() > 0 {
         1e9 / state.frame_stats.mean_ns().max(1.0)
     } else {
         0.0
     };
-    let frame_ms = state.frame_stats.mean_ns() / 1e6;
-    match state.selected_tab {
-        ProfilerTab::Overview => {
+    let frame_mean = state.frame_stats.mean_ns() / 1e6;
+    let frame_p50 = state.frame_stats.p50_ns() as f64 / 1e6;
+    let frame_p95 = state.frame_stats.p95_ns() as f64 / 1e6;
+    let frame_p99 = state.frame_stats.p99_ns() as f64 / 1e6;
+    let render_mean = state.sort_stats.mean_ns() / 1e6;
+    let render_p50 = state.sort_stats.p50_ns() as f64 / 1e6;
+    let render_p95 = state.sort_stats.p95_ns() as f64 / 1e6;
+    let render_p99 = state.sort_stats.p99_ns() as f64 / 1e6;
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.horizontal(|ui| {
             ui.heading(format!("{fps:.1} FPS"));
-            ui.label(format!("frame mean {frame_ms:.2} ms"));
-            ui.label(format!(
-                "scene: {:.2}M splats, sh{}",
-                state.gaussians.count() as f64 / 1e6,
-                state.gaussians.sh_degree.get(),
-            ));
-            ui.label(format!(
-                "viewport: {} × {}",
-                state.surface_config.width, state.surface_config.height,
-            ));
-            ui.label(format!("frames recorded: {}", state.frame_stats.count()));
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new("● 60+").color(health_color(0.0)));
+            ui.label(egui::RichText::new("● 30–60").color(health_color(20.0)));
+            ui.label(egui::RichText::new("● <30").color(health_color(40.0)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("reset stats").clicked() {
+                    state.frame_stats.clear();
+                    state.sort_stats.clear();
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(format!(
+            "frame samples: {}   |   render samples: {}",
+            state.frame_stats.count(),
+            state.sort_stats.count(),
+        ));
+        ui.separator();
+
+        ui.label(egui::RichText::new("Frame time (wall clock)").strong());
+        metric_row(ui, "mean", frame_mean, true);
+        metric_row(ui, "p50", frame_p50, true);
+        metric_row(ui, "p95", frame_p95, true);
+        metric_row(ui, "p99", frame_p99, true);
+        ui.add_space(4.0);
+
+        ui.label(egui::RichText::new("Render CPU (sort + upload + encode + submit)").strong());
+        metric_row(ui, "mean", render_mean, false);
+        metric_row(ui, "p50", render_p50, false);
+        metric_row(ui, "p95", render_p95, false);
+        metric_row(ui, "p99", render_p99, false);
+        ui.add_space(4.0);
+
+        ui.label(egui::RichText::new("Memory").strong());
+        if let Some(rss) = gsplat_profiler::current_rss_bytes() {
+            ui.label(format!("process RSS:    {:7.1} MB", rss as f64 / 1e6));
         }
-        ProfilerTab::Frame => {
-            ui.heading("Frame time");
-            ui.label(format!("samples: {}", state.frame_stats.count()));
-            ui.label(format!("mean: {frame_ms:.3} ms"));
-            ui.label(format!(
-                "p50:  {:.3} ms",
-                state.frame_stats.p50_ns() as f64 / 1e6,
-            ));
-            ui.label(format!(
-                "p95:  {:.3} ms",
-                state.frame_stats.p95_ns() as f64 / 1e6,
-            ));
-            ui.label(format!(
-                "p99:  {:.3} ms",
-                state.frame_stats.p99_ns() as f64 / 1e6,
-            ));
-            ui.separator();
-            if ui.button("reset frame histogram").clicked() {
-                state.frame_stats.clear();
-            }
-        }
-        ProfilerTab::Render => {
-            ui.heading("Render pass");
-            ui.label("(sort + upload + encode + submit, CPU wall-time)");
-            ui.label(format!("samples: {}", state.sort_stats.count()));
-            ui.label(format!("mean: {:.3} ms", state.sort_stats.mean_ns() / 1e6,));
-            ui.label(format!(
-                "p50:  {:.3} ms",
-                state.sort_stats.p50_ns() as f64 / 1e6,
-            ));
-            ui.label(format!(
-                "p95:  {:.3} ms",
-                state.sort_stats.p95_ns() as f64 / 1e6,
-            ));
-            ui.label(format!(
-                "p99:  {:.3} ms",
-                state.sort_stats.p99_ns() as f64 / 1e6,
-            ));
-            ui.separator();
-            if ui.button("reset render histogram").clicked() {
-                state.sort_stats.clear();
-            }
-        }
-        ProfilerTab::Memory => {
-            ui.heading("Memory");
-            if let Some(rss) = gsplat_profiler::current_rss_bytes() {
-                ui.label(format!("process RSS: {:.1} MB", rss as f64 / 1e6));
-            } else {
-                ui.label("process RSS: n/a (wasm)");
-            }
-            // Approximate GPU resident size: pos+rot+dc+scale_opacity (64B) + sh_rest (180B) per gaussian
-            let est_gpu = state.gaussians.count() as f64 * (64.0 + 180.0);
-            ui.label(format!("approx GPU resident: {:.1} MB", est_gpu / 1e6));
-            ui.label(format!(
-                "sh_rest buffer: {:.1} MB ({} × 45 × 4)",
-                state.gaussians.count() as f64 * 180.0 / 1e6,
-                state.gaussians.count(),
-            ));
-        }
-        ProfilerTab::Camera => {
-            ui.heading("Camera");
-            ui.label(format!(
-                "yaw:    {:+.3} rad  ({:+.2}°)",
-                state.orbit.yaw,
-                state.orbit.yaw.to_degrees()
-            ));
-            ui.label(format!(
-                "pitch:  {:+.3} rad  ({:+.2}°)",
-                state.orbit.pitch,
-                state.orbit.pitch.to_degrees()
-            ));
-            ui.label(format!("radius: {:.4}", state.orbit.radius));
-            ui.label(format!(
-                "target: ({:.3}, {:.3}, {:.3})",
-                state.orbit.target.x, state.orbit.target.y, state.orbit.target.z,
-            ));
-            ui.label(format!("fov_y:  {:.1}°", state.orbit.fov_y.to_degrees()));
-            ui.label(format!("near:   {:.4}", state.orbit.near));
-            ui.label(format!("far:    {:.4}", state.orbit.far));
-        }
-    }
+        let gauss_bytes = state.gaussians.count() as f64 * 64.0;
+        let sh_rest_bytes = state.gaussians.count() as f64 * 180.0;
+        ui.label(format!(
+            "gaussians:      {:7.1} MB  ({} × 64 B)",
+            gauss_bytes / 1e6,
+            state.gaussians.count(),
+        ));
+        ui.label(format!(
+            "sh_rest buffer: {:7.1} MB  ({} × 45 × 4)",
+            sh_rest_bytes / 1e6,
+            state.gaussians.count(),
+        ));
+        ui.label(format!(
+            "approx GPU res: {:7.1} MB",
+            (gauss_bytes + sh_rest_bytes) / 1e6,
+        ));
+        ui.add_space(4.0);
+
+        ui.label(egui::RichText::new("Scene").strong());
+        ui.label(format!(
+            "splats: {:.2}M   sh degree: {}   viewport: {} × {}",
+            state.gaussians.count() as f64 / 1e6,
+            state.gaussians.sh_degree.get(),
+            state.surface_config.width,
+            state.surface_config.height,
+        ));
+    });
+}
+
+fn camera_tab(ui: &mut egui::Ui, state: &State) {
+    ui.heading("Camera");
+    ui.label(format!(
+        "yaw:    {:+.3} rad  ({:+.2}°)",
+        state.orbit.yaw,
+        state.orbit.yaw.to_degrees(),
+    ));
+    ui.label(format!(
+        "pitch:  {:+.3} rad  ({:+.2}°)",
+        state.orbit.pitch,
+        state.orbit.pitch.to_degrees(),
+    ));
+    ui.label(format!("radius: {:.4}", state.orbit.radius));
+    ui.label(format!(
+        "target: ({:.3}, {:.3}, {:.3})",
+        state.orbit.target.x, state.orbit.target.y, state.orbit.target.z,
+    ));
+    ui.label(format!("fov_y:  {:.1}°", state.orbit.fov_y.to_degrees()));
+    ui.label(format!("near:   {:.4}", state.orbit.near));
+    ui.label(format!("far:    {:.4}", state.orbit.far));
 }
 
 fn main() {
