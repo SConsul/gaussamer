@@ -62,19 +62,58 @@ impl Orbit {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProfilerTab {
+    Camera,
+    Frame,
+    Memory,
+    Overview,
+    Render,
+}
+
+impl ProfilerTab {
+    // Display order (intentionally NOT alphabetical).
+    const ORDER: [Self; 5] = [
+        Self::Overview,
+        Self::Frame,
+        Self::Render,
+        Self::Memory,
+        Self::Camera,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Camera => "Camera",
+            Self::Frame => "Frame",
+            Self::Memory => "Memory",
+            Self::Overview => "Overview",
+            Self::Render => "Render",
+        }
+    }
+
+    fn cycle(self, delta: i32) -> Self {
+        let n = Self::ORDER.len() as i32;
+        let i = Self::ORDER.iter().position(|t| *t == self).unwrap() as i32;
+        Self::ORDER[((i + delta).rem_euclid(n)) as usize]
+    }
+}
+
 struct State {
     drag: bool,
     egui_ctx: egui::Context,
     egui_renderer: EguiRenderer,
     egui_state: EguiState,
     expanded: bool,
+    expansion_t: f32,
     frame_stats: FrameStats,
     gaussians: Gaussians,
+    last_anim_at: Instant,
     last_frame_at: Instant,
     last_mouse: Option<(f64, f64)>,
     orbit: Orbit,
     renderer: Renderer,
     resources: SplatsResources,
+    selected_tab: ProfilerTab,
     sort_stats: FrameStats,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
@@ -168,19 +207,23 @@ impl ApplicationHandler for App {
             },
         );
 
+        let now = Instant::now();
         self.state = Some(State {
             drag: false,
             egui_ctx,
             egui_renderer,
             egui_state,
             expanded: false,
+            expansion_t: 0.0,
             frame_stats: FrameStats::new(),
             gaussians,
-            last_frame_at: Instant::now(),
+            last_anim_at: now,
+            last_frame_at: now,
             last_mouse: None,
             orbit,
             renderer,
             resources,
+            selected_tab: ProfilerTab::Overview,
             sort_stats: FrameStats::new(),
             surface,
             surface_config,
@@ -193,21 +236,34 @@ impl ApplicationHandler for App {
             return;
         };
 
-        // Intercept TAB before egui — egui-winit swallows TAB for focus navigation.
+        // Intercept TAB + arrow keys before egui (egui-winit swallows TAB/arrows for
+        // focus navigation and widget control).
         if let WindowEvent::KeyboardInput {
             event:
                 KeyEvent {
                     state: ElementState::Pressed,
-                    physical_key: PhysicalKey::Code(KeyCode::Tab),
+                    physical_key: PhysicalKey::Code(code),
                     repeat: false,
                     ..
                 },
             ..
         } = &event
         {
-            state.expanded = !state.expanded;
-            state.window.request_redraw();
-            return;
+            let mut handled = true;
+            match code {
+                KeyCode::Tab => state.expanded = !state.expanded,
+                KeyCode::ArrowLeft if state.expanded => {
+                    state.selected_tab = state.selected_tab.cycle(-1);
+                }
+                KeyCode::ArrowRight if state.expanded => {
+                    state.selected_tab = state.selected_tab.cycle(1);
+                }
+                _other => handled = false,
+            }
+            if handled {
+                state.window.request_redraw();
+                return;
+            }
         }
 
         let egui_response = state
@@ -285,6 +341,16 @@ fn redraw(state: &mut State) {
         state.frame_stats.record_ns(dt_ns);
     }
     state.last_frame_at = frame_start;
+
+    // Slide animation: exponential ease toward target (open=1, closed=0).
+    let dt_anim = frame_start
+        .saturating_duration_since(state.last_anim_at)
+        .as_secs_f32();
+    state.last_anim_at = frame_start;
+    let target = if state.expanded { 1.0 } else { 0.0 };
+    let speed = 10.0;
+    state.expansion_t += (target - state.expansion_t) * (1.0 - (-speed * dt_anim).exp());
+    state.expansion_t = state.expansion_t.clamp(0.0, 1.0);
 
     let frame = match state.surface.get_current_texture() {
         wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -405,54 +471,144 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
                 state.orbit.radius,
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label("TAB for expanded view");
+                ui.label("TAB · ←/→");
             });
         });
     });
 
-    if state.expanded {
-        egui::Window::new("Profiler")
-            .default_pos([16.0, 16.0])
-            .show(ui.ctx(), |ui| {
-                ui.heading(format!("{:.1} FPS", fps));
-                ui.label(format!(
-                    "frame mean {:.2} ms  p50 {:.2}  p95 {:.2}  p99 {:.2}",
-                    frame_ms,
-                    state.frame_stats.p50_ns() as f64 / 1e6,
-                    state.frame_stats.p95_ns() as f64 / 1e6,
-                    state.frame_stats.p99_ns() as f64 / 1e6,
-                ));
+    if state.expansion_t > 0.001 {
+        let max_h = ui.ctx().content_rect().height() * 0.45;
+        // Smoothstep for nicer easing of the visible height.
+        let t = state.expansion_t * state.expansion_t * (3.0 - 2.0 * state.expansion_t);
+        let panel_h = t * max_h;
+        egui::Panel::bottom("profiler")
+            .resizable(false)
+            .exact_size(panel_h)
+            .show_inside(ui, |ui| {
+                ui.set_clip_rect(ui.max_rect());
+                tabs_bar(ui, state);
                 ui.separator();
-                ui.label(format!(
-                    "sort+upload+draw mean {:.2} ms  p99 {:.2} ms",
-                    state.sort_stats.mean_ns() / 1e6,
-                    state.sort_stats.p99_ns() as f64 / 1e6,
-                ));
-                ui.separator();
-                ui.label(format!(
-                    "scene: {:.2}M splats, sh{}",
-                    state.gaussians.count() as f64 / 1e6,
-                    state.gaussians.sh_degree.get(),
-                ));
-                ui.label(format!(
-                    "camera: yaw {:+.2}°  pitch {:+.2}°  radius {:.3}",
-                    state.orbit.yaw.to_degrees(),
-                    state.orbit.pitch.to_degrees(),
-                    state.orbit.radius,
-                ));
-                ui.label(format!(
-                    "viewport: {} x {}",
-                    state.surface_config.width, state.surface_config.height,
-                ));
-                if let Some(rss) = gsplat_profiler::current_rss_bytes() {
-                    ui.label(format!("rss: {:.1} MB", rss as f64 / 1e6));
-                }
-                ui.separator();
-                if ui.button("reset stats").clicked() {
-                    state.frame_stats.clear();
-                    state.sort_stats.clear();
-                }
+                tab_content(ui, state);
             });
+    }
+}
+
+fn tabs_bar(ui: &mut egui::Ui, state: &mut State) {
+    ui.horizontal(|ui| {
+        for tab in ProfilerTab::ORDER {
+            let selected = state.selected_tab == tab;
+            if ui.selectable_label(selected, tab.label()).clicked() {
+                state.selected_tab = tab;
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label("←/→ tabs · TAB close");
+        });
+    });
+}
+
+fn tab_content(ui: &mut egui::Ui, state: &mut State) {
+    let fps = if state.frame_stats.count() > 0 {
+        1e9 / state.frame_stats.mean_ns().max(1.0)
+    } else {
+        0.0
+    };
+    let frame_ms = state.frame_stats.mean_ns() / 1e6;
+    match state.selected_tab {
+        ProfilerTab::Overview => {
+            ui.heading(format!("{fps:.1} FPS"));
+            ui.label(format!("frame mean {frame_ms:.2} ms"));
+            ui.label(format!(
+                "scene: {:.2}M splats, sh{}",
+                state.gaussians.count() as f64 / 1e6,
+                state.gaussians.sh_degree.get(),
+            ));
+            ui.label(format!(
+                "viewport: {} × {}",
+                state.surface_config.width, state.surface_config.height,
+            ));
+            ui.label(format!("frames recorded: {}", state.frame_stats.count()));
+        }
+        ProfilerTab::Frame => {
+            ui.heading("Frame time");
+            ui.label(format!("samples: {}", state.frame_stats.count()));
+            ui.label(format!("mean: {frame_ms:.3} ms"));
+            ui.label(format!(
+                "p50:  {:.3} ms",
+                state.frame_stats.p50_ns() as f64 / 1e6,
+            ));
+            ui.label(format!(
+                "p95:  {:.3} ms",
+                state.frame_stats.p95_ns() as f64 / 1e6,
+            ));
+            ui.label(format!(
+                "p99:  {:.3} ms",
+                state.frame_stats.p99_ns() as f64 / 1e6,
+            ));
+            ui.separator();
+            if ui.button("reset frame histogram").clicked() {
+                state.frame_stats.clear();
+            }
+        }
+        ProfilerTab::Render => {
+            ui.heading("Render pass");
+            ui.label("(sort + upload + encode + submit, CPU wall-time)");
+            ui.label(format!("samples: {}", state.sort_stats.count()));
+            ui.label(format!("mean: {:.3} ms", state.sort_stats.mean_ns() / 1e6,));
+            ui.label(format!(
+                "p50:  {:.3} ms",
+                state.sort_stats.p50_ns() as f64 / 1e6,
+            ));
+            ui.label(format!(
+                "p95:  {:.3} ms",
+                state.sort_stats.p95_ns() as f64 / 1e6,
+            ));
+            ui.label(format!(
+                "p99:  {:.3} ms",
+                state.sort_stats.p99_ns() as f64 / 1e6,
+            ));
+            ui.separator();
+            if ui.button("reset render histogram").clicked() {
+                state.sort_stats.clear();
+            }
+        }
+        ProfilerTab::Memory => {
+            ui.heading("Memory");
+            if let Some(rss) = gsplat_profiler::current_rss_bytes() {
+                ui.label(format!("process RSS: {:.1} MB", rss as f64 / 1e6));
+            } else {
+                ui.label("process RSS: n/a (wasm)");
+            }
+            // Approximate GPU resident size: pos+rot+dc+scale_opacity (64B) + sh_rest (180B) per gaussian
+            let est_gpu = state.gaussians.count() as f64 * (64.0 + 180.0);
+            ui.label(format!("approx GPU resident: {:.1} MB", est_gpu / 1e6));
+            ui.label(format!(
+                "sh_rest buffer: {:.1} MB ({} × 45 × 4)",
+                state.gaussians.count() as f64 * 180.0 / 1e6,
+                state.gaussians.count(),
+            ));
+        }
+        ProfilerTab::Camera => {
+            ui.heading("Camera");
+            ui.label(format!(
+                "yaw:    {:+.3} rad  ({:+.2}°)",
+                state.orbit.yaw,
+                state.orbit.yaw.to_degrees()
+            ));
+            ui.label(format!(
+                "pitch:  {:+.3} rad  ({:+.2}°)",
+                state.orbit.pitch,
+                state.orbit.pitch.to_degrees()
+            ));
+            ui.label(format!("radius: {:.4}", state.orbit.radius));
+            ui.label(format!(
+                "target: ({:.3}, {:.3}, {:.3})",
+                state.orbit.target.x, state.orbit.target.y, state.orbit.target.z,
+            ));
+            ui.label(format!("fov_y:  {:.1}°", state.orbit.fov_y.to_degrees()));
+            ui.label(format!("near:   {:.4}", state.orbit.near));
+            ui.label(format!("far:    {:.4}", state.orbit.far));
+        }
     }
 }
 
