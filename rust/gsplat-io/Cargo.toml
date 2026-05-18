@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 bytemuck.workspace = true
 clap.workspace = true
+flate2.workspace = true
 glam.workspace = true
 gsplat-types.workspace = true
 ply-rs.workspace = true

@@ -1,7 +1,10 @@
 //! SPZ — a compact binary scene format for gsplat_rs.
 //!
 //! Layout (little-endian):
-//! - Header (16 B): `[b"GSPZ", version: u32, count: u32, sh_degree: u32]`.
+//! - Header (16 B, uncompressed): `[b"GSPZ", version: u32, count: u32, sh_degree: u32]`.
+//! - Body (gzip-compressed): the SoA stream below.
+//!
+//! Body stream:
 //! - positions:  count × 12 B (3 × f32). Precision-sensitive; kept raw.
 //! - rotations:  count × 4 B  (4 × i8, byte / 127 → quat component in [-1, 1]).
 //! - scales:     count × 12 B (3 × f32 log-scale). Wide range, kept raw.
@@ -9,16 +12,19 @@
 //! - sh_dc:      count × 12 B (3 × f32).
 //! - sh_rest:    count × rest_floats × 1 B (i8, byte / 127 × SH_REST_SCALE).
 //!
-//! At SH-0 (luigi.ply, garden.splat) per-splat size is 44 B; at SH-3
-//! (train_30k.ply) it's 89 B. PLY/.splat are 248 B / 32 B respectively.
+//! At SH-0 the uncompressed body is 44 B/splat; at SH-3 it's 89 B/splat.
+//! After gzip the on-disk size drops further (positions/scales are typically
+//! compressible due to spatial coherence).
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use glam::Vec3;
 use gsplat_types::{Gaussians, ShDegree};
 
@@ -51,18 +57,23 @@ pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
     let opacity_bytes = count * 4;
     let sh_dc_bytes = count * 12;
     let sh_rest_bytes = count * rest_per;
-    let expected = HEADER_BYTES + pos_bytes + rot_bytes + scale_bytes + opacity_bytes + sh_dc_bytes
+    let body_bytes = pos_bytes + rot_bytes + scale_bytes + opacity_bytes + sh_dc_bytes
         + sh_rest_bytes;
-    assert_eq!(bytes.len(), expected);
 
-    let mut off = HEADER_BYTES;
+    let mut body = Vec::with_capacity(body_bytes);
+    GzDecoder::new(&bytes[HEADER_BYTES..])
+        .read_to_end(&mut body)
+        .unwrap();
+    assert_eq!(body.len(), body_bytes);
+
+    let mut off = 0;
     let positions: Vec<Vec3> = (0..count)
         .map(|i| {
             let p = off + i * 12;
             Vec3::new(
-                f32::from_le_bytes(bytes[p..p + 4].try_into().unwrap()),
-                f32::from_le_bytes(bytes[p + 4..p + 8].try_into().unwrap()),
-                f32::from_le_bytes(bytes[p + 8..p + 12].try_into().unwrap()),
+                f32::from_le_bytes(body[p..p + 4].try_into().unwrap()),
+                f32::from_le_bytes(body[p + 4..p + 8].try_into().unwrap()),
+                f32::from_le_bytes(body[p + 8..p + 12].try_into().unwrap()),
             )
         })
         .collect();
@@ -72,10 +83,10 @@ pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
         .map(|i| {
             let p = off + i * 4;
             [
-                (bytes[p] as i8) as f32 / 127.0,
-                (bytes[p + 1] as i8) as f32 / 127.0,
-                (bytes[p + 2] as i8) as f32 / 127.0,
-                (bytes[p + 3] as i8) as f32 / 127.0,
+                (body[p] as i8) as f32 / 127.0,
+                (body[p + 1] as i8) as f32 / 127.0,
+                (body[p + 2] as i8) as f32 / 127.0,
+                (body[p + 3] as i8) as f32 / 127.0,
             ]
         })
         .collect();
@@ -85,9 +96,9 @@ pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
         .map(|i| {
             let p = off + i * 12;
             Vec3::new(
-                f32::from_le_bytes(bytes[p..p + 4].try_into().unwrap()),
-                f32::from_le_bytes(bytes[p + 4..p + 8].try_into().unwrap()),
-                f32::from_le_bytes(bytes[p + 8..p + 12].try_into().unwrap()),
+                f32::from_le_bytes(body[p..p + 4].try_into().unwrap()),
+                f32::from_le_bytes(body[p + 4..p + 8].try_into().unwrap()),
+                f32::from_le_bytes(body[p + 8..p + 12].try_into().unwrap()),
             )
         })
         .collect();
@@ -96,7 +107,7 @@ pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
     let opacity: Vec<f32> = (0..count)
         .map(|i| {
             let p = off + i * 4;
-            f32::from_le_bytes(bytes[p..p + 4].try_into().unwrap())
+            f32::from_le_bytes(body[p..p + 4].try_into().unwrap())
         })
         .collect();
     off += opacity_bytes;
@@ -105,15 +116,15 @@ pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
         .map(|i| {
             let p = off + i * 12;
             Vec3::new(
-                f32::from_le_bytes(bytes[p..p + 4].try_into().unwrap()),
-                f32::from_le_bytes(bytes[p + 4..p + 8].try_into().unwrap()),
-                f32::from_le_bytes(bytes[p + 8..p + 12].try_into().unwrap()),
+                f32::from_le_bytes(body[p..p + 4].try_into().unwrap()),
+                f32::from_le_bytes(body[p + 4..p + 8].try_into().unwrap()),
+                f32::from_le_bytes(body[p + 8..p + 12].try_into().unwrap()),
             )
         })
         .collect();
     off += sh_dc_bytes;
 
-    let sh_rest: Vec<f32> = bytes[off..off + sh_rest_bytes]
+    let sh_rest: Vec<f32> = body[off..off + sh_rest_bytes]
         .iter()
         .map(|b| (*b as i8) as f32 / 127.0 * SH_REST_SCALE)
         .collect();
@@ -133,42 +144,45 @@ pub fn encode_spz(gaussians: &Gaussians) -> Vec<u8> {
     let rest_per = sh_degree.rest_floats_per_gaussian();
     assert_eq!(gaussians.sh_rest.len(), count * rest_per);
 
-    let mut out = Vec::with_capacity(
-        HEADER_BYTES + count * (12 + 4 + 12 + 4 + 12 + rest_per),
-    );
+    let mut body = Vec::with_capacity(count * (12 + 4 + 12 + 4 + 12 + rest_per));
+    for p in &gaussians.positions {
+        body.extend_from_slice(&p.x.to_le_bytes());
+        body.extend_from_slice(&p.y.to_le_bytes());
+        body.extend_from_slice(&p.z.to_le_bytes());
+    }
+    for q in &gaussians.rotation {
+        for c in q {
+            let v = (c.clamp(-1.0, 1.0) * 127.0).round() as i8;
+            body.push(v as u8);
+        }
+    }
+    for s in &gaussians.scale {
+        body.extend_from_slice(&s.x.to_le_bytes());
+        body.extend_from_slice(&s.y.to_le_bytes());
+        body.extend_from_slice(&s.z.to_le_bytes());
+    }
+    for o in &gaussians.opacity {
+        body.extend_from_slice(&o.to_le_bytes());
+    }
+    for dc in &gaussians.sh_dc {
+        body.extend_from_slice(&dc.x.to_le_bytes());
+        body.extend_from_slice(&dc.y.to_le_bytes());
+        body.extend_from_slice(&dc.z.to_le_bytes());
+    }
+    for r in &gaussians.sh_rest {
+        let v = ((r / SH_REST_SCALE).clamp(-1.0, 1.0) * 127.0).round() as i8;
+        body.push(v as u8);
+    }
+
+    let mut out = Vec::with_capacity(HEADER_BYTES + body.len());
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&(count as u32).to_le_bytes());
     out.extend_from_slice(&u32::from(sh_degree.get()).to_le_bytes());
 
-    for p in &gaussians.positions {
-        out.extend_from_slice(&p.x.to_le_bytes());
-        out.extend_from_slice(&p.y.to_le_bytes());
-        out.extend_from_slice(&p.z.to_le_bytes());
-    }
-    for q in &gaussians.rotation {
-        for c in q {
-            let v = (c.clamp(-1.0, 1.0) * 127.0).round() as i8;
-            out.push(v as u8);
-        }
-    }
-    for s in &gaussians.scale {
-        out.extend_from_slice(&s.x.to_le_bytes());
-        out.extend_from_slice(&s.y.to_le_bytes());
-        out.extend_from_slice(&s.z.to_le_bytes());
-    }
-    for o in &gaussians.opacity {
-        out.extend_from_slice(&o.to_le_bytes());
-    }
-    for dc in &gaussians.sh_dc {
-        out.extend_from_slice(&dc.x.to_le_bytes());
-        out.extend_from_slice(&dc.y.to_le_bytes());
-        out.extend_from_slice(&dc.z.to_le_bytes());
-    }
-    for r in &gaussians.sh_rest {
-        let v = ((r / SH_REST_SCALE).clamp(-1.0, 1.0) * 127.0).round() as i8;
-        out.push(v as u8);
-    }
+    let mut gz = GzEncoder::new(&mut out, Compression::default());
+    gz.write_all(&body).unwrap();
+    gz.finish().unwrap();
     out
 }
 
