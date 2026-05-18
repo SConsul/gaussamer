@@ -277,7 +277,7 @@ impl Renderer {
         camera: &Camera,
         viewport: (u32, u32),
     ) -> RenderTimings {
-        use std::time::Instant;
+        use web_time::Instant;
         let total_start = Instant::now();
         assert_eq!(positions.len() as u32, resources.count);
         let (width, height) = viewport;

@@ -3,8 +3,10 @@ members = [
   "gsplat-io",
   "gsplat-profiler",
   "gsplat-render",
+  "gsplat-serve",
   "gsplat-types",
   "gsplat-viewer",
+  "gsplat-web",
 ]
 resolver = "2"
 
@@ -23,14 +25,18 @@ new_without_default = "allow"
 [workspace.dependencies]
 anyhow = "1"
 bytemuck = { version = "1.18", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
 egui = "0.34"
 egui-wgpu = "0.34"
-egui-winit = "0.34"
+egui-winit = { version = "0.34", default-features = false, features = [
+  "links",
+] }
 glam = { version = "0.29", features = ["bytemuck"] }
 gsplat-io = { path = "gsplat-io", version = "0.1.0" }
 gsplat-profiler = { path = "gsplat-profiler", version = "0.1.0" }
 gsplat-render = { path = "gsplat-render", version = "0.1.0" }
 gsplat-types = { path = "gsplat-types", version = "0.1.0" }
+gsplat-viewer = { path = "gsplat-viewer", version = "0.1.0" }
 hdrhistogram = "7"
 image = { version = "0.25", default-features = false, features = ["png"] }
 memmap2 = "0.9"
@@ -41,9 +47,15 @@ rayon = "1.10"
 thiserror = "1"
 tokio = { version = "1", default-features = false }
 tracing = "0.1"
+tiny_http = "0.12"
 tracing-chrome = "0.7"
 tracing-subscriber = "0.3"
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+web-time = "1"
 wgpu = "29"
 winit = "0.30"
 

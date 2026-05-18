@@ -1,5 +1,9 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::BufReader;
+use std::io::{Cursor, Read};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use glam::Vec3;
