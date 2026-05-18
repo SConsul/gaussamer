@@ -138,17 +138,27 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let g_idx = sort[iid];
     let g = gaussians[g_idx];
     let world_pos = g.pos.xyz;
-    let opacity_logit = g.scale_opacity.w;
 
+    // Cheap clip-space cull first: behind camera + coarse NDC. clip.w = −view_pos.z
+    // for a perspective_rh projection, so the behind-camera check is identical
+    // to the later view_pos.z ≥ −0.01.
+    let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
+    if clip_center.w <= 0.01 {
+        return degenerate();
+    }
+    let slack = 1.5 * clip_center.w;
+    if clip_center.x < -slack || clip_center.x > slack
+        || clip_center.y < -slack || clip_center.y > slack {
+        return degenerate();
+    }
+
+    let opacity_logit = g.scale_opacity.w;
     let opacity = 1.0 / (1.0 + exp(-opacity_logit));
     if opacity < 0.01 {
         return degenerate();
     }
 
     let view_pos = (camera.view * vec4<f32>(world_pos, 1.0)).xyz;
-    if view_pos.z >= -0.01 {
-        return degenerate();
-    }
 
     let scale = exp(g.scale_opacity.xyz);
     let rotation = quat_to_mat3(g.rot);
@@ -187,7 +197,6 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         return degenerate();
     }
 
-    let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
     let ndc_xy = clip_center.xy / clip_center.w;
     let radius_ndc = vec2<f32>(
         radius_px * 2.0 / camera.viewport.x,
