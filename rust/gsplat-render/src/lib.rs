@@ -26,6 +26,12 @@ pub struct Renderer {
 pub struct SplatsResources {
     bind_group: wgpu::BindGroup,
     count: u32,
+    /// Per-splat `(world_radius_max, sigmoid_opacity)`. world_radius_max is
+    /// `3 · max(exp(scale))` — an upper bound on the splat's screen radius
+    /// scaled by `focal_x / |view_z|`. Used at frame time to safely pre-cull
+    /// splats the GPU would have rejected via its importance test (accounting
+    /// for the GPU's 0.3 cov2D floor that imposes a ~1.64-px baseline radius).
+    cpu_cull_proxy: Vec<[f32; 2]>,
     sh_degree: u8,
     sort_buf: wgpu::Buffer,
     ubo: wgpu::Buffer,
@@ -251,6 +257,14 @@ impl Renderer {
                 }
             })
             .collect();
+        let cpu_cull_proxy: Vec<[f32; 2]> = (0..count)
+            .map(|i| {
+                let s = gaussians.scale[i];
+                let max_world_radius = 3.0 * s.x.exp().max(s.y.exp()).max(s.z.exp());
+                let op = 1.0 / (1.0 + (-gaussians.opacity[i]).exp());
+                [max_world_radius, op]
+            })
+            .collect();
         let gbuf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -303,6 +317,7 @@ impl Renderer {
         SplatsResources {
             bind_group,
             count: count as u32,
+            cpu_cull_proxy,
             sh_degree: gaussians.sh_degree.get(),
             sort_buf,
             ubo,
@@ -334,39 +349,81 @@ impl Renderer {
         let (width, height) = viewport;
 
         let view_m = camera.view;
+        // Importance pre-cull (matches splats.wgsl GPU `radius_px * opacity < 1.75`).
+        // The CPU estimate over-counts splats GPU would draw — actual screen radius
+        // ≤ world-radius * focal / |view_z|, plus the GPU's ~1.64-px baseline from the
+        // 0.3 cov2D floor. We compare against the *minimum* GPU radius (1.64) when the
+        // proxy is small; otherwise the proxy itself. Splats whose worst-case
+        // `radius * opacity < 1.75` are guaranteed to be culled by the GPU.
+        const GPU_IMPORTANCE_CULL: f32 = 1.75;
+        const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167; // 3 * sqrt(0.3)
+        let proj00 = camera.proj.x_axis.x;
+        let focal_x = (viewport.0 as f32) * 0.5 * proj00;
+        let cull_proxy = &resources.cpu_cull_proxy;
         let sort_start = Instant::now();
         #[cfg(not(target_arch = "wasm32"))]
-        let sort_idx: Vec<u32> = {
+        let (sort_idx, visible) = {
             use rayon::prelude::*;
-            // Rayon coordination overhead dominates below ~100k items —
-            // single-thread sort wins on small scenes.
             if positions.len() < 100_000 {
                 let mut pairs: Vec<u64> = positions
                     .iter()
                     .enumerate()
-                    .map(|(i, p)| pack_depth_idx((view_m * p.extend(1.0)).z, i as u32))
+                    .map(|(i, p)| {
+                        cull_pack(
+                            view_m * p.extend(1.0),
+                            cull_proxy[i],
+                            focal_x,
+                            GPU_RADIUS_FLOOR_PX,
+                            GPU_IMPORTANCE_CULL,
+                            i as u32,
+                        )
+                    })
                     .collect();
                 pairs.sort_unstable();
-                pairs.into_iter().map(|p| p as u32).collect()
+                let v = pairs.partition_point(|&p| p < CULL_SENTINEL);
+                let sort_idx: Vec<u32> = pairs[..v].iter().map(|p| *p as u32).collect();
+                (sort_idx, v)
             } else {
                 let mut pairs: Vec<u64> = positions
                     .par_iter()
                     .enumerate()
-                    .map(|(i, p)| pack_depth_idx((view_m * p.extend(1.0)).z, i as u32))
+                    .map(|(i, p)| {
+                        cull_pack(
+                            view_m * p.extend(1.0),
+                            cull_proxy[i],
+                            focal_x,
+                            GPU_RADIUS_FLOOR_PX,
+                            GPU_IMPORTANCE_CULL,
+                            i as u32,
+                        )
+                    })
                     .collect();
                 pairs.par_sort_unstable();
-                pairs.into_par_iter().map(|p| p as u32).collect()
+                let v = pairs.partition_point(|&p| p < CULL_SENTINEL);
+                let sort_idx: Vec<u32> = pairs[..v].par_iter().map(|p| *p as u32).collect();
+                (sort_idx, v)
             }
         };
         #[cfg(target_arch = "wasm32")]
-        let sort_idx: Vec<u32> = {
+        let (sort_idx, visible) = {
             let mut pairs: Vec<u64> = positions
                 .iter()
                 .enumerate()
-                .map(|(i, p)| pack_depth_idx((view_m * p.extend(1.0)).z, i as u32))
+                .map(|(i, p)| {
+                    cull_pack(
+                        view_m * p.extend(1.0),
+                        cull_proxy[i],
+                        focal_x,
+                        GPU_RADIUS_FLOOR_PX,
+                        GPU_IMPORTANCE_CULL,
+                        i as u32,
+                    )
+                })
                 .collect();
             pairs.sort_unstable();
-            pairs.into_iter().map(|p| p as u32).collect()
+            let v = pairs.partition_point(|&p| p < CULL_SENTINEL);
+            let sort_idx: Vec<u32> = pairs[..v].iter().map(|p| *p as u32).collect();
+            (sort_idx, v)
         };
         let sort_elapsed = sort_start.elapsed();
 
@@ -400,7 +457,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.splats_pipeline);
             pass.set_bind_group(0, &resources.bind_group, &[]);
-            pass.draw(0..6, 0..resources.count);
+            pass.draw(0..6, 0..visible as u32);
         }
         let encode_elapsed = encode_start.elapsed();
         let submit_start = Instant::now();
@@ -693,6 +750,35 @@ impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
             _pad: 0,
         }
     }
+}
+
+/// Sort key parked at the end of the array for splats the CPU pre-cull rejects.
+/// Larger than any sortable encoding of finite negative depth (the only depths
+/// surviving splats produce), so ascending sort leaves them at the tail and
+/// <code>partition_point</code> recovers the visible-count boundary.
+const CULL_SENTINEL: u64 = (0xFF80_0000u64) << 32;
+
+fn cull_pack(
+    view_pos: glam::Vec4,
+    cull_proxy: [f32; 2],
+    focal_x: f32,
+    gpu_radius_floor_px: f32,
+    importance_cull: f32,
+    idx: u32,
+) -> u64 {
+    let z = view_pos.z;
+    if z >= -0.01 {
+        return CULL_SENTINEL;
+    }
+    let [world_radius_max, opacity] = cull_proxy;
+    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z);
+    // GPU's actual radius_px ≥ max(true_screen_radius, gpu_radius_floor_px).
+    // True ≤ proxy. Upper bound on GPU's radius_px is max(proxy, gpu_radius_floor_px).
+    let upper_importance = proxy_screen_radius.max(gpu_radius_floor_px) * opacity;
+    if upper_importance < importance_cull {
+        return CULL_SENTINEL;
+    }
+    pack_depth_idx(z, idx)
 }
 
 /// Pack (depth: f32, idx: u32) into a u64 whose natural ordering matches
