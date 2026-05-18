@@ -1029,6 +1029,8 @@ name = "gsplat-io"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "clap",
+ "flate2",
  "glam",
  "gsplat-types",
  "memmap2",
