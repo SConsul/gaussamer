@@ -151,11 +151,12 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         return degenerate();
     }
 
+    // sigmoid(opacity_logit) < 0.01  iff  opacity_logit < log(0.01/0.99) ≈ -4.595
     let opacity_logit = g.scale_opacity.w;
-    let opacity = 1.0 / (1.0 + exp(-opacity_logit));
-    if opacity < 0.01 {
+    if opacity_logit < -4.595 {
         return degenerate();
     }
+    let opacity = 1.0 / (1.0 + exp(-opacity_logit));
 
     let view_pos = vec3<f32>(
         clip_center.x * camera.screen_to_view.x,
