@@ -198,6 +198,13 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let disc = sqrt(max(mid * mid - det, 0.0));
     let radius_px = 3.0 * sqrt(max(mid + disc, 0.0));
 
+    // Importance cull: small splats with low opacity contribute < 1/255 even
+    // at peak intensity, so they're invisible. radius * opacity < threshold
+    // captures this jointly.
+    if radius_px * opacity < 1.5 {
+        return degenerate();
+    }
+
     let ndc_xy = clip_center.xy / clip_center.w;
     let radius_ndc = vec2<f32>(
         radius_px * 2.0 / camera.viewport.x,
