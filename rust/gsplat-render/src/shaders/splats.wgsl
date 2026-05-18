@@ -183,6 +183,9 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let mid = 0.5 * (a + c);
     let disc = sqrt(max(mid * mid - det, 0.0));
     let radius_px = 3.0 * sqrt(max(mid + disc, 0.0));
+    if radius_px < 0.5 {
+        return degenerate();
+    }
 
     let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
     let ndc_xy = clip_center.xy / clip_center.w;
