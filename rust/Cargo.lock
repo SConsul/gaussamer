@@ -1030,6 +1030,7 @@ dependencies = [
  "tracing",
  "tracing-chrome",
  "tracing-subscriber",
+ "web-time",
 ]
 
 [[package]]
@@ -1043,6 +1044,7 @@ dependencies = [
  "image",
  "pollster",
  "rayon",
+ "web-time",
  "wgpu",
 ]
 
@@ -1079,6 +1081,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "web-time",
  "wgpu",
  "winit",
 ]

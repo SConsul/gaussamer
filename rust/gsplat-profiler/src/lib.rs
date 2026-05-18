@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use web_time::Instant;
 
 use hdrhistogram::Histogram;
 use tracing_chrome::{ChromeLayerBuilder, FlushGuard};

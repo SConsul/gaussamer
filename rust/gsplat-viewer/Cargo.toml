@@ -27,6 +27,7 @@ gsplat-io.workspace = true
 gsplat-profiler.workspace = true
 gsplat-render.workspace = true
 gsplat-types.workspace = true
+web-time.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 
