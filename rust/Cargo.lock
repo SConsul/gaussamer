@@ -1011,6 +1011,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gsplat-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "glam",
+ "gsplat-io",
+ "gsplat-render",
+ "gsplat-types",
+ "image",
+ "web-time",
+ "wgpu",
+]
+
+[[package]]
 name = "gsplat-io"
 version = "0.1.0"
 dependencies = [

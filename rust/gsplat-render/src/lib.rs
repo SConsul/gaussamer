@@ -48,6 +48,17 @@ impl Renderer {
         &self.device
     }
 
+    /// Block CPU until all previously submitted GPU work completes. Used by
+    /// the bench harness to make per-frame wall-time include GPU pass time.
+    pub fn poll(&self) {
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+    }
+
     pub const fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
@@ -496,7 +507,7 @@ impl Renderer {
         self.read_back_texture(width, height, &texture)
     }
 
-    fn make_output_texture(&self, width: u32, height: u32) -> wgpu::Texture {
+    pub fn make_output_texture(&self, width: u32, height: u32) -> wgpu::Texture {
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("output"),
             size: wgpu::Extent3d {
@@ -513,7 +524,7 @@ impl Renderer {
         })
     }
 
-    fn read_back_texture(&self, width: u32, height: u32, texture: &wgpu::Texture) -> Vec<u8> {
+    pub fn read_back_texture(&self, width: u32, height: u32, texture: &wgpu::Texture) -> Vec<u8> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
