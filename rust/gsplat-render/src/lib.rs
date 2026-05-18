@@ -355,7 +355,11 @@ impl Renderer {
         // 0.3 cov2D floor. We compare against the *minimum* GPU radius (1.64) when the
         // proxy is small; otherwise the proxy itself. Splats whose worst-case
         // `radius * opacity < 1.75` are guaranteed to be culled by the GPU.
-        const GPU_IMPORTANCE_CULL: f32 = 1.75;
+        // CPU pre-cull is conservative — GPU's actual radius bound includes
+        // off-axis projection effects we can't easily reproduce. A 1.0-px
+        // threshold (well under the GPU's 1.75 import cull) only cuts splats
+        // that are unambiguously below the visibility floor.
+        const GPU_IMPORTANCE_CULL: f32 = 1.0;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167; // 3 * sqrt(0.3)
         let proj00 = camera.proj.x_axis.x;
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
