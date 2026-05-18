@@ -699,14 +699,14 @@ const fn pack_depth_idx(depth: f32, idx: u32) -> u64 {
 
 fn pad_sh_rest_to_deg3(sh_rest: &[f32], count: usize, degree: gsplat_types::ShDegree) -> Vec<f32> {
     let rest_per = degree.rest_floats_per_gaussian();
-    let mut padded = vec![0.0_f32; count * 45];
     if rest_per == 0 {
-        return padded;
+        // VS never reads sh_rest at sh_degree=0, but the binding still needs a
+        // backing buffer with some size — return the smallest possible stub.
+        return vec![0.0_f32; 4];
     }
     assert_eq!(sh_rest.len(), count * rest_per);
     if rest_per == 45 {
-        padded.copy_from_slice(sh_rest);
-        return padded;
+        return sh_rest.to_vec();
     }
     panic!(
         "sh_degree {} pad-to-45 not implemented; seed corpus only has 0 and 3",
