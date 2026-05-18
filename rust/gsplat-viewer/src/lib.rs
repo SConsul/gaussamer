@@ -184,6 +184,18 @@ pub fn run_app(gaussians: Gaussians) {
     event_loop.spawn_app(app);
 }
 
+#[cfg(target_arch = "wasm32")]
+fn boot_log(msg: &str) {
+    web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(
+        "gsplat-viewer: {msg}"
+    )));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn boot_log(msg: &str) {
+    eprintln!("gsplat-viewer: {msg}");
+}
+
 async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY | wgpu::Backends::BROWSER_WEBGPU,
@@ -192,7 +204,9 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
         display: None,
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
     });
+    boot_log("creating surface");
     let surface = instance.create_surface(window.clone()).unwrap();
+    boot_log("requesting adapter");
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -201,11 +215,24 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
         })
         .await
         .unwrap();
+    let info = adapter.get_info();
+    boot_log(&format!(
+        "adapter: {} ({:?}, backend {:?})",
+        info.name, info.device_type, info.backend
+    ));
+    // On wasm, WebGPU's spec-default limits are the safe ask. Requesting
+    // adapter.limits() works on native but may exceed what some browsers
+    // grant during request_device.
+    #[cfg(target_arch = "wasm32")]
+    let req_limits = wgpu::Limits::defaults().using_resolution(adapter.limits());
+    #[cfg(not(target_arch = "wasm32"))]
+    let req_limits = adapter.limits();
+    boot_log("requesting device");
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: None,
             required_features: wgpu::Features::empty(),
-            required_limits: adapter.limits(),
+            required_limits: req_limits,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::default(),
@@ -220,17 +247,32 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
         .copied()
         .find(|f| !f.is_srgb())
         .unwrap_or(surface_caps.formats[0]);
+    // Prefer Opaque so what we render is what the user sees, regardless of
+    // any premultiplied-alpha quirks during canvas composition.
+    let alpha_mode = if surface_caps
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::Opaque)
+    {
+        wgpu::CompositeAlphaMode::Opaque
+    } else {
+        surface_caps.alpha_modes[0]
+    };
+    boot_log(&format!(
+        "surface format={format:?} alpha_mode={alpha_mode:?} size={}x{}",
+        size.width, size.height
+    ));
     let surface_config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         width: size.width.max(1),
         height: size.height.max(1),
         present_mode: wgpu::PresentMode::AutoVsync,
-        alpha_mode: surface_caps.alpha_modes[0],
+        alpha_mode,
         view_formats: vec![],
         desired_maximum_frame_latency: 2,
     };
     surface.configure(&device, &surface_config);
+    boot_log("surface configured");
 
     let renderer = Renderer::from_device(device, queue, format);
     let resources = renderer.build_splats_resources(&gaussians);
