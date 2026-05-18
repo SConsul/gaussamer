@@ -12,9 +12,15 @@ workspace = true
 
 [dependencies]
 bytemuck.workspace = true
+clap.workspace = true
 glam.workspace = true
 gsplat-types.workspace = true
 ply-rs.workspace = true
+
+[[bin]]
+name = "to_spz"
+path = "src/bin/to_spz.rs"
+required-features = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2.workspace = true
