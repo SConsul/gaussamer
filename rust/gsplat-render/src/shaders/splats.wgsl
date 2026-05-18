@@ -201,7 +201,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     // Importance cull: small splats with low opacity contribute < 1/255 even
     // at peak intensity, so they're invisible. radius * opacity < threshold
     // captures this jointly.
-    if radius_px * opacity < 1.75 {
+    if radius_px * opacity < 1.85 {
         return degenerate();
     }
 
