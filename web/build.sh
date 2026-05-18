@@ -22,7 +22,7 @@ fi
   "target/wasm32-unknown-unknown/release/gsplat_web.wasm"
 
 echo
-echo "Build complete. Serve $ROOT/web/ with the bundled Rust server:"
-echo "  cd $ROOT/rust && cargo run -p gsplat-serve -r -- $ROOT/web"
+echo "Build complete. Serve $ROOT/web/ + $ROOT/data/ with the bundled Rust server:"
+echo "  cd $ROOT/rust && cargo run -p gsplat-serve -r -- $ROOT/web $ROOT/data"
 echo "Then open http://localhost:8000/?scene=<your-scene.ply>"
-echo "Place .ply / .splat files inside $ROOT/web/ next to index.html."
+echo "Files in $ROOT/data/ (or anywhere passed as extra dir) are served as-is — no copy needed."

@@ -5,17 +5,34 @@ use std::path::{Path, PathBuf};
 use tiny_http::{Header, Response, Server};
 
 fn main() {
-    let mut args = env::args().skip(1);
-    let dir: PathBuf = args.next().unwrap_or_else(|| "web".to_string()).into();
-    let port: u16 = args
-        .next()
-        .unwrap_or_else(|| "8000".to_string())
-        .parse()
-        .unwrap();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut port: u16 = 8000;
+    let raw: Vec<String> = env::args().skip(1).collect();
+    let mut i = 0;
+    while i < raw.len() {
+        let a = &raw[i];
+        if a == "--port" || a == "-p" {
+            port = raw[i + 1].parse().unwrap();
+            i += 2;
+        } else if a == "-h" || a == "--help" {
+            eprintln!("usage: gsplat-serve <dir>... [--port N]");
+            eprintln!("  later <dir>s are searched for files not found in earlier <dir>s");
+            std::process::exit(0);
+        } else {
+            dirs.push(PathBuf::from(a));
+            i += 1;
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push("web".into());
+    }
+    let dirs: Vec<PathBuf> = dirs.iter().map(|d| d.canonicalize().unwrap()).collect();
 
-    let dir = dir.canonicalize().unwrap();
     let server = Server::http(("0.0.0.0", port)).unwrap();
-    eprintln!("serving {} on http://localhost:{port}", dir.display());
+    eprintln!("serving on http://localhost:{port}");
+    for d in &dirs {
+        eprintln!("  {}", d.display());
+    }
 
     for req in server.incoming_requests() {
         let rel: String = {
@@ -28,18 +45,17 @@ fn main() {
             }
             .to_string()
         };
-        let path = dir.join(&rel);
 
-        // Block path traversal.
-        if !path.starts_with(&dir) {
-            if let Err(e) = req.respond(Response::empty(403)) {
-                eprintln!("respond 403: {e}");
+        let hit = dirs.iter().find_map(|root| {
+            let path = root.join(&rel);
+            if !path.starts_with(root) {
+                return None;
             }
-            continue;
-        }
+            fs::read(&path).ok().map(|bytes| (path, bytes))
+        });
 
-        match fs::read(&path) {
-            Ok(bytes) => {
+        match hit {
+            Some((path, bytes)) => {
                 let ct = Header::from_bytes(&b"Content-Type"[..], content_type(&path).as_bytes())
                     .unwrap();
                 // COOP+COEP unlock SharedArrayBuffer for future rayon-on-wasm work.
@@ -57,7 +73,7 @@ fn main() {
                     eprintln!("respond 200 {rel}: {e}");
                 }
             }
-            Err(_) => {
+            None => {
                 eprintln!("404 {rel}");
                 if let Err(e) = req.respond(Response::empty(404)) {
                     eprintln!("respond 404: {e}");

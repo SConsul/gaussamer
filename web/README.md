@@ -13,15 +13,17 @@ cargo install wasm-bindgen-cli   # must match the wasm-bindgen crate version
 
 ```sh
 ./web/build.sh
-cp data/luigi.ply web/                # any .ply or .splat
-cd rust && cargo run -p gsplat-serve -r -- ../web
+cd rust && cargo run -p gsplat-serve -r -- ../web ../data
 ```
 
-Then open <http://localhost:8000/?scene=luigi.ply>.
+Then open <http://localhost:8000/?scene=luigi.ply>. Scene files live in `data/` —
+they're served in place; no copy into `web/` needed. Pass any extra dirs as more
+positional args to `gsplat-serve`; lookups try them in order.
 
 ## URL parameters
 
-- `?scene=<filename>` — picks the file under `web/` to fetch. Defaults to `scene.ply`.
+- `?scene=<filename>` — picks the file to fetch (resolved against each dir passed
+  to `gsplat-serve` in order). Defaults to `scene.ply`.
 
 ## Controls
 
@@ -39,7 +41,7 @@ web/
   index.html         — entry page (loads pkg/gsplat_web.js, has #gsplat-canvas)
   build.sh           — cargo build --target wasm32 + wasm-bindgen
   pkg/               — generated; the wasm + JS glue (gitignored)
-  *.ply / *.splat    — scene files placed here for fetch() (gitignored)
+data/                — scene .ply / .splat files (gitignored, served read-only)
 ```
 
 `gsplat-serve` (the workspace's `cargo run -p gsplat-serve`) sets `Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp` on every response, which unlocks `SharedArrayBuffer` so a future rayon-on-wasm pass can use it for the depth sort.
