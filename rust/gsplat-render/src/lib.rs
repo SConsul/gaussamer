@@ -24,10 +24,11 @@ pub struct Renderer {
 }
 
 pub struct SplatsResources {
+    bind_group: wgpu::BindGroup,
     count: u32,
-    gbuf: wgpu::Buffer,
     sh_degree: u8,
-    sh_rest_buf: wgpu::Buffer,
+    sort_buf: wgpu::Buffer,
+    ubo: wgpu::Buffer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -261,11 +262,46 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&sh_rest_padded),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        let sort_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splats.sort"),
+            size: (count as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ubo = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splats.ubo"),
+            size: std::mem::size_of::<SplatsCameraUbo>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("splats.bind_group"),
+            layout: &self.splats_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: sort_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: sh_rest_buf.as_entire_binding(),
+                },
+            ],
+        });
         SplatsResources {
+            bind_group,
             count: count as u32,
-            gbuf,
             sh_degree: gaussians.sh_degree.get(),
-            sh_rest_buf,
+            sort_buf,
+            ubo,
         }
     }
 
@@ -298,65 +334,33 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let sort_idx: Vec<u32> = {
             use rayon::prelude::*;
-            let depth: Vec<f32> = positions
+            let mut pairs: Vec<u64> = positions
                 .par_iter()
-                .map(|p| (view_m * p.extend(1.0)).z)
+                .enumerate()
+                .map(|(i, p)| pack_depth_idx((view_m * p.extend(1.0)).z, i as u32))
                 .collect();
-            let mut idx: Vec<u32> = (0..resources.count).collect();
-            idx.par_sort_unstable_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
-            idx
+            pairs.par_sort_unstable();
+            pairs.into_par_iter().map(|p| p as u32).collect()
         };
         #[cfg(target_arch = "wasm32")]
         let sort_idx: Vec<u32> = {
-            let depth: Vec<f32> = positions
+            let mut pairs: Vec<u64> = positions
                 .iter()
-                .map(|p| (view_m * p.extend(1.0)).z)
+                .enumerate()
+                .map(|(i, p)| pack_depth_idx((view_m * p.extend(1.0)).z, i as u32))
                 .collect();
-            let mut idx: Vec<u32> = (0..resources.count).collect();
-            idx.sort_unstable_by(|a, b| depth[*a as usize].total_cmp(&depth[*b as usize]));
-            idx
+            pairs.sort_unstable();
+            pairs.into_iter().map(|p| p as u32).collect()
         };
         let sort_elapsed = sort_start.elapsed();
 
         let encode_start = Instant::now();
         let camera_ubo =
             SplatsCameraUbo::from((camera, [width as f32, height as f32], resources.sh_degree));
-        let ubuf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("splats.ubo"),
-                contents: bytemuck::bytes_of(&camera_ubo),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let sbuf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("splats.sort"),
-                contents: bytemuck::cast_slice(&sort_idx),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("splats.bind_group"),
-            layout: &self.splats_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ubuf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: resources.gbuf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: sbuf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: resources.sh_rest_buf.as_entire_binding(),
-                },
-            ],
-        });
+        self.queue
+            .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
+        self.queue
+            .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&sort_idx));
 
         let mut encoder = self
             .device
@@ -379,7 +383,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.splats_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &resources.bind_group, &[]);
             pass.draw(0..6, 0..resources.count);
         }
         let encode_elapsed = encode_start.elapsed();
@@ -670,6 +674,23 @@ impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
             _pad: [0; 3],
         }
     }
+}
+
+/// Pack (depth: f32, idx: u32) into a u64 whose natural ordering matches
+/// ascending depth (back-to-front for our view-space z where forward is −z).
+///
+/// The f32→u32 sign-bit trick maps the IEEE 754 binary32 ordering onto the
+/// natural u32 ordering: negative floats become small u32s, the most positive
+/// float becomes u32::MAX. NaNs land at the high end and would mis-sort, but
+/// no NaN reaches this path — depth is a projected world coordinate.
+const fn pack_depth_idx(depth: f32, idx: u32) -> u64 {
+    let bits = depth.to_bits();
+    let key = if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    };
+    ((key as u64) << 32) | (idx as u64)
 }
 
 fn pad_sh_rest_to_deg3(sh_rest: &[f32], count: usize, degree: gsplat_types::ShDegree) -> Vec<f32> {
