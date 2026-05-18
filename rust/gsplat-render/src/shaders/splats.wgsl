@@ -210,7 +210,9 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
     let view_dir = normalize(world_pos - camera.eye.xyz);
     let sh_base = g_idx * 45u;
-    let sh_degree_lod = select(camera.sh_degree, min(camera.sh_degree, 1u), radius_px < 8.0);
+    // 3-tier LOD: tiny → SH-0 only, small → cap at SH-1, big → full.
+    let sh_cap_small = select(camera.sh_degree, min(camera.sh_degree, 1u), radius_px < 8.0);
+    let sh_degree_lod = select(sh_cap_small, 0u, radius_px < 2.0);
 
     let qv = QUAD_VERTS[vid];
     var out: VsOut;
