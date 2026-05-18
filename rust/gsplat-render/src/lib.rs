@@ -365,6 +365,16 @@ impl Renderer {
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
         let cull_proxy = &resources.cpu_cull_proxy;
         let sort_start = Instant::now();
+        let cull = |(i, p): (usize, &glam::Vec3)| -> Option<u64> {
+            cull_pack_opt(
+                view_m * p.extend(1.0),
+                cull_proxy[i],
+                focal_x,
+                GPU_RADIUS_FLOOR_PX,
+                GPU_IMPORTANCE_CULL,
+                i as u32,
+            )
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let (sort_idx, visible) = {
             use rayon::prelude::*;
@@ -372,39 +382,21 @@ impl Renderer {
                 let mut pairs: Vec<u64> = positions
                     .iter()
                     .enumerate()
-                    .map(|(i, p)| {
-                        cull_pack(
-                            view_m * p.extend(1.0),
-                            cull_proxy[i],
-                            focal_x,
-                            GPU_RADIUS_FLOOR_PX,
-                            GPU_IMPORTANCE_CULL,
-                            i as u32,
-                        )
-                    })
+                    .filter_map(cull)
                     .collect();
                 pairs.sort_unstable();
-                let v = pairs.partition_point(|&p| p < CULL_SENTINEL);
-                let sort_idx: Vec<u32> = pairs[..v].iter().map(|p| *p as u32).collect();
+                let v = pairs.len();
+                let sort_idx: Vec<u32> = pairs.iter().map(|p| *p as u32).collect();
                 (sort_idx, v)
             } else {
                 let mut pairs: Vec<u64> = positions
                     .par_iter()
                     .enumerate()
-                    .map(|(i, p)| {
-                        cull_pack(
-                            view_m * p.extend(1.0),
-                            cull_proxy[i],
-                            focal_x,
-                            GPU_RADIUS_FLOOR_PX,
-                            GPU_IMPORTANCE_CULL,
-                            i as u32,
-                        )
-                    })
+                    .filter_map(cull)
                     .collect();
                 pairs.par_sort_unstable();
-                let v = pairs.partition_point(|&p| p < CULL_SENTINEL);
-                let sort_idx: Vec<u32> = pairs[..v].par_iter().map(|p| *p as u32).collect();
+                let v = pairs.len();
+                let sort_idx: Vec<u32> = pairs.par_iter().map(|p| *p as u32).collect();
                 (sort_idx, v)
             }
         };
@@ -413,20 +405,11 @@ impl Renderer {
             let mut pairs: Vec<u64> = positions
                 .iter()
                 .enumerate()
-                .map(|(i, p)| {
-                    cull_pack(
-                        view_m * p.extend(1.0),
-                        cull_proxy[i],
-                        focal_x,
-                        GPU_RADIUS_FLOOR_PX,
-                        GPU_IMPORTANCE_CULL,
-                        i as u32,
-                    )
-                })
+                .filter_map(cull)
                 .collect();
             pairs.sort_unstable();
-            let v = pairs.partition_point(|&p| p < CULL_SENTINEL);
-            let sort_idx: Vec<u32> = pairs[..v].iter().map(|p| *p as u32).collect();
+            let v = pairs.len();
+            let sort_idx: Vec<u32> = pairs.iter().map(|p| *p as u32).collect();
             (sort_idx, v)
         };
         let sort_elapsed = sort_start.elapsed();
@@ -756,33 +739,25 @@ impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
     }
 }
 
-/// Sort key parked at the end of the array for splats the CPU pre-cull rejects.
-/// Larger than any sortable encoding of finite negative depth (the only depths
-/// surviving splats produce), so ascending sort leaves them at the tail and
-/// <code>partition_point</code> recovers the visible-count boundary.
-const CULL_SENTINEL: u64 = (0xFF80_0000u64) << 32;
-
-fn cull_pack(
+fn cull_pack_opt(
     view_pos: glam::Vec4,
     cull_proxy: [f32; 2],
     focal_x: f32,
     gpu_radius_floor_px: f32,
     importance_cull: f32,
     idx: u32,
-) -> u64 {
+) -> Option<u64> {
     let z = view_pos.z;
     if z >= -0.01 {
-        return CULL_SENTINEL;
+        return None;
     }
     let [world_radius_max, opacity] = cull_proxy;
     let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z);
-    // GPU's actual radius_px ≥ max(true_screen_radius, gpu_radius_floor_px).
-    // True ≤ proxy. Upper bound on GPU's radius_px is max(proxy, gpu_radius_floor_px).
     let upper_importance = proxy_screen_radius.max(gpu_radius_floor_px) * opacity;
     if upper_importance < importance_cull {
-        return CULL_SENTINEL;
+        return None;
     }
-    pack_depth_idx(z, idx)
+    Some(pack_depth_idx(z, idx))
 }
 
 /// Pack (depth: f32, idx: u32) into a u64 whose natural ordering matches
