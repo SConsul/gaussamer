@@ -3,6 +3,7 @@ members = [
   "gsplat-io",
   "gsplat-profiler",
   "gsplat-render",
+  "gsplat-serve",
   "gsplat-types",
   "gsplat-viewer",
   "gsplat-web",
@@ -45,6 +46,7 @@ rayon = "1.10"
 thiserror = "1"
 tokio = { version = "1", default-features = false }
 tracing = "0.1"
+tiny_http = "0.12"
 tracing-chrome = "0.7"
 tracing-subscriber = "0.3"
 console_error_panic_hook = "0.1"

@@ -22,7 +22,7 @@ fi
   "target/wasm32-unknown-unknown/release/gsplat_web.wasm"
 
 echo
-echo "Build complete. Serve $ROOT/web/ over HTTP (any static server works):"
-echo "  cd $ROOT/web && python3 -m http.server 8000"
+echo "Build complete. Serve $ROOT/web/ with the bundled Rust server:"
+echo "  cd $ROOT/rust && cargo run -p gsplat-serve -r -- $ROOT/web"
 echo "Then open http://localhost:8000/?scene=<your-scene.ply>"
 echo "Place .ply / .splat files inside $ROOT/web/ next to index.html."
