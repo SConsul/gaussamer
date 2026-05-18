@@ -65,13 +65,13 @@ fn quat_to_mat3(q: vec4<f32>) -> mat3x3<f32> {
     );
 }
 
-fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32) -> vec3<f32> {
+fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32, degree: u32) -> vec3<f32> {
     let x = dir.x;
     let y = dir.y;
     let z = dir.z;
     var color = SH_C0 * dc;
 
-    if camera.sh_degree >= 1u {
+    if degree >= 1u {
         let r1 = vec3<f32>(sh_rest[base +  0u], sh_rest[base +  1u], sh_rest[base +  2u]);
         let g1 = vec3<f32>(sh_rest[base + 15u], sh_rest[base + 16u], sh_rest[base + 17u]);
         let b1 = vec3<f32>(sh_rest[base + 30u], sh_rest[base + 31u], sh_rest[base + 32u]);
@@ -80,7 +80,7 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32) -> vec3<f32> {
         color.g += dot(basis, g1);
         color.b += dot(basis, b1);
     }
-    if camera.sh_degree >= 2u {
+    if degree >= 2u {
         let xx = x*x;
         let yy = y*y;
         let zz = z*z;
@@ -100,7 +100,7 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32) -> vec3<f32> {
             color.b += basis2[i] * sh_rest[base + 33u + i];
         }
     }
-    if camera.sh_degree >= 3u {
+    if degree >= 3u {
         let xx = x*x;
         let yy = y*y;
         let zz = z*z;
@@ -209,6 +209,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
     let view_dir = normalize(world_pos - camera.eye.xyz);
     let sh_base = g_idx * 45u;
+    let sh_degree_lod = select(camera.sh_degree, min(camera.sh_degree, 1u), radius_px < 4.0);
 
     let qv = QUAD_VERTS[vid];
     var out: VsOut;
@@ -220,7 +221,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     );
     out.screen_offset = qv * radius_px;
     out.conic = conic;
-    out.color = eval_sh(view_dir, g.sh_dc.xyz, sh_base);
+    out.color = eval_sh(view_dir, g.sh_dc.xyz, sh_base, sh_degree_lod);
     out.opacity = opacity;
     return out;
 }
