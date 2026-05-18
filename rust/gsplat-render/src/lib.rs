@@ -240,11 +240,15 @@ impl Renderer {
     pub fn build_splats_resources(&self, gaussians: &Gaussians) -> SplatsResources {
         let count = gaussians.count();
         let gpu_data: Vec<GaussianGpu> = (0..count)
-            .map(|i| GaussianGpu {
-                pos: gaussians.positions[i].extend(0.0).into(),
-                rot: gaussians.rotation[i],
-                sh_dc: gaussians.sh_dc[i].extend(0.0).into(),
-                scale_opacity: gaussians.scale[i].extend(gaussians.opacity[i]).into(),
+            .map(|i| {
+                let q = gaussians.rotation[i];
+                let inv = 1.0 / (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                GaussianGpu {
+                    pos: gaussians.positions[i].extend(0.0).into(),
+                    rot: [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv],
+                    sh_dc: gaussians.sh_dc[i].extend(0.0).into(),
+                    scale_opacity: gaussians.scale[i].extend(gaussians.opacity[i]).into(),
+                }
             })
             .collect();
         let gbuf = self
