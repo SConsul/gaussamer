@@ -4,10 +4,9 @@ struct Camera {
     eye: vec4<f32>,
     viewport: vec2<f32>,
     focal: vec2<f32>,
+    screen_to_view: vec2<f32>,
     sh_degree: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    _pad: u32,
 };
 
 struct GaussianGpu {
@@ -158,7 +157,11 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         return degenerate();
     }
 
-    let view_pos = (camera.view * vec4<f32>(world_pos, 1.0)).xyz;
+    let view_pos = vec3<f32>(
+        clip_center.x * camera.screen_to_view.x,
+        clip_center.y * camera.screen_to_view.y,
+        -clip_center.w,
+    );
 
     let scale = exp(g.scale_opacity.xyz);
     let rotation = quat_to_mat3(g.rot);
