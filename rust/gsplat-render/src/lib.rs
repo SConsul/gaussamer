@@ -656,8 +656,9 @@ struct SplatsCameraUbo {
     eye: [f32; 4],
     viewport: [f32; 2],
     focal: [f32; 2],
+    screen_to_view: [f32; 2],
     sh_degree: u32,
-    _pad: [u32; 3],
+    _pad: u32,
 }
 
 impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
@@ -668,14 +669,16 @@ impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
             viewport[0] * 0.5 * proj[0][0],
             viewport[1] * 0.5 * proj[1][1],
         ];
+        let screen_to_view = [viewport[0] * 0.5 / focal[0], viewport[1] * 0.5 / focal[1]];
         Self {
             view_proj: camera.view_proj().to_cols_array_2d(),
             view: camera.view.to_cols_array_2d(),
             eye: camera.eye.extend(1.0).into(),
             viewport,
             focal,
+            screen_to_view,
             sh_degree: sh_degree as u32,
-            _pad: [0; 3],
+            _pad: 0,
         }
     }
 }
