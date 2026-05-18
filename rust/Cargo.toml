@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "gsplat-bench",
   "gsplat-io",
   "gsplat-profiler",
   "gsplat-render",
