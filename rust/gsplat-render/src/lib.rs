@@ -338,13 +338,25 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let sort_idx: Vec<u32> = {
             use rayon::prelude::*;
-            let mut pairs: Vec<u64> = positions
-                .par_iter()
-                .enumerate()
-                .map(|(i, p)| pack_depth_idx((view_m * p.extend(1.0)).z, i as u32))
-                .collect();
-            pairs.par_sort_unstable();
-            pairs.into_par_iter().map(|p| p as u32).collect()
+            // Rayon coordination overhead dominates below ~100k items —
+            // single-thread sort wins on small scenes.
+            if positions.len() < 100_000 {
+                let mut pairs: Vec<u64> = positions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| pack_depth_idx((view_m * p.extend(1.0)).z, i as u32))
+                    .collect();
+                pairs.sort_unstable();
+                pairs.into_iter().map(|p| p as u32).collect()
+            } else {
+                let mut pairs: Vec<u64> = positions
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, p)| pack_depth_idx((view_m * p.extend(1.0)).z, i as u32))
+                    .collect();
+                pairs.par_sort_unstable();
+                pairs.into_par_iter().map(|p| p as u32).collect()
+            }
         };
         #[cfg(target_arch = "wasm32")]
         let sort_idx: Vec<u32> = {
