@@ -15,4 +15,5 @@ name = "gsplat-serve"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
 tiny_http.workspace = true

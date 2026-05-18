@@ -13,17 +13,24 @@ cargo install wasm-bindgen-cli   # must match the wasm-bindgen crate version
 
 ```sh
 ./web/build.sh
-cd rust && cargo run -p gsplat-serve -r -- ../web ../data
+cd rust && cargo run -p gsplat-serve -r -- ../data/luigi.ply
 ```
 
-Then open <http://localhost:8000/?scene=luigi.ply>. Scene files live in `data/` —
-they're served in place; no copy into `web/` needed. Pass any extra dirs as more
-positional args to `gsplat-serve`; lookups try them in order.
+Then open <http://localhost:8000/> — the server redirects you to
+`?scene=luigi.ply` automatically. The scene file is read directly from
+wherever you point it; nothing gets copied.
+
+Custom port:
+
+```sh
+cargo run -p gsplat-serve -r -- ../data/luigi.ply --port 9000
+```
 
 ## URL parameters
 
-- `?scene=<filename>` — picks the file to fetch (resolved against each dir passed
-  to `gsplat-serve` in order). Defaults to `scene.ply`.
+- `?scene=<filename>` — picks the file to fetch. `gsplat-serve` auto-redirects
+  `/` to this query with the basename of the file it was launched with, so you
+  don't normally type this.
 
 ## Controls
 

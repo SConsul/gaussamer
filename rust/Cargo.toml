@@ -25,6 +25,7 @@ new_without_default = "allow"
 [workspace.dependencies]
 anyhow = "1"
 bytemuck = { version = "1.18", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
 egui = "0.34"
 egui-wgpu = "0.34"
 egui-winit = { version = "0.34", default-features = false, features = [
