@@ -341,7 +341,11 @@ impl ApplicationHandler for App {
                 .and_then(|w| w.document())
                 .and_then(|d| d.get_element_by_id("gsplat-canvas"))
                 .and_then(|c| c.dyn_into::<web_sys::HtmlCanvasElement>().ok());
-            attrs.with_canvas(canvas)
+            // Don't preventDefault on every input — that swallows the browser's
+            // shortcuts (Cmd+Shift+I for DevTools, etc.). We still receive all
+            // events through winit; we just let the browser act on ones we
+            // don't consume.
+            attrs.with_canvas(canvas).with_prevent_default(false)
         };
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         let gaussians = self.gaussians.take().unwrap();
