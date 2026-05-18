@@ -5,7 +5,7 @@
   <title>gsplat-viewer</title>
   <style>
     html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; color: #ddd; font: 13px/1.4 system-ui, -apple-system, sans-serif; }
-    canvas#gsplat-canvas { display: block; width: 100vw; height: 100vh; }
+    canvas#gsplat-canvas { display: block; width: 100vw; height: 100vh; outline: none; }
     #status {
       position: fixed; top: 12px; left: 12px;
       background: rgba(0,0,0,0.55); padding: 8px 12px; border-radius: 4px;
@@ -17,24 +17,39 @@
   </style>
 </head>
 <body>
-  <canvas id="gsplat-canvas"></canvas>
+  <canvas id="gsplat-canvas" tabindex="0"></canvas>
   <div id="status"></div>
   <script type="module">
     import init from './pkg/gsplat_web.js';
 
+    const canvas = document.getElementById('gsplat-canvas');
     const status = document.getElementById('status');
     const params = new URLSearchParams(window.location.search);
     const scene = params.get('scene') || 'scene.ply';
-
     status.textContent = `loading ${scene}…`;
+
+    // Backing-buffer sizing. winit-web observes canvas size via ResizeObserver
+    // and fires WindowEvent::Resized; we just need to keep canvas.width/height
+    // in sync with the visible CSS size, accounting for devicePixelRatio.
+    function sizeCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+      const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+    }
+    sizeCanvas();
+    new ResizeObserver(sizeCanvas).observe(canvas);
+    window.addEventListener('resize', sizeCanvas);
 
     if (!('gpu' in navigator)) {
       status.classList.add('error');
       status.innerHTML = 'WebGPU not available in this browser. Try Chrome/Edge 113+, Safari Tech Preview, or Firefox Nightly with <code>dom.webgpu.enabled</code>.';
     } else {
+      // Give keyboard input (TAB / arrows for the profiler) a sensible target.
+      canvas.focus();
       init()
         .then(() => {
-          // Once the canvas is producing frames, dismiss the overlay after a beat.
           setTimeout(() => status.classList.add('hidden'), 1500);
         })
         .catch(err => {

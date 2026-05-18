@@ -4,6 +4,11 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Response;
+use web_sys::console;
+
+fn log(msg: &str) {
+    console::log_1(&JsValue::from_str(msg));
+}
 
 #[wasm_bindgen(start)]
 pub async fn start() -> Result<(), JsValue> {
@@ -11,6 +16,7 @@ pub async fn start() -> Result<(), JsValue> {
 
     let win = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
     let scene_url = scene_url_from_query(&win).unwrap_or_else(|| "scene.ply".to_string());
+    log(&format!("gsplat-web: fetching {scene_url}"));
 
     let resp_value = JsFuture::from(win.fetch_with_str(&scene_url)).await?;
     let resp: Response = resp_value.dyn_into()?;
@@ -22,8 +28,14 @@ pub async fn start() -> Result<(), JsValue> {
     }
     let array_buffer = JsFuture::from(resp.array_buffer()?).await?;
     let bytes = js_sys::Uint8Array::new(&array_buffer).to_vec();
+    log(&format!("gsplat-web: got {} bytes", bytes.len()));
 
     let gaussians = gsplat_io::read_scene_bytes(&scene_url, &bytes);
+    log(&format!(
+        "gsplat-web: parsed {} gaussians, sh degree {}; handing to viewer",
+        gaussians.count(),
+        gaussians.sh_degree.get(),
+    ));
     gsplat_viewer::run_app(gaussians);
     Ok(())
 }

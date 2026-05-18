@@ -150,11 +150,22 @@ impl App {
     }
 
     fn promote_pending(&mut self) {
-        if self.state.is_none()
-            && let Some(state) = self.pending.borrow_mut().take()
-        {
-            self.state = Some(state);
+        if self.state.is_some() {
+            return;
         }
+        let Some(mut state) = self.pending.borrow_mut().take() else {
+            return;
+        };
+        // Build_state ran async and may have configured the surface against a
+        // stale (or 0×0) canvas size. Sync to the current size now, before the
+        // first redraw.
+        let size = state.window.inner_size();
+        state.surface_config.width = size.width.max(1);
+        state.surface_config.height = size.height.max(1);
+        state
+            .surface
+            .configure(state.renderer.device(), &state.surface_config);
+        self.state = Some(state);
     }
 }
 
