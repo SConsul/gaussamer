@@ -55,11 +55,10 @@ const QUAD_VERTS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
 );
 
 fn quat_to_mat3(q: vec4<f32>) -> mat3x3<f32> {
-    let qn = normalize(q);
-    let r = qn.x;
-    let x = qn.y;
-    let y = qn.z;
-    let z = qn.w;
+    let r = q.x;
+    let x = q.y;
+    let y = q.z;
+    let z = q.w;
     return mat3x3<f32>(
         vec3<f32>(1.0 - 2.0 * (y*y + z*z), 2.0 * (x*y + r*z),       2.0 * (x*z - r*y)),
         vec3<f32>(2.0 * (x*y - r*z),       1.0 - 2.0 * (x*x + z*z), 2.0 * (y*z + r*x)),
@@ -157,11 +156,12 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let cov3d = m * transpose(m);
 
     let z = view_pos.z;
-    let z2 = z * z;
+    let inv_z = 1.0 / z;
+    let inv_z2 = inv_z * inv_z;
     let j = mat3x3<f32>(
-        vec3<f32>(camera.focal.x / z, 0.0, 0.0),
-        vec3<f32>(0.0, camera.focal.y / z, 0.0),
-        vec3<f32>(-camera.focal.x * view_pos.x / z2, -camera.focal.y * view_pos.y / z2, 0.0),
+        vec3<f32>(camera.focal.x * inv_z, 0.0, 0.0),
+        vec3<f32>(0.0, camera.focal.y * inv_z, 0.0),
+        vec3<f32>(-camera.focal.x * view_pos.x * inv_z2, -camera.focal.y * view_pos.y * inv_z2, 0.0),
     );
     let view_rot = mat3x3<f32>(
         camera.view[0].xyz,
