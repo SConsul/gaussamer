@@ -62,28 +62,32 @@ impl Orbit {
         )
     }
 
-    /// Screen-right + screen-up unit vectors in world space. The "right"
-    /// here is `-side` so a positive-x pan moves the target in the
-    /// direction a `→` arrow visually indicates (target slides right,
-    /// scene appears to move left).
-    fn basis_world(&self) -> (Vec3, Vec3) {
-        let dir = Vec3::new(
+    /// Camera-relative orthonormal axes in world space: (forward, right, up).
+    /// `forward` points from eye → target (where the camera looks). `right`
+    /// is the camera's strafe direction. `up` is the camera's vertical axis.
+    /// Used for WASD/QE fly-camera translation.
+    fn camera_axes(&self) -> (Vec3, Vec3, Vec3) {
+        let dir_eye_from_target = Vec3::new(
             self.pitch.cos() * self.yaw.sin(),
             self.pitch.sin(),
             self.pitch.cos() * self.yaw.cos(),
         );
+        let forward = -dir_eye_from_target;
         let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
-        let up = dir.cross(side);
-        (-side, up)
+        let up = dir_eye_from_target.cross(side);
+        (forward, side, up)
     }
 
-    /// Translate the orbit target in screen-aligned axes. `dx` and `dy` are
-    /// signed unit steps (±1) — the magnitude scales with current zoom so a
-    /// keypress always feels like the same fraction of the visible frame.
-    fn pan(&mut self, dx: f32, dy: f32) {
-        let (side, up) = self.basis_world();
+    /// Translate the orbit rig along camera-relative axes (a viser-style
+    /// fly-camera move). Each unit moves `5 % × radius` so the visual rate
+    /// stays constant across zoom levels. `forward` includes pitch (looking
+    /// down + W moves down-and-forward).
+    fn fly(&mut self, forward: f32, right: f32, up: f32) {
+        let (f, s, _u) = self.camera_axes();
         let step = self.radius * 0.05;
-        self.target += side * (dx * step) + up * (dy * step);
+        // World up for vertical so Q/E always move along gravity, regardless
+        // of how the camera is tilted.
+        self.target += (f * forward + s * right + Vec3::Y * up) * step;
     }
 }
 
@@ -449,12 +453,24 @@ impl ApplicationHandler for App {
                     state.selected_tab = state.selected_tab.cycle(1);
                 }
                 KeyCode::KeyP if state.expanded && !is_repeat => state.paused = !state.paused,
-                // Arrow-key pan when profiler is collapsed. Honors key repeat
-                // so holding the key keeps panning at the OS repeat rate.
-                KeyCode::ArrowLeft if !state.expanded => state.orbit.pan(-1.0, 0.0),
-                KeyCode::ArrowRight if !state.expanded => state.orbit.pan(1.0, 0.0),
-                KeyCode::ArrowUp if !state.expanded => state.orbit.pan(0.0, 1.0),
-                KeyCode::ArrowDown if !state.expanded => state.orbit.pan(0.0, -1.0),
+                // Camera-relative fly controls (viser-style): forward/back via
+                // W/S/↑/↓, strafe via A/D/←/→, vertical (world-axis) via Q/E.
+                // Honors key repeat so holding the key keeps moving at the OS
+                // repeat rate.
+                KeyCode::KeyW | KeyCode::ArrowUp if !state.expanded => {
+                    state.orbit.fly(1.0, 0.0, 0.0);
+                }
+                KeyCode::KeyS | KeyCode::ArrowDown if !state.expanded => {
+                    state.orbit.fly(-1.0, 0.0, 0.0);
+                }
+                KeyCode::KeyA | KeyCode::ArrowLeft if !state.expanded => {
+                    state.orbit.fly(0.0, -1.0, 0.0);
+                }
+                KeyCode::KeyD | KeyCode::ArrowRight if !state.expanded => {
+                    state.orbit.fly(0.0, 1.0, 0.0);
+                }
+                KeyCode::KeyE if !state.expanded => state.orbit.fly(0.0, 0.0, 1.0),
+                KeyCode::KeyQ if !state.expanded => state.orbit.fly(0.0, 0.0, -1.0),
                 _other => handled = false,
             }
             if handled {
@@ -695,7 +711,7 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
                 state.orbit.radius,
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label("TAB · arrows pan · dbl-click reset");
+                ui.label("TAB · WASD/QE fly · dbl-click reset");
             });
         });
     });
