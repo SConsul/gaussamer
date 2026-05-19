@@ -25,3 +25,4 @@ required-features = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2.workspace = true
+rayon.workspace = true

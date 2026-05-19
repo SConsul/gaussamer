@@ -32,9 +32,24 @@ pub struct SplatsResources {
     /// splats the GPU would have rejected via its importance test (accounting
     /// for the GPU's 0.3 cov2D floor that imposes a ~1.64-px baseline radius).
     cpu_cull_proxy: Vec<[f32; 2]>,
+    /// World-space positions kept on CPU for the per-frame depth-sort. Owning
+    /// them lets the caller drop the parsed `Gaussians` once `build_splats_resources`
+    /// returns — sh_rest / rotation / scale / sh_dc / opacity no longer need to
+    /// stay resident.
+    positions: Vec<Vec3>,
     sh_degree: u8,
     sort_buf: wgpu::Buffer,
     ubo: wgpu::Buffer,
+}
+
+impl SplatsResources {
+    pub fn positions(&self) -> &[Vec3] {
+        &self.positions
+    }
+
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,28 +258,13 @@ impl Renderer {
         }
     }
 
+    /// Build GPU buffers + the CPU-side state needed for per-frame sort/cull.
+    /// `positions` is cloned into [`SplatsResources`] so the caller can drop
+    /// the rest of [`Gaussians`] right after — sh_rest / rotation / scale /
+    /// opacity / sh_dc don't need to stay resident.
     pub fn build_splats_resources(&self, gaussians: &Gaussians) -> SplatsResources {
         let count = gaussians.count();
-        let gpu_data: Vec<GaussianGpu> = (0..count)
-            .map(|i| {
-                let q = gaussians.rotation[i];
-                let inv = 1.0 / (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-                GaussianGpu {
-                    pos: gaussians.positions[i].extend(0.0).into(),
-                    rot: [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv],
-                    sh_dc: gaussians.sh_dc[i].extend(0.0).into(),
-                    scale_opacity: gaussians.scale[i].extend(gaussians.opacity[i]).into(),
-                }
-            })
-            .collect();
-        let cpu_cull_proxy: Vec<[f32; 2]> = (0..count)
-            .map(|i| {
-                let s = gaussians.scale[i];
-                let max_world_radius = 3.0 * s.x.exp().max(s.y.exp()).max(s.z.exp());
-                let op = 1.0 / (1.0 + (-gaussians.opacity[i]).exp());
-                [max_world_radius, op]
-            })
-            .collect();
+        let (gpu_data, cpu_cull_proxy) = build_per_splat_arrays(gaussians);
         let gbuf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -318,6 +318,7 @@ impl Renderer {
             bind_group,
             count: count as u32,
             cpu_cull_proxy,
+            positions: gaussians.positions.clone(),
             sh_degree: gaussians.sh_degree.get(),
             sort_buf,
             ubo,
@@ -328,24 +329,22 @@ impl Renderer {
         &self,
         view: &wgpu::TextureView,
         resources: &SplatsResources,
-        positions: &[glam::Vec3],
         camera: &Camera,
         viewport: (u32, u32),
     ) -> RenderTimings {
-        self.render_splats_to_view_inner(view, resources, positions, camera, viewport)
+        self.render_splats_to_view_inner(view, resources, camera, viewport)
     }
 
     fn render_splats_to_view_inner(
         &self,
         view: &wgpu::TextureView,
         resources: &SplatsResources,
-        positions: &[glam::Vec3],
         camera: &Camera,
         viewport: (u32, u32),
     ) -> RenderTimings {
         use web_time::Instant;
         let total_start = Instant::now();
-        assert_eq!(positions.len() as u32, resources.count);
+        let positions: &[Vec3] = &resources.positions;
         let (width, height) = viewport;
 
         let view_m = camera.view;
@@ -457,13 +456,7 @@ impl Renderer {
         let resources = self.build_splats_resources(gaussians);
         let texture = self.make_output_texture(width, height);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.render_splats_to_view(
-            &view,
-            &resources,
-            &gaussians.positions,
-            camera,
-            (width, height),
-        );
+        self.render_splats_to_view(&view, &resources, camera, (width, height));
         self.read_back_texture(width, height, &texture)
     }
 
@@ -726,6 +719,46 @@ impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
             _pad: 0,
         }
     }
+}
+
+fn build_per_splat_arrays(gaussians: &Gaussians) -> (Vec<GaussianGpu>, Vec<[f32; 2]>) {
+    let count = gaussians.count();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        if count >= 50_000 {
+            let gpu_data: Vec<GaussianGpu> = (0..count)
+                .into_par_iter()
+                .map(|i| build_gpu_row(gaussians, i))
+                .collect();
+            let cpu_cull_proxy: Vec<[f32; 2]> = (0..count)
+                .into_par_iter()
+                .map(|i| cull_proxy_row(gaussians, i))
+                .collect();
+            return (gpu_data, cpu_cull_proxy);
+        }
+    }
+    let gpu_data: Vec<GaussianGpu> = (0..count).map(|i| build_gpu_row(gaussians, i)).collect();
+    let cpu_cull_proxy: Vec<[f32; 2]> = (0..count).map(|i| cull_proxy_row(gaussians, i)).collect();
+    (gpu_data, cpu_cull_proxy)
+}
+
+fn build_gpu_row(gaussians: &Gaussians, i: usize) -> GaussianGpu {
+    let q = gaussians.rotation[i];
+    let inv = 1.0 / (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    GaussianGpu {
+        pos: gaussians.positions[i].extend(0.0).into(),
+        rot: [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv],
+        sh_dc: gaussians.sh_dc[i].extend(0.0).into(),
+        scale_opacity: gaussians.scale[i].extend(gaussians.opacity[i]).into(),
+    }
+}
+
+fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
+    let s = gaussians.scale[i];
+    let max_world_radius = 3.0 * s.x.exp().max(s.y.exp()).max(s.z.exp());
+    let op = 1.0 / (1.0 + (-gaussians.opacity[i]).exp());
+    [max_world_radius, op]
 }
 
 fn cull_pack_opt(

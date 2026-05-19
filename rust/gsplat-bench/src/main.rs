@@ -4,7 +4,6 @@ use clap::Parser;
 use glam::Vec3;
 use gsplat_io::read_scene;
 use gsplat_render::{Bbox, Camera, Renderer};
-use gsplat_types::Gaussians;
 use image::RgbaImage;
 use web_time::Instant;
 
@@ -151,15 +150,21 @@ fn bench_scene(
     let load_start = Instant::now();
     let gaussians = read_scene(scene);
     let read_scene_ms = load_start.elapsed().as_secs_f64() * 1e3;
+    let gaussian_count = gaussians.count();
+    let sh_degree = gaussians.sh_degree.get();
     let build_start = Instant::now();
     let resources = renderer.build_splats_resources(&gaussians);
+    // Drop the parsed Gaussians (sh_rest, rotation, scale, opacity, sh_dc) —
+    // resources already holds the GPU buffers + the positions clone needed
+    // for per-frame depth sort.
+    drop(gaussians);
     let build_resources_ms = build_start.elapsed().as_secs_f64() * 1e3;
     let load_total_ms = load_start.elapsed().as_secs_f64() * 1e3;
     let mem_after = memory_stats::memory_stats()
         .map(|s| s.physical_mem)
         .unwrap_or(0);
     let load_resident_mb = (mem_after.saturating_sub(mem_before)) as f64 / (1024.0 * 1024.0);
-    let bbox = Bbox::from_positions(&gaussians.positions);
+    let bbox = Bbox::from_positions(resources.positions());
 
     let texture = renderer.make_output_texture(viewport.0, viewport.1);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -169,7 +174,7 @@ fn bench_scene(
     // Warm up the GPU pipeline + driver caches. RenderTimings isn't must_use,
     // so we just discard the return value.
     for c in &cameras[..warmup] {
-        renderer.render_splats_to_view(&view, &resources, &gaussians.positions, c, viewport);
+        renderer.render_splats_to_view(&view, &resources, c, viewport);
     }
     renderer.poll();
 
@@ -180,8 +185,7 @@ fn bench_scene(
     let mut submit_ms = Vec::with_capacity(timed);
     for c in &cameras[warmup..warmup + timed] {
         let t = Instant::now();
-        let timings =
-            renderer.render_splats_to_view(&view, &resources, &gaussians.positions, c, viewport);
+        let timings = renderer.render_splats_to_view(&view, &resources, c, viewport);
         // Block CPU until GPU work for this frame is done, so wall-time
         // includes GPU pass time. (Without this we'd time CPU submit only.)
         renderer.poll();
@@ -191,7 +195,7 @@ fn bench_scene(
         submit_ms.push(timings.submit_ns as f64 / 1e6);
     }
 
-    let psnr = compare_golden(renderer, scene, &gaussians, &cameras[0], viewport, goldens);
+    let psnr = compare_golden(renderer, scene, &cameras[0], viewport, goldens);
 
     let status = match psnr {
         Some(p) if p < 28.0 => "regress",
@@ -207,13 +211,13 @@ fn bench_scene(
         frame_ms_p50: Some(percentile(&mut frame_ms.clone(), 0.50)),
         frame_ms_p95: percentile(&mut frame_ms.clone(), 0.95),
         frame_ms_p99: percentile(&mut frame_ms, 0.99),
-        gaussians: gaussians.count(),
+        gaussians: gaussian_count,
         load_resident_mb,
         load_total_ms,
         name: scene.file_name().unwrap().to_string_lossy().into_owned(),
         psnr,
         read_scene_ms,
-        sh_degree: gaussians.sh_degree.get(),
+        sh_degree,
         sort_ms_p50: percentile(&mut sort_ms, 0.50),
         status,
         submit_ms_p50: percentile(&mut submit_ms, 0.50),
@@ -238,7 +242,6 @@ fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir:
 fn compare_golden(
     renderer: &Renderer,
     scene: &Path,
-    gaussians: &Gaussians,
     camera: &Camera,
     viewport: (u32, u32),
     goldens: &Path,
@@ -248,7 +251,8 @@ fn compare_golden(
     if !golden_path.exists() {
         return None;
     }
-    let pixels = renderer.render_splats(gaussians, camera, viewport.0, viewport.1);
+    let gaussians = read_scene(scene);
+    let pixels = renderer.render_splats(&gaussians, camera, viewport.0, viewport.1);
     let golden = image::open(&golden_path).ok()?.to_rgba8();
     if golden.dimensions() != (viewport.0, viewport.1) {
         return None;
