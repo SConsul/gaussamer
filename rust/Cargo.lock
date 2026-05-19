@@ -1036,6 +1036,7 @@ dependencies = [
  "gsplat-types",
  "memmap2",
  "ply-rs",
+ "rayon",
 ]
 
 [[package]]

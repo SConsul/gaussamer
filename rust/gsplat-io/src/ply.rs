@@ -226,41 +226,107 @@ fn decode_body_with_index(body: &[u8], header: FastHeader) -> Gaussians {
     let rest = sh_degree.rest_floats_per_gaussian();
     assert_eq!(body.len(), vertex_count * stride);
 
-    let mut positions = Vec::with_capacity(vertex_count);
-    let mut sh_dc = Vec::with_capacity(vertex_count);
-    let mut sh_rest = Vec::with_capacity(vertex_count * rest);
-    let mut opacity = Vec::with_capacity(vertex_count);
-    let mut scale = Vec::with_capacity(vertex_count);
-    let mut rotation = Vec::with_capacity(vertex_count);
-
-    for chunk in body.chunks_exact(stride) {
-        let read = |o: usize| f32::from_le_bytes(chunk[o..o + 4].try_into().unwrap());
-        positions.push(Vec3::new(read(pos_off[0]), read(pos_off[1]), read(pos_off[2])));
-        sh_dc.push(Vec3::new(
-            read(sh_dc_off[0]),
-            read(sh_dc_off[1]),
-            read(sh_dc_off[2]),
-        ));
-        for o in &sh_rest_off {
-            sh_rest.push(read(*o));
+    // Body fields are independent per gaussian. Parallelize the per-field decode:
+    // each `par_chunks_exact` pass is O(N) memory-bound, so multiple passes beat
+    // a single sequential pass on multi-core machines.
+    #[cfg(not(target_arch = "wasm32"))]
+    let (positions, rotation, scale, sh_dc, opacity, sh_rest) = {
+        use rayon::prelude::*;
+        if vertex_count < 50_000 {
+            decode_sequential(body, stride, &pos_off, &rot_off, &scale_off, &sh_dc_off, opacity_off, &sh_rest_off)
+        } else {
+            let positions: Vec<Vec3> = body
+                .par_chunks_exact(stride)
+                .map(|chunk| read_vec3(chunk, &pos_off))
+                .collect();
+            let rotation: Vec<[f32; 4]> = body
+                .par_chunks_exact(stride)
+                .map(|chunk| {
+                    [
+                        read_f32(chunk, rot_off[0]),
+                        read_f32(chunk, rot_off[1]),
+                        read_f32(chunk, rot_off[2]),
+                        read_f32(chunk, rot_off[3]),
+                    ]
+                })
+                .collect();
+            let scale: Vec<Vec3> = body
+                .par_chunks_exact(stride)
+                .map(|chunk| read_vec3(chunk, &scale_off))
+                .collect();
+            let sh_dc: Vec<Vec3> = body
+                .par_chunks_exact(stride)
+                .map(|chunk| read_vec3(chunk, &sh_dc_off))
+                .collect();
+            let opacity: Vec<f32> = body
+                .par_chunks_exact(stride)
+                .map(|chunk| read_f32(chunk, opacity_off))
+                .collect();
+            let sh_rest: Vec<f32> = body
+                .par_chunks_exact(stride)
+                .flat_map_iter(|chunk| sh_rest_off.iter().map(move |o| read_f32(chunk, *o)))
+                .collect();
+            (positions, rotation, scale, sh_dc, opacity, sh_rest)
         }
-        opacity.push(read(opacity_off));
-        scale.push(Vec3::new(
-            read(scale_off[0]),
-            read(scale_off[1]),
-            read(scale_off[2]),
-        ));
-        rotation.push([
-            read(rot_off[0]),
-            read(rot_off[1]),
-            read(rot_off[2]),
-            read(rot_off[3]),
-        ]);
-    }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (positions, rotation, scale, sh_dc, opacity, sh_rest) =
+        decode_sequential(body, stride, &pos_off, &rot_off, &scale_off, &sh_dc_off, opacity_off, &sh_rest_off);
 
+    assert_eq!(sh_rest.len(), vertex_count * rest);
     Gaussians::new(
         opacity, positions, rotation, scale, sh_dc, sh_degree, sh_rest,
     )
+}
+
+fn read_f32(chunk: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes(chunk[offset..offset + 4].try_into().unwrap())
+}
+
+fn read_vec3(chunk: &[u8], offsets: &[usize; 3]) -> Vec3 {
+    Vec3::new(
+        read_f32(chunk, offsets[0]),
+        read_f32(chunk, offsets[1]),
+        read_f32(chunk, offsets[2]),
+    )
+}
+
+type DecodedFields = (Vec<Vec3>, Vec<[f32; 4]>, Vec<Vec3>, Vec<Vec3>, Vec<f32>, Vec<f32>);
+
+#[expect(clippy::too_many_arguments)]
+fn decode_sequential(
+    body: &[u8],
+    stride: usize,
+    pos_off: &[usize; 3],
+    rot_off: &[usize; 4],
+    scale_off: &[usize; 3],
+    sh_dc_off: &[usize; 3],
+    opacity_off: usize,
+    sh_rest_off: &[usize],
+) -> DecodedFields {
+    let count = body.len() / stride;
+    let mut positions = Vec::with_capacity(count);
+    let mut rotation = Vec::with_capacity(count);
+    let mut scale = Vec::with_capacity(count);
+    let mut sh_dc = Vec::with_capacity(count);
+    let mut opacity = Vec::with_capacity(count);
+    let mut sh_rest = Vec::with_capacity(count * sh_rest_off.len());
+    for chunk in body.chunks_exact(stride) {
+        positions.push(read_vec3(chunk, pos_off));
+        rotation.push([
+            read_f32(chunk, rot_off[0]),
+            read_f32(chunk, rot_off[1]),
+            read_f32(chunk, rot_off[2]),
+            read_f32(chunk, rot_off[3]),
+        ]);
+        scale.push(read_vec3(chunk, scale_off));
+        sh_dc.push(read_vec3(chunk, sh_dc_off));
+        opacity.push(read_f32(chunk, opacity_off));
+        for o in sh_rest_off {
+            sh_rest.push(read_f32(chunk, *o));
+        }
+    }
+    (positions, rotation, scale, sh_dc, opacity, sh_rest)
 }
 
 #[cfg(test)]
