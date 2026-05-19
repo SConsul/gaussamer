@@ -6,7 +6,7 @@ use web_time::Instant;
 
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use gsplat_profiler::FrameStats;
 use gsplat_render::{Bbox, Camera, Renderer, SplatsResources};
 use gsplat_types::Gaussians;
@@ -183,14 +183,18 @@ struct State {
 pub struct App {
     gaussians: Option<Gaussians>,
     pending: Rc<RefCell<Option<State>>>,
+    /// Inverse of the scene transform applied at load time. Forwarded to the
+    /// renderer so view-direction is rotated back into the SH frame.
+    sh_rot_inv: Mat4,
     state: Option<State>,
 }
 
 impl App {
-    pub fn new(gaussians: Gaussians) -> Self {
+    pub fn new(gaussians: Gaussians, sh_rot_inv: Mat4) -> Self {
         Self {
             gaussians: Some(gaussians),
             pending: Rc::new(RefCell::new(None)),
+            sh_rot_inv,
             state: None,
         }
     }
@@ -216,17 +220,17 @@ impl App {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_app(gaussians: Gaussians) {
+pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
     let event_loop = EventLoop::new().unwrap();
-    let mut app = App::new(gaussians);
+    let mut app = App::new(gaussians, sh_rot_inv);
     event_loop.run_app(&mut app).unwrap();
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn run_app(gaussians: Gaussians) {
+pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
     use winit::platform::web::EventLoopExtWebSys;
     let event_loop = EventLoop::new().unwrap();
-    let app = App::new(gaussians);
+    let app = App::new(gaussians, sh_rot_inv);
     event_loop.spawn_app(app);
 }
 
@@ -242,7 +246,7 @@ fn boot_log(msg: &str) {
     eprintln!("gsplat-viewer: {msg}");
 }
 
-async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
+async fn build_state(window: Arc<Window>, gaussians: Gaussians, sh_rot_inv: Mat4) -> State {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY | wgpu::Backends::BROWSER_WEBGPU,
         flags: wgpu::InstanceFlags::empty(),
@@ -336,12 +340,15 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
     boot_log("surface configured");
 
     let renderer = Renderer::from_device(device, queue, format);
-    let resources = renderer.build_splats_resources(&gaussians);
+    let mut resources = renderer.build_splats_resources(&gaussians);
     // Robust bbox skips outlier splats (background/sky points in drone
     // captures, sutro_tower's 22× inflated diagonal) so the orbit places
     // the camera where the interesting geometry actually is.
     let orbit = Orbit::from_bbox(&Bbox::from_positions_robust(&gaussians.positions));
     let initial_orbit = orbit;
+    // If a transform sidecar was applied, feed its inverse to the renderer
+    // so SH view-direction rotates back into the pre-transform frame.
+    resources.set_sh_rot_inv(sh_rot_inv);
 
     let egui_ctx = egui::Context::default();
     let egui_state = EguiState::new(
@@ -416,10 +423,11 @@ impl ApplicationHandler for App {
         };
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         let gaussians = self.gaussians.take().unwrap();
+        let sh_rot_inv = self.sh_rot_inv;
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let state = pollster::block_on(build_state(window, gaussians));
+            let state = pollster::block_on(build_state(window, gaussians, sh_rot_inv));
             self.state = Some(state);
         }
         #[cfg(target_arch = "wasm32")]
@@ -427,7 +435,7 @@ impl ApplicationHandler for App {
             let slot = self.pending.clone();
             let win_for_redraw = window.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let state = build_state(window, gaussians).await;
+                let state = build_state(window, gaussians, sh_rot_inv).await;
                 *slot.borrow_mut() = Some(state);
                 win_for_redraw.request_redraw();
             });

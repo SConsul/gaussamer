@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Vec3, Vec4};
+use glam::{Mat4, Vec3, Vec4};
 use gsplat_types::Gaussians;
 use wgpu::util::DeviceExt;
 
@@ -69,6 +69,13 @@ pub struct SplatsResources {
     positions: Vec<Vec3>,
     sh_degree: u8,
     sh_rest_buf: wgpu::Buffer,
+    /// Inverse of the scene rotation that was baked into positions+rotations
+    /// at load time. The VS multiplies `view_dir` by this before SH evaluation
+    /// so the SH (still in the *original* world frame) returns the right
+    /// view-dependent color after the scene has been re-oriented. Identity
+    /// when no transform sidecar was applied. See `apply_transform` in
+    /// gsplat-io for the wider story.
+    sh_rot_inv: Mat4,
     sort_buf: wgpu::Buffer,
     ubo: wgpu::Buffer,
 }
@@ -80,6 +87,13 @@ impl SplatsResources {
 
     pub const fn count(&self) -> u32 {
         self.count
+    }
+
+    /// Record the inverse of the scene rotation that was applied at load time
+    /// so the VS can rotate `view_dir` back into the original SH frame.
+    /// Pass `Mat4::IDENTITY` (the default) when no transform was applied.
+    pub const fn set_sh_rot_inv(&mut self, m: Mat4) {
+        self.sh_rot_inv = m;
     }
 }
 
@@ -363,6 +377,7 @@ impl Renderer {
             positions: gaussians.positions.clone(),
             sh_degree: gaussians.sh_degree.get(),
             sh_rest_buf,
+            sh_rot_inv: Mat4::IDENTITY,
             sort_buf,
             ubo,
         }
@@ -469,7 +484,7 @@ impl Renderer {
 
         let encode_start = Instant::now();
         let camera_ubo =
-            SplatsCameraUbo::from((camera, [width as f32, height as f32], resources.sh_degree));
+            SplatsCameraUbo::from((camera, [width as f32, height as f32], resources.sh_degree, resources.sh_rot_inv));
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
         self.queue
@@ -592,7 +607,7 @@ impl Renderer {
         };
         let visible = sort_idx.len();
         let camera_ubo =
-            SplatsCameraUbo::from((camera, [width as f32, height as f32], resources.sh_degree));
+            SplatsCameraUbo::from((camera, [width as f32, height as f32], resources.sh_degree, resources.sh_rot_inv));
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
         self.queue
@@ -705,11 +720,13 @@ impl Renderer {
     pub fn render_splats(
         &self,
         gaussians: &Gaussians,
+        sh_rot_inv: Mat4,
         camera: &Camera,
         width: u32,
         height: u32,
     ) -> Vec<u8> {
-        let resources = self.build_splats_resources(gaussians);
+        let mut resources = self.build_splats_resources(gaussians);
+        resources.set_sh_rot_inv(sh_rot_inv);
         let texture = self.make_output_texture(width, height);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_splats_to_view(&view, &resources, camera, (width, height));
@@ -949,6 +966,7 @@ struct GaussianGpu {
 struct SplatsCameraUbo {
     view_proj: [[f32; 4]; 4],
     view: [[f32; 4]; 4],
+    sh_rot_inv: [[f32; 4]; 4],
     eye: [f32; 4],
     viewport: [f32; 2],
     focal: [f32; 2],
@@ -957,9 +975,9 @@ struct SplatsCameraUbo {
     _pad: u32,
 }
 
-impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
-    fn from(input: (&Camera, [f32; 2], u8)) -> Self {
-        let (camera, viewport, sh_degree) = input;
+impl From<(&Camera, [f32; 2], u8, Mat4)> for SplatsCameraUbo {
+    fn from(input: (&Camera, [f32; 2], u8, Mat4)) -> Self {
+        let (camera, viewport, sh_degree, sh_rot_inv) = input;
         let proj = camera.proj.to_cols_array_2d();
         let focal = [
             viewport[0] * 0.5 * proj[0][0],
@@ -969,6 +987,7 @@ impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
         Self {
             view_proj: camera.view_proj().to_cols_array_2d(),
             view: camera.view.to_cols_array_2d(),
+            sh_rot_inv: sh_rot_inv.to_cols_array_2d(),
             eye: camera.eye.extend(1.0).into(),
             viewport,
             focal,

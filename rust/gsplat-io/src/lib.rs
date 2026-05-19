@@ -10,11 +10,22 @@ pub mod spz;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_scene(path: &Path) -> Gaussians {
+    read_scene_with_transform(path).0
+}
+
+/// Read a scene and report the sidecar transform applied at load time
+/// (`Mat4::IDENTITY` if no sidecar / parse failure). Callers that want to
+/// rotate `view_dir` back into the pre-transform SH frame (so spherical-
+/// harmonic colors stay correct under a non-identity transform) pass the
+/// inverse of this matrix to [`gsplat_render::SplatsResources::set_sh_rot_inv`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_scene_with_transform(path: &Path) -> (Gaussians, Mat4) {
     let mut g = read_scene_raw(path);
-    if let Some(m) = load_transform_sidecar(path) {
+    let m = load_transform_sidecar(path).unwrap_or(Mat4::IDENTITY);
+    if m != Mat4::IDENTITY {
         apply_transform(&mut g, &m);
     }
-    g
+    (g, m)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

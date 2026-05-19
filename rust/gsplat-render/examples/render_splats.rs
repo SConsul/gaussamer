@@ -27,7 +27,7 @@ fn main() {
 
     let renderer = Renderer::new();
     let t = Instant::now();
-    let pixels = renderer.render_splats(&gaussians, &camera, width, height);
+    let pixels = renderer.render_splats(&gaussians, glam::Mat4::IDENTITY, &camera, width, height);
     println!("rendered in {:.3}s", t.elapsed().as_secs_f64());
 
     let img = RgbaImage::from_raw(width, height, pixels).unwrap();

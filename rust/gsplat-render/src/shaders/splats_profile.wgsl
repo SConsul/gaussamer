@@ -23,6 +23,7 @@
 struct Camera {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
+    sh_rot_inv: mat4x4<f32>,
     eye: vec4<f32>,
     viewport: vec2<f32>,
     focal: vec2<f32>,
@@ -251,7 +252,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     }
     var view_dir = vec3<f32>(0.0);
     if sh_degree_lod >= 1u {
-        view_dir = normalize(world_pos - camera.eye.xyz);
+        let dir_post = normalize(world_pos - camera.eye.xyz);
+        view_dir = (camera.sh_rot_inv * vec4<f32>(dir_post, 0.0)).xyz;
     }
 
     let qv = QUAD_VERTS[vid];
