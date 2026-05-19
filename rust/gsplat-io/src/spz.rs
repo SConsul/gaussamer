@@ -66,65 +66,65 @@ pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
         .unwrap();
     assert_eq!(body.len(), body_bytes);
 
-    let mut off = 0;
-    let positions: Vec<Vec3> = (0..count)
-        .map(|i| {
-            let p = off + i * 12;
-            Vec3::new(
-                f32::from_le_bytes(body[p..p + 4].try_into().unwrap()),
-                f32::from_le_bytes(body[p + 4..p + 8].try_into().unwrap()),
-                f32::from_le_bytes(body[p + 8..p + 12].try_into().unwrap()),
+    let pos_end = pos_bytes;
+    let rot_end = pos_end + rot_bytes;
+    let scale_end = rot_end + scale_bytes;
+    let opacity_end = scale_end + opacity_bytes;
+    let sh_dc_end = opacity_end + sh_dc_bytes;
+    let sh_rest_end = sh_dc_end + sh_rest_bytes;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (positions, rotation, scale, opacity, sh_dc) = {
+        use rayon::prelude::*;
+        if count < 50_000 {
+            (
+                decode_f32_vec3(&body[..pos_end]),
+                decode_i8_quat(&body[pos_end..rot_end]),
+                decode_f32_vec3(&body[rot_end..scale_end]),
+                decode_f32_scalar(&body[scale_end..opacity_end]),
+                decode_f32_vec3(&body[opacity_end..sh_dc_end]),
             )
-        })
-        .collect();
-    off += pos_bytes;
+        } else {
+            let positions: Vec<Vec3> = body[..pos_end]
+                .par_chunks_exact(12)
+                .map(|c| Vec3::new(read_f32(c, 0), read_f32(c, 4), read_f32(c, 8)))
+                .collect();
+            let rotation: Vec<[f32; 4]> = body[pos_end..rot_end]
+                .par_chunks_exact(4)
+                .map(|c| {
+                    [
+                        (c[0] as i8) as f32 / 127.0,
+                        (c[1] as i8) as f32 / 127.0,
+                        (c[2] as i8) as f32 / 127.0,
+                        (c[3] as i8) as f32 / 127.0,
+                    ]
+                })
+                .collect();
+            let scale: Vec<Vec3> = body[rot_end..scale_end]
+                .par_chunks_exact(12)
+                .map(|c| Vec3::new(read_f32(c, 0), read_f32(c, 4), read_f32(c, 8)))
+                .collect();
+            let opacity: Vec<f32> = body[scale_end..opacity_end]
+                .par_chunks_exact(4)
+                .map(|c| read_f32(c, 0))
+                .collect();
+            let sh_dc: Vec<Vec3> = body[opacity_end..sh_dc_end]
+                .par_chunks_exact(12)
+                .map(|c| Vec3::new(read_f32(c, 0), read_f32(c, 4), read_f32(c, 8)))
+                .collect();
+            (positions, rotation, scale, opacity, sh_dc)
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (positions, rotation, scale, opacity, sh_dc) = (
+        decode_f32_vec3(&body[..pos_end]),
+        decode_i8_quat(&body[pos_end..rot_end]),
+        decode_f32_vec3(&body[rot_end..scale_end]),
+        decode_f32_scalar(&body[scale_end..opacity_end]),
+        decode_f32_vec3(&body[opacity_end..sh_dc_end]),
+    );
 
-    let rotation: Vec<[f32; 4]> = (0..count)
-        .map(|i| {
-            let p = off + i * 4;
-            [
-                (body[p] as i8) as f32 / 127.0,
-                (body[p + 1] as i8) as f32 / 127.0,
-                (body[p + 2] as i8) as f32 / 127.0,
-                (body[p + 3] as i8) as f32 / 127.0,
-            ]
-        })
-        .collect();
-    off += rot_bytes;
-
-    let scale: Vec<Vec3> = (0..count)
-        .map(|i| {
-            let p = off + i * 12;
-            Vec3::new(
-                f32::from_le_bytes(body[p..p + 4].try_into().unwrap()),
-                f32::from_le_bytes(body[p + 4..p + 8].try_into().unwrap()),
-                f32::from_le_bytes(body[p + 8..p + 12].try_into().unwrap()),
-            )
-        })
-        .collect();
-    off += scale_bytes;
-
-    let opacity: Vec<f32> = (0..count)
-        .map(|i| {
-            let p = off + i * 4;
-            f32::from_le_bytes(body[p..p + 4].try_into().unwrap())
-        })
-        .collect();
-    off += opacity_bytes;
-
-    let sh_dc: Vec<Vec3> = (0..count)
-        .map(|i| {
-            let p = off + i * 12;
-            Vec3::new(
-                f32::from_le_bytes(body[p..p + 4].try_into().unwrap()),
-                f32::from_le_bytes(body[p + 4..p + 8].try_into().unwrap()),
-                f32::from_le_bytes(body[p + 8..p + 12].try_into().unwrap()),
-            )
-        })
-        .collect();
-    off += sh_dc_bytes;
-
-    let sh_rest: Vec<f32> = body[off..off + sh_rest_bytes]
+    let sh_rest: Vec<f32> = body[sh_dc_end..sh_rest_end]
         .iter()
         .map(|b| (*b as i8) as f32 / 127.0 * SH_REST_SCALE)
         .collect();
@@ -132,6 +132,35 @@ pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
     Gaussians::new(
         opacity, positions, rotation, scale, sh_dc, sh_degree, sh_rest,
     )
+}
+
+fn read_f32(c: &[u8], i: usize) -> f32 {
+    f32::from_le_bytes(c[i..i + 4].try_into().unwrap())
+}
+
+fn decode_f32_vec3(bytes: &[u8]) -> Vec<Vec3> {
+    bytes
+        .chunks_exact(12)
+        .map(|c| Vec3::new(read_f32(c, 0), read_f32(c, 4), read_f32(c, 8)))
+        .collect()
+}
+
+fn decode_f32_scalar(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(4).map(|c| read_f32(c, 0)).collect()
+}
+
+fn decode_i8_quat(bytes: &[u8]) -> Vec<[f32; 4]> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| {
+            [
+                (c[0] as i8) as f32 / 127.0,
+                (c[1] as i8) as f32 / 127.0,
+                (c[2] as i8) as f32 / 127.0,
+                (c[3] as i8) as f32 / 127.0,
+            ]
+        })
+        .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
