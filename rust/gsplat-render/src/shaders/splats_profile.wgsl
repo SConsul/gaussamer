@@ -29,7 +29,7 @@ struct Camera {
     focal: vec2<f32>,
     screen_to_view: vec2<f32>,
     sh_degree: u32,
-    _pad: u32,
+    foveated_strength: f32,
 };
 
 struct GaussianGpu {
@@ -218,12 +218,14 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let disc = sqrt(max(mid * mid - det, 0.0));
     let radius_px = 3.0 * sqrt(max(mid + disc, 0.0));
 
-    if radius_px * opacity < 1.85 {
+    let ndc_xy = clip_center.xy / clip_center.w;
+    let ndc_r2 = dot(ndc_xy, ndc_xy);
+    let importance_threshold = 1.85 * (1.0 + camera.foveated_strength * ndc_r2);
+    if radius_px * opacity < importance_threshold {
         if track { atomicAdd(&counters[5], 1u); }
         return degenerate();
     }
 
-    let ndc_xy = clip_center.xy / clip_center.w;
     let radius_ndc = vec2<f32>(
         radius_px * 2.0 / camera.viewport.x,
         radius_px * 2.0 / camera.viewport.y,

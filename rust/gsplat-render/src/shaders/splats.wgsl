@@ -11,7 +11,11 @@ struct Camera {
     focal: vec2<f32>,
     screen_to_view: vec2<f32>,
     sh_degree: u32,
-    _pad: u32,
+    // Foveated culling strength. 0 = uniform (bench-default). Higher values
+    // scale the importance-cull threshold up at the periphery as
+    // `threshold * (1 + foveated_strength * ndc_r²)`, so peripheral splats
+    // need more importance to draw. Typical interactive value: 0.5–1.0.
+    foveated_strength: f32,
 };
 
 struct GaussianGpu {
@@ -205,12 +209,15 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
     // Importance cull: small splats with low opacity contribute < 1/255 even
     // at peak intensity, so they're invisible. radius * opacity < threshold
-    // captures this jointly.
-    if radius_px * opacity < 1.85 {
+    // captures this jointly. Foveated mode multiplies the threshold by
+    // (1 + strength * ndc_r²) so periphery gets culled more aggressively;
+    // strength = 0 falls back to uniform 1.85 (the bench default).
+    let ndc_xy = clip_center.xy / clip_center.w;
+    let ndc_r2 = dot(ndc_xy, ndc_xy);
+    let importance_threshold = 1.85 * (1.0 + camera.foveated_strength * ndc_r2);
+    if radius_px * opacity < importance_threshold {
         return degenerate();
     }
-
-    let ndc_xy = clip_center.xy / clip_center.w;
     let radius_ndc = vec2<f32>(
         radius_px * 2.0 / camera.viewport.x,
         radius_px * 2.0 / camera.viewport.y,
