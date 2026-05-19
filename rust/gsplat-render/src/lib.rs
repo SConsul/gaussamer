@@ -497,7 +497,7 @@ impl Renderer {
         // off-axis projection effects we can't easily reproduce. A 1.0-px
         // threshold (well under the GPU's 1.75 import cull) only cuts splats
         // that are unambiguously below the visibility floor.
-        const GPU_IMPORTANCE_CULL: f32 = 1.6;
+        const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167; // 3 * sqrt(0.3)
         let proj00 = camera.proj.x_axis.x;
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
@@ -601,7 +601,7 @@ impl Renderer {
         let view_m = camera.view;
         let proj00 = camera.proj.x_axis.x;
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
-        const GPU_IMPORTANCE_CULL: f32 = 1.4;
+        const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
         let cull_proxy = &resources.cpu_cull_proxy;
         let cull = |(i, p): (usize, &Vec3)| -> Option<u64> {
@@ -950,9 +950,11 @@ pub fn create_default_device(
         force_fallback_adapter: false,
     }))
     .unwrap();
+    let want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
+    let features = adapter.features() & want;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: None,
-        required_features: wgpu::Features::empty(),
+        required_features: features,
         required_limits: adapter.limits(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
@@ -1079,7 +1081,13 @@ fn cull_pack_opt(
         return None;
     }
     let [world_radius_max, opacity] = cull_proxy;
-    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z);
+    // The base proxy is `world_radius_max * focal_x / |z|`, which assumes an
+    // on-axis Jacobian. Off-axis splats see additional shear: |J|_op grows by
+    // up to sqrt(1 + (x/z)² + (y/z)²). For splats inside the coarse-NDC slack
+    // (±1.5·w), that factor is ≤ sqrt(1 + 2·2.25) ≈ 2.35; a 1.5× multiplier
+    // is enough to be a safe upper bound for the typical visible cone.
+    const OFF_AXIS_SAFETY: f32 = 1.75;
+    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z) * OFF_AXIS_SAFETY;
     let upper_importance = proxy_screen_radius.max(gpu_radius_floor_px) * opacity;
     if upper_importance < importance_cull {
         return None;
