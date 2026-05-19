@@ -216,10 +216,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     }
 
     let sh_base = g_idx * 45u;
-    // 3-tier LOD: tiny → SH-0 only, small → cap at SH-1, big → full.
-    // Distance cap (far splats lose SH-2/3 too — they're indistinguishable at distance).
+    // 4-tier LOD: tiny → SH-0 only, small → SH-1, medium → SH-2, big → full.
     let far = clip_center.w > 30.0;
-    let sh_cap_small = select(camera.sh_degree, min(camera.sh_degree, 1u), radius_px < 6.0 || far);
+    let sh_cap_med = select(camera.sh_degree, min(camera.sh_degree, 2u), radius_px < 16.0);
+    let sh_cap_small = select(sh_cap_med, min(sh_cap_med, 1u), radius_px < 6.0 || far);
     let sh_degree_lod = select(sh_cap_small, 0u, radius_px < 2.5);
     // view_dir is only needed for SH-1+ basis evaluation.
     var view_dir = vec3<f32>(0.0);
