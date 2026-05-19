@@ -172,7 +172,7 @@ fn bench_scene(
     let load_total_ms = load_start.elapsed().as_secs_f64() * 1e3;
     let mem_after = memory_stats::memory_stats().map(|s| s.physical_mem).unwrap_or(0);
     let load_resident_mb = (mem_after.saturating_sub(mem_before)) as f64 / (1024.0 * 1024.0);
-    let bbox = Bbox::from_positions(resources.positions());
+    let bbox = Bbox::from_positions_robust(resources.positions());
 
     let texture = renderer.make_output_texture(viewport.0, viewport.1);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -254,7 +254,7 @@ fn bench_scene(
 
 fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir: &Path) {
     let gaussians = read_scene(scene);
-    let bbox = Bbox::from_positions(&gaussians.positions);
+    let bbox = Bbox::from_positions_robust(&gaussians.positions);
     let camera = canned_orbit(&bbox, 1, viewport).pop().unwrap();
     let pixels = renderer.render_splats(&gaussians, &camera, viewport.0, viewport.1);
     let img = RgbaImage::from_raw(viewport.0, viewport.1, pixels).unwrap();
