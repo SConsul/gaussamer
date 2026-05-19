@@ -612,7 +612,7 @@ impl Renderer {
         let view_m = camera.view;
         let proj00 = camera.proj.x_axis.x;
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
-        const GPU_IMPORTANCE_CULL: f32 = 1.4;
+        const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
         let cull_proxy = &resources.cpu_cull_proxy;
         let cull = |(i, p): (usize, &Vec3)| -> Option<u64> {
