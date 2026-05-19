@@ -497,7 +497,7 @@ impl Renderer {
         // off-axis projection effects we can't easily reproduce. A 1.0-px
         // threshold (well under the GPU's 1.75 import cull) only cuts splats
         // that are unambiguously below the visibility floor.
-        const GPU_IMPORTANCE_CULL: f32 = 1.6;
+        const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167; // 3 * sqrt(0.3)
         let proj00 = camera.proj.x_axis.x;
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
@@ -961,9 +961,11 @@ pub fn create_default_device(
         force_fallback_adapter: false,
     }))
     .unwrap();
+    let want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
+    let features = adapter.features() & want;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: None,
-        required_features: wgpu::Features::empty(),
+        required_features: features,
         required_limits: adapter.limits(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
