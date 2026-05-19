@@ -1020,6 +1020,7 @@ dependencies = [
  "gsplat-render",
  "gsplat-types",
  "image",
+ "memory-stats",
  "web-time",
  "wgpu",
 ]
