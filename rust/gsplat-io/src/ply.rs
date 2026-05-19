@@ -111,19 +111,29 @@ fn f32_prop(elem: &DefaultElement, name: &str) -> f32 {
     *v
 }
 
-struct CanonicalHeader {
+struct FastHeader {
     body_offset: usize,
+    pos_off: [usize; 3],
+    rot_off: [usize; 4],
+    scale_off: [usize; 3],
+    sh_dc_off: [usize; 3],
     sh_degree: ShDegree,
+    sh_rest_off: Vec<usize>,
+    opacity_off: usize,
+    stride: usize,
     vertex_count: usize,
 }
 
 fn try_read_fast(bytes: &[u8]) -> Option<Gaussians> {
-    let header = parse_canonical_header(bytes)?;
+    let header = parse_header_with_index(bytes)?;
     let body = &bytes[header.body_offset..];
-    Some(decode_canonical_body(body, header))
+    Some(decode_body_with_index(body, header))
 }
 
-fn parse_canonical_header(bytes: &[u8]) -> Option<CanonicalHeader> {
+/// Parse a binary-little-endian PLY with only `property float` fields,
+/// indexing each known gaussian field by name → byte offset within a vertex.
+/// Works regardless of property ordering (Inria-canonical or otherwise).
+fn parse_header_with_index(bytes: &[u8]) -> Option<FastHeader> {
     let terminator = b"\nend_header\n";
     let end = bytes
         .windows(terminator.len())
@@ -155,12 +165,33 @@ fn parse_canonical_header(bytes: &[u8]) -> Option<CanonicalHeader> {
 
     let vertex_count = vertex_count?;
     let sh_degree = detect_sh_degree_from_props(&properties)?;
-    if !properties_match_canonical(&properties, sh_degree) {
-        return None;
+    let stride = properties.len() * 4;
+
+    let find = |name: &str| -> Option<usize> {
+        properties.iter().position(|p| *p == name).map(|i| i * 4)
+    };
+
+    let pos_off = [find("x")?, find("y")?, find("z")?];
+    let sh_dc_off = [find("f_dc_0")?, find("f_dc_1")?, find("f_dc_2")?];
+    let opacity_off = find("opacity")?;
+    let scale_off = [find("scale_0")?, find("scale_1")?, find("scale_2")?];
+    let rot_off = [find("rot_0")?, find("rot_1")?, find("rot_2")?, find("rot_3")?];
+    let rest_per = sh_degree.rest_floats_per_gaussian();
+    let mut sh_rest_off = Vec::with_capacity(rest_per);
+    for i in 0..rest_per {
+        sh_rest_off.push(find(&format!("f_rest_{i}"))?);
     }
-    Some(CanonicalHeader {
+
+    Some(FastHeader {
         body_offset,
+        pos_off,
+        rot_off,
+        scale_off,
+        sh_dc_off,
         sh_degree,
+        sh_rest_off,
+        opacity_off,
+        stride,
         vertex_count,
     })
 }
@@ -179,39 +210,20 @@ fn detect_sh_degree_from_props(properties: &[&str]) -> Option<ShDegree> {
     }
 }
 
-fn properties_match_canonical(properties: &[&str], sh: ShDegree) -> bool {
-    let rest = sh.rest_floats_per_gaussian();
-    let expected_len = 10 + rest + 7;
-    if properties.len() != expected_len {
-        return false;
-    }
-    let prefix = [
-        "x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
-    ];
-    if properties[..9] != prefix {
-        return false;
-    }
-    for i in 0..rest {
-        let want = format!("f_rest_{i}");
-        if properties[9 + i] != want {
-            return false;
-        }
-    }
-    let suffix = [
-        "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3",
-    ];
-    properties[9 + rest..] == suffix
-}
-
-fn decode_canonical_body(body: &[u8], header: CanonicalHeader) -> Gaussians {
-    let CanonicalHeader {
+fn decode_body_with_index(body: &[u8], header: FastHeader) -> Gaussians {
+    let FastHeader {
         body_offset: _,
+        pos_off,
+        rot_off,
+        scale_off,
+        sh_dc_off,
         sh_degree,
+        sh_rest_off,
+        opacity_off,
+        stride,
         vertex_count,
     } = header;
     let rest = sh_degree.rest_floats_per_gaussian();
-    let floats_per_vertex = 9 + rest + 8;
-    let stride = floats_per_vertex * 4;
     assert_eq!(body.len(), vertex_count * stride);
 
     let mut positions = Vec::with_capacity(vertex_count);
@@ -222,17 +234,28 @@ fn decode_canonical_body(body: &[u8], header: CanonicalHeader) -> Gaussians {
     let mut rotation = Vec::with_capacity(vertex_count);
 
     for chunk in body.chunks_exact(stride) {
-        let read = |i: usize| f32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        positions.push(Vec3::new(read(0), read(1), read(2)));
-        // normal at floats 3..6 — ignored
-        sh_dc.push(Vec3::new(read(6), read(7), read(8)));
-        for i in 9..9 + rest {
-            sh_rest.push(read(i));
+        let read = |o: usize| f32::from_le_bytes(chunk[o..o + 4].try_into().unwrap());
+        positions.push(Vec3::new(read(pos_off[0]), read(pos_off[1]), read(pos_off[2])));
+        sh_dc.push(Vec3::new(
+            read(sh_dc_off[0]),
+            read(sh_dc_off[1]),
+            read(sh_dc_off[2]),
+        ));
+        for o in &sh_rest_off {
+            sh_rest.push(read(*o));
         }
-        let off = 9 + rest;
-        opacity.push(read(off));
-        scale.push(Vec3::new(read(off + 1), read(off + 2), read(off + 3)));
-        rotation.push([read(off + 4), read(off + 5), read(off + 6), read(off + 7)]);
+        opacity.push(read(opacity_off));
+        scale.push(Vec3::new(
+            read(scale_off[0]),
+            read(scale_off[1]),
+            read(scale_off[2]),
+        ));
+        rotation.push([
+            read(rot_off[0]),
+            read(rot_off[1]),
+            read(rot_off[2]),
+            read(rot_off[3]),
+        ]);
     }
 
     Gaussians::new(
