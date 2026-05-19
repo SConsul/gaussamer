@@ -24,6 +24,9 @@ struct Orbit {
     near: f32,
     pitch: f32,
     radius: f32,
+    /// Roll angle in radians, applied to the camera's up vector around the
+    /// view axis. 0 = up aligned with world-Y-derived up (standard orbit).
+    roll: f32,
     target: Vec3,
     yaw: f32,
 }
@@ -37,6 +40,7 @@ impl Orbit {
             near: diag * 0.01,
             pitch: 0.0,
             radius: diag * 1.5,
+            roll: 0.0,
             target: bbox.center(),
             yaw: 0.0,
         }
@@ -51,10 +55,15 @@ impl Orbit {
         let eye = self.target + dir * self.radius;
         let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
         let up = dir.cross(side);
+        // Roll: rotate the (side, up) basis around the view axis. For
+        // orthonormal `dir ⊥ up ⊥ side`, Rodrigues simplifies to:
+        // up' = up*cos(roll) - side*sin(roll).
+        let (sr, cr) = self.roll.sin_cos();
+        let up_rolled = up * cr - side * sr;
         Camera::look_at(
             eye,
             self.target,
-            up,
+            up_rolled,
             self.fov_y,
             aspect,
             self.near,
@@ -117,6 +126,9 @@ impl ProfilerTab {
 
 const MS_BUDGET: f64 = 33.333; // 30 FPS — anything above this is red.
 const MS_GOOD: f64 = 16.667; // 60 FPS — anything below this is green.
+
+/// Per-keypress rotation step ≈ 3°. Key repeat rate makes holding feel smooth.
+const ROT_STEP_RAD: f32 = 0.05;
 
 fn health_color(ms: f64) -> egui::Color32 {
     if ms < MS_GOOD {
@@ -471,6 +483,17 @@ impl ApplicationHandler for App {
                 }
                 KeyCode::KeyE if !state.expanded => state.orbit.fly(0.0, 0.0, 1.0),
                 KeyCode::KeyQ if !state.expanded => state.orbit.fly(0.0, 0.0, -1.0),
+                // Rotation cluster (right-hand keys, mirroring WASD/QE on the
+                // left). Each press is one `ROT_STEP_RAD` increment; key repeat
+                // gives continuous rotation. Magnitudes / signs are chosen so
+                // the cluster matches the mouse-drag conventions: pressing in
+                // a direction makes the scene appear to move in that direction.
+                KeyCode::KeyI if !state.expanded => state.orbit.pitch -= ROT_STEP_RAD,
+                KeyCode::KeyK if !state.expanded => state.orbit.pitch += ROT_STEP_RAD,
+                KeyCode::KeyJ if !state.expanded => state.orbit.yaw += ROT_STEP_RAD,
+                KeyCode::KeyL if !state.expanded => state.orbit.yaw -= ROT_STEP_RAD,
+                KeyCode::KeyU if !state.expanded => state.orbit.roll -= ROT_STEP_RAD,
+                KeyCode::KeyO if !state.expanded => state.orbit.roll += ROT_STEP_RAD,
                 _other => handled = false,
             }
             if handled {
@@ -711,7 +734,7 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
                 state.orbit.radius,
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label("TAB · WASD/QE fly · dbl-click reset");
+                ui.label("TAB · WASD/QE fly · IJKL/UO rotate · dbl-click reset");
             });
         });
     });
@@ -944,6 +967,11 @@ fn camera_tab(ui: &mut egui::Ui, state: &State) {
         "pitch:  {:+.3} rad  ({:+.2}°)",
         state.orbit.pitch,
         state.orbit.pitch.to_degrees(),
+    ));
+    ui.label(format!(
+        "roll:   {:+.3} rad  ({:+.2}°)",
+        state.orbit.roll,
+        state.orbit.roll.to_degrees(),
     ));
     ui.label(format!("radius: {:.4}", state.orbit.radius));
     ui.label(format!(
