@@ -23,34 +23,54 @@ pub fn read_splat_bytes(bytes: &[u8]) -> Gaussians {
         ".splat size {} not a multiple of {STRIDE}",
         bytes.len(),
     );
-    let count = bytes.len() / STRIDE;
 
-    let mut positions = Vec::with_capacity(count);
-    let mut sh_dc = Vec::with_capacity(count);
-    let mut opacity = Vec::with_capacity(count);
-    let mut scale = Vec::with_capacity(count);
-    let mut rotation = Vec::with_capacity(count);
-
-    for chunk in bytes.chunks_exact(STRIDE) {
-        let f32_at = |i: usize| f32::from_le_bytes(chunk[i..i + 4].try_into().unwrap());
-
-        positions.push(Vec3::new(f32_at(0), f32_at(4), f32_at(8)));
-        scale.push(Vec3::new(f32_at(12).ln(), f32_at(16).ln(), f32_at(20).ln()));
-        sh_dc.push(Vec3::new(
-            (f32::from(chunk[24]) / 255.0 - 0.5) / SH_C0,
-            (f32::from(chunk[25]) / 255.0 - 0.5) / SH_C0,
-            (f32::from(chunk[26]) / 255.0 - 0.5) / SH_C0,
-        ));
-        // Guard the endpoints so logit doesn't blow up.
-        let a01 = (f32::from(chunk[27]) / 255.0).clamp(1.0 / 512.0, 1.0 - 1.0 / 512.0);
-        opacity.push((a01 / (1.0 - a01)).ln());
-        rotation.push([
-            (f32::from(chunk[28]) - 128.0) / 128.0,
-            (f32::from(chunk[29]) - 128.0) / 128.0,
-            (f32::from(chunk[30]) - 128.0) / 128.0,
-            (f32::from(chunk[31]) - 128.0) / 128.0,
-        ]);
-    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let (positions, rotation, scale, sh_dc, opacity) = {
+        use rayon::prelude::*;
+        if bytes.len() / STRIDE < 50_000 {
+            decode_seq(bytes)
+        } else {
+            let positions: Vec<Vec3> = bytes
+                .par_chunks_exact(STRIDE)
+                .map(|c| Vec3::new(f32_at(c, 0), f32_at(c, 4), f32_at(c, 8)))
+                .collect();
+            let scale: Vec<Vec3> = bytes
+                .par_chunks_exact(STRIDE)
+                .map(|c| Vec3::new(f32_at(c, 12).ln(), f32_at(c, 16).ln(), f32_at(c, 20).ln()))
+                .collect();
+            let sh_dc: Vec<Vec3> = bytes
+                .par_chunks_exact(STRIDE)
+                .map(|c| {
+                    Vec3::new(
+                        (f32::from(c[24]) / 255.0 - 0.5) / SH_C0,
+                        (f32::from(c[25]) / 255.0 - 0.5) / SH_C0,
+                        (f32::from(c[26]) / 255.0 - 0.5) / SH_C0,
+                    )
+                })
+                .collect();
+            let opacity: Vec<f32> = bytes
+                .par_chunks_exact(STRIDE)
+                .map(|c| {
+                    let a01 = (f32::from(c[27]) / 255.0).clamp(1.0 / 512.0, 1.0 - 1.0 / 512.0);
+                    (a01 / (1.0 - a01)).ln()
+                })
+                .collect();
+            let rotation: Vec<[f32; 4]> = bytes
+                .par_chunks_exact(STRIDE)
+                .map(|c| {
+                    [
+                        (f32::from(c[28]) - 128.0) / 128.0,
+                        (f32::from(c[29]) - 128.0) / 128.0,
+                        (f32::from(c[30]) - 128.0) / 128.0,
+                        (f32::from(c[31]) - 128.0) / 128.0,
+                    ]
+                })
+                .collect();
+            (positions, rotation, scale, sh_dc, opacity)
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (positions, rotation, scale, sh_dc, opacity) = decode_seq(bytes);
 
     Gaussians::new(
         opacity,
@@ -61,6 +81,43 @@ pub fn read_splat_bytes(bytes: &[u8]) -> Gaussians {
         ShDegree::new(0),
         Vec::new(),
     )
+}
+
+fn f32_at(c: &[u8], i: usize) -> f32 {
+    f32::from_le_bytes(c[i..i + 4].try_into().unwrap())
+}
+
+type SplatFields = (Vec<Vec3>, Vec<[f32; 4]>, Vec<Vec3>, Vec<Vec3>, Vec<f32>);
+
+fn decode_seq(bytes: &[u8]) -> SplatFields {
+    let count = bytes.len() / STRIDE;
+    let mut positions = Vec::with_capacity(count);
+    let mut sh_dc = Vec::with_capacity(count);
+    let mut opacity = Vec::with_capacity(count);
+    let mut scale = Vec::with_capacity(count);
+    let mut rotation = Vec::with_capacity(count);
+    for c in bytes.chunks_exact(STRIDE) {
+        positions.push(Vec3::new(f32_at(c, 0), f32_at(c, 4), f32_at(c, 8)));
+        scale.push(Vec3::new(
+            f32_at(c, 12).ln(),
+            f32_at(c, 16).ln(),
+            f32_at(c, 20).ln(),
+        ));
+        sh_dc.push(Vec3::new(
+            (f32::from(c[24]) / 255.0 - 0.5) / SH_C0,
+            (f32::from(c[25]) / 255.0 - 0.5) / SH_C0,
+            (f32::from(c[26]) / 255.0 - 0.5) / SH_C0,
+        ));
+        let a01 = (f32::from(c[27]) / 255.0).clamp(1.0 / 512.0, 1.0 - 1.0 / 512.0);
+        opacity.push((a01 / (1.0 - a01)).ln());
+        rotation.push([
+            (f32::from(c[28]) - 128.0) / 128.0,
+            (f32::from(c[29]) - 128.0) / 128.0,
+            (f32::from(c[30]) - 128.0) / 128.0,
+            (f32::from(c[31]) - 128.0) / 128.0,
+        ]);
+    }
+    (positions, rotation, scale, sh_dc, opacity)
 }
 
 #[cfg(test)]
