@@ -17,6 +17,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+#[derive(Clone, Copy)]
 struct Orbit {
     far: f32,
     fov_y: f32,
@@ -59,6 +60,30 @@ impl Orbit {
             self.near,
             self.far,
         )
+    }
+
+    /// Screen-right + screen-up unit vectors in world space. The "right"
+    /// here is `-side` so a positive-x pan moves the target in the
+    /// direction a `→` arrow visually indicates (target slides right,
+    /// scene appears to move left).
+    fn basis_world(&self) -> (Vec3, Vec3) {
+        let dir = Vec3::new(
+            self.pitch.cos() * self.yaw.sin(),
+            self.pitch.sin(),
+            self.pitch.cos() * self.yaw.cos(),
+        );
+        let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+        let up = dir.cross(side);
+        (-side, up)
+    }
+
+    /// Translate the orbit target in screen-aligned axes. `dx` and `dy` are
+    /// signed unit steps (±1) — the magnitude scales with current zoom so a
+    /// keypress always feels like the same fraction of the visible frame.
+    fn pan(&mut self, dx: f32, dy: f32) {
+        let (side, up) = self.basis_world();
+        let step = self.radius * 0.05;
+        self.target += side * (dx * step) + up * (dy * step);
     }
 }
 
@@ -119,8 +144,13 @@ struct State {
     frame_history: VecDeque<FrameRecord>,
     frame_stats: FrameStats,
     gaussians: Gaussians,
+    /// Initial orbit at scene load — restored on double-click.
+    initial_orbit: Orbit,
     last_anim_at: Instant,
     last_frame_at: Instant,
+    /// Timestamp of the most recent left mouse press. Two presses within
+    /// the double-click window reset the orbit to `initial_orbit`.
+    last_left_press: Option<Instant>,
     last_mouse: Option<(f64, f64)>,
     orbit: Orbit,
     paused: bool,
@@ -291,7 +321,11 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
 
     let renderer = Renderer::from_device(device, queue, format);
     let resources = renderer.build_splats_resources(&gaussians);
-    let orbit = Orbit::from_bbox(&Bbox::from_positions(&gaussians.positions));
+    // Robust bbox skips outlier splats (background/sky points in drone
+    // captures, sutro_tower's 22× inflated diagonal) so the orbit places
+    // the camera where the interesting geometry actually is.
+    let orbit = Orbit::from_bbox(&Bbox::from_positions_robust(&gaussians.positions));
+    let initial_orbit = orbit;
 
     let egui_ctx = egui::Context::default();
     let egui_state = EguiState::new(
@@ -324,8 +358,10 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
         frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
         frame_stats: FrameStats::new(),
         gaussians,
+        initial_orbit,
         last_anim_at: now,
         last_frame_at: now,
+        last_left_press: None,
         last_mouse: None,
         orbit,
         paused: false,
@@ -389,28 +425,36 @@ impl ApplicationHandler for App {
         };
 
         // Intercept TAB + arrow keys before egui (egui-winit swallows TAB/arrows for
-        // focus navigation and widget control).
+        // focus navigation and widget control). One-shot shortcuts (TAB, P, tab
+        // cycling) only fire on the initial press; arrow-key pan honors key repeat.
         if let WindowEvent::KeyboardInput {
             event:
                 KeyEvent {
                     state: ElementState::Pressed,
                     physical_key: PhysicalKey::Code(code),
-                    repeat: false,
+                    repeat,
                     ..
                 },
             ..
         } = &event
         {
+            let is_repeat = *repeat;
             let mut handled = true;
             match code {
-                KeyCode::Tab => state.expanded = !state.expanded,
-                KeyCode::ArrowLeft if state.expanded => {
+                KeyCode::Tab if !is_repeat => state.expanded = !state.expanded,
+                KeyCode::ArrowLeft if state.expanded && !is_repeat => {
                     state.selected_tab = state.selected_tab.cycle(-1);
                 }
-                KeyCode::ArrowRight if state.expanded => {
+                KeyCode::ArrowRight if state.expanded && !is_repeat => {
                     state.selected_tab = state.selected_tab.cycle(1);
                 }
-                KeyCode::KeyP if state.expanded => state.paused = !state.paused,
+                KeyCode::KeyP if state.expanded && !is_repeat => state.paused = !state.paused,
+                // Arrow-key pan when profiler is collapsed. Honors key repeat
+                // so holding the key keeps panning at the OS repeat rate.
+                KeyCode::ArrowLeft if !state.expanded => state.orbit.pan(-1.0, 0.0),
+                KeyCode::ArrowRight if !state.expanded => state.orbit.pan(1.0, 0.0),
+                KeyCode::ArrowUp if !state.expanded => state.orbit.pan(0.0, 1.0),
+                KeyCode::ArrowDown if !state.expanded => state.orbit.pan(0.0, -1.0),
                 _other => handled = false,
             }
             if handled {
@@ -444,8 +488,23 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => {
-                state.drag = true;
+                // Two presses within 400 ms = double-click → reset to the
+                // initial orbit. egui's consumed-event check earlier in the
+                // function suppresses this when the click hits a widget.
+                let now = Instant::now();
+                let double_click = state
+                    .last_left_press
+                    .is_some_and(|t| now.duration_since(t).as_secs_f32() < 0.4);
+                if double_click {
+                    state.orbit = state.initial_orbit;
+                    state.last_left_press = None;
+                    state.drag = false;
+                } else {
+                    state.last_left_press = Some(now);
+                    state.drag = true;
+                }
                 state.last_mouse = None;
+                state.window.request_redraw();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
@@ -636,7 +695,7 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
                 state.orbit.radius,
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label("TAB · ←/→");
+                ui.label("TAB · arrows pan · dbl-click reset");
             });
         });
     });
