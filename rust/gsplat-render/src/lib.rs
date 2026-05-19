@@ -264,26 +264,7 @@ impl Renderer {
     /// opacity / sh_dc don't need to stay resident.
     pub fn build_splats_resources(&self, gaussians: &Gaussians) -> SplatsResources {
         let count = gaussians.count();
-        let gpu_data: Vec<GaussianGpu> = (0..count)
-            .map(|i| {
-                let q = gaussians.rotation[i];
-                let inv = 1.0 / (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-                GaussianGpu {
-                    pos: gaussians.positions[i].extend(0.0).into(),
-                    rot: [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv],
-                    sh_dc: gaussians.sh_dc[i].extend(0.0).into(),
-                    scale_opacity: gaussians.scale[i].extend(gaussians.opacity[i]).into(),
-                }
-            })
-            .collect();
-        let cpu_cull_proxy: Vec<[f32; 2]> = (0..count)
-            .map(|i| {
-                let s = gaussians.scale[i];
-                let max_world_radius = 3.0 * s.x.exp().max(s.y.exp()).max(s.z.exp());
-                let op = 1.0 / (1.0 + (-gaussians.opacity[i]).exp());
-                [max_world_radius, op]
-            })
-            .collect();
+        let (gpu_data, cpu_cull_proxy) = build_per_splat_arrays(gaussians);
         let gbuf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -749,6 +730,46 @@ impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
             _pad: 0,
         }
     }
+}
+
+fn build_per_splat_arrays(gaussians: &Gaussians) -> (Vec<GaussianGpu>, Vec<[f32; 2]>) {
+    let count = gaussians.count();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        if count >= 50_000 {
+            let gpu_data: Vec<GaussianGpu> = (0..count)
+                .into_par_iter()
+                .map(|i| build_gpu_row(gaussians, i))
+                .collect();
+            let cpu_cull_proxy: Vec<[f32; 2]> = (0..count)
+                .into_par_iter()
+                .map(|i| cull_proxy_row(gaussians, i))
+                .collect();
+            return (gpu_data, cpu_cull_proxy);
+        }
+    }
+    let gpu_data: Vec<GaussianGpu> = (0..count).map(|i| build_gpu_row(gaussians, i)).collect();
+    let cpu_cull_proxy: Vec<[f32; 2]> = (0..count).map(|i| cull_proxy_row(gaussians, i)).collect();
+    (gpu_data, cpu_cull_proxy)
+}
+
+fn build_gpu_row(gaussians: &Gaussians, i: usize) -> GaussianGpu {
+    let q = gaussians.rotation[i];
+    let inv = 1.0 / (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    GaussianGpu {
+        pos: gaussians.positions[i].extend(0.0).into(),
+        rot: [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv],
+        sh_dc: gaussians.sh_dc[i].extend(0.0).into(),
+        scale_opacity: gaussians.scale[i].extend(gaussians.opacity[i]).into(),
+    }
+}
+
+fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
+    let s = gaussians.scale[i];
+    let max_world_radius = 3.0 * s.x.exp().max(s.y.exp()).max(s.z.exp());
+    let op = 1.0 / (1.0 + (-gaussians.opacity[i]).exp());
+    [max_world_radius, op]
 }
 
 fn cull_pack_opt(
