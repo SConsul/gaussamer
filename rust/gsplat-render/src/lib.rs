@@ -1092,7 +1092,13 @@ fn cull_pack_opt(
         return None;
     }
     let [world_radius_max, opacity] = cull_proxy;
-    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z);
+    // The base proxy is `world_radius_max * focal_x / |z|`, which assumes an
+    // on-axis Jacobian. Off-axis splats see additional shear: |J|_op grows by
+    // up to sqrt(1 + (x/z)² + (y/z)²). For splats inside the coarse-NDC slack
+    // (±1.5·w), that factor is ≤ sqrt(1 + 2·2.25) ≈ 2.35; a 1.5× multiplier
+    // is enough to be a safe upper bound for the typical visible cone.
+    const OFF_AXIS_SAFETY: f32 = 1.5;
+    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z) * OFF_AXIS_SAFETY;
     let upper_importance = proxy_screen_radius.max(gpu_radius_floor_px) * opacity;
     if upper_importance < importance_cull {
         return None;
