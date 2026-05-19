@@ -508,13 +508,9 @@ fn redraw(state: &mut State) {
     let camera = state.orbit.camera(w as f32 / h as f32);
 
     let sort_start = Instant::now();
-    let timings = state.renderer.render_splats_to_view(
-        &view,
-        &state.resources,
-        &state.gaussians.positions,
-        &camera,
-        (w, h),
-    );
+    let timings = state
+        .renderer
+        .render_splats_to_view(&view, &state.resources, &camera, (w, h));
     let render_total_ns = sort_start.elapsed().as_nanos() as u64;
     state.sort_stats.record_ns(render_total_ns);
 

@@ -32,9 +32,24 @@ pub struct SplatsResources {
     /// splats the GPU would have rejected via its importance test (accounting
     /// for the GPU's 0.3 cov2D floor that imposes a ~1.64-px baseline radius).
     cpu_cull_proxy: Vec<[f32; 2]>,
+    /// World-space positions kept on CPU for the per-frame depth-sort. Owning
+    /// them lets the caller drop the parsed `Gaussians` once `build_splats_resources`
+    /// returns — sh_rest / rotation / scale / sh_dc / opacity no longer need to
+    /// stay resident.
+    positions: Vec<Vec3>,
     sh_degree: u8,
     sort_buf: wgpu::Buffer,
     ubo: wgpu::Buffer,
+}
+
+impl SplatsResources {
+    pub fn positions(&self) -> &[Vec3] {
+        &self.positions
+    }
+
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,6 +258,10 @@ impl Renderer {
         }
     }
 
+    /// Build GPU buffers + the CPU-side state needed for per-frame sort/cull.
+    /// `positions` is cloned into [`SplatsResources`] so the caller can drop
+    /// the rest of [`Gaussians`] right after — sh_rest / rotation / scale /
+    /// opacity / sh_dc don't need to stay resident.
     pub fn build_splats_resources(&self, gaussians: &Gaussians) -> SplatsResources {
         let count = gaussians.count();
         let gpu_data: Vec<GaussianGpu> = (0..count)
@@ -318,6 +337,7 @@ impl Renderer {
             bind_group,
             count: count as u32,
             cpu_cull_proxy,
+            positions: gaussians.positions.clone(),
             sh_degree: gaussians.sh_degree.get(),
             sort_buf,
             ubo,
@@ -328,24 +348,22 @@ impl Renderer {
         &self,
         view: &wgpu::TextureView,
         resources: &SplatsResources,
-        positions: &[glam::Vec3],
         camera: &Camera,
         viewport: (u32, u32),
     ) -> RenderTimings {
-        self.render_splats_to_view_inner(view, resources, positions, camera, viewport)
+        self.render_splats_to_view_inner(view, resources, camera, viewport)
     }
 
     fn render_splats_to_view_inner(
         &self,
         view: &wgpu::TextureView,
         resources: &SplatsResources,
-        positions: &[glam::Vec3],
         camera: &Camera,
         viewport: (u32, u32),
     ) -> RenderTimings {
         use web_time::Instant;
         let total_start = Instant::now();
-        assert_eq!(positions.len() as u32, resources.count);
+        let positions: &[Vec3] = &resources.positions;
         let (width, height) = viewport;
 
         let view_m = camera.view;
@@ -468,13 +486,7 @@ impl Renderer {
         let resources = self.build_splats_resources(gaussians);
         let texture = self.make_output_texture(width, height);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.render_splats_to_view(
-            &view,
-            &resources,
-            &gaussians.positions,
-            camera,
-            (width, height),
-        );
+        self.render_splats_to_view(&view, &resources, camera, (width, height));
         self.read_back_texture(width, height, &texture)
     }
 
