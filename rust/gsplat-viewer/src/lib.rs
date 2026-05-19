@@ -47,23 +47,12 @@ impl Orbit {
     }
 
     fn camera(&self, aspect: f32) -> Camera {
-        let dir = Vec3::new(
-            self.pitch.cos() * self.yaw.sin(),
-            self.pitch.sin(),
-            self.pitch.cos() * self.yaw.cos(),
-        );
-        let eye = self.target + dir * self.radius;
-        let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
-        let up = dir.cross(side);
-        // Roll: rotate the (side, up) basis around the view axis. For
-        // orthonormal `dir ⊥ up ⊥ side`, Rodrigues simplifies to:
-        // up' = up*cos(roll) - side*sin(roll).
-        let (sr, cr) = self.roll.sin_cos();
-        let up_rolled = up * cr - side * sr;
+        let (forward, _right, up) = self.local_basis();
+        let eye = self.target - forward * self.radius;
         Camera::look_at(
             eye,
             self.target,
-            up_rolled,
+            up,
             self.fov_y,
             aspect,
             self.near,
@@ -71,32 +60,42 @@ impl Orbit {
         )
     }
 
-    /// Camera-relative orthonormal axes in world space: (forward, right, up).
-    /// `forward` points from eye → target (where the camera looks). `right`
-    /// is the camera's strafe direction. `up` is the camera's vertical axis.
-    /// Used for WASD/QE fly-camera translation.
-    fn camera_axes(&self) -> (Vec3, Vec3, Vec3) {
-        let dir_eye_from_target = Vec3::new(
+    /// Camera-local orthonormal basis in world space, with pitch + yaw + roll
+    /// all baked in: `(forward, right, up)`.
+    ///   * `forward` is where the camera looks (eye → target).
+    ///   * `right`   is the camera's strafe-right direction.
+    ///   * `up`      is the camera's vertical, *including* roll — so it
+    ///     follows the camera when banked, not world-Y.
+    ///
+    /// Used to drive both the projection (`look_at` up vector) and WASD/QE
+    /// translation, so they stay consistent.
+    fn local_basis(&self) -> (Vec3, Vec3, Vec3) {
+        // `dir_e_from_t` points from target to eye; `forward` is the opposite.
+        let dir_e_from_t = Vec3::new(
             self.pitch.cos() * self.yaw.sin(),
             self.pitch.sin(),
             self.pitch.cos() * self.yaw.cos(),
         );
-        let forward = -dir_eye_from_target;
+        let forward = -dir_e_from_t;
         let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
-        let up = dir_eye_from_target.cross(side);
-        (forward, side, up)
+        let up_unrolled = dir_e_from_t.cross(side);
+        // Apply roll: rotate (side, up) around the view axis. With dir ⊥ up ⊥
+        // side, Rodrigues reduces to a 2D rotation in the (side, up) plane.
+        let (sr, cr) = self.roll.sin_cos();
+        let up = up_unrolled * cr - side * sr;
+        let right = side * cr + up_unrolled * sr;
+        (forward, right, up)
     }
 
-    /// Translate the orbit rig along camera-relative axes (a viser-style
-    /// fly-camera move). Each unit moves `5 % × radius` so the visual rate
-    /// stays constant across zoom levels. `forward` includes pitch (looking
-    /// down + W moves down-and-forward).
+    /// Translate the orbit rig along the camera-local basis (first-person fly
+    /// camera). All three axes follow pitch, yaw, *and roll*, so when the
+    /// camera is rolled, Q/E rises in the direction the camera reads as up.
+    /// Each unit = `5 % × radius` so the visual rate stays constant across
+    /// zoom levels.
     fn fly(&mut self, forward: f32, right: f32, up: f32) {
-        let (f, s, _u) = self.camera_axes();
+        let (f, r, u) = self.local_basis();
         let step = self.radius * 0.05;
-        // World up for vertical so Q/E always move along gravity, regardless
-        // of how the camera is tilted.
-        self.target += (f * forward + s * right + Vec3::Y * up) * step;
+        self.target += (f * forward + r * right + u * up) * step;
     }
 }
 
@@ -493,9 +492,12 @@ impl ApplicationHandler for App {
                 KeyCode::KeyQ if !state.expanded => state.orbit.fly(0.0, 0.0, -1.0),
                 // Rotation cluster (right-hand keys, mirroring WASD/QE on the
                 // left). Each press is one `ROT_STEP_RAD` increment; key repeat
-                // gives continuous rotation. Magnitudes / signs are chosen so
-                // the cluster matches the mouse-drag conventions: pressing in
-                // a direction makes the scene appear to move in that direction.
+                // gives continuous rotation. Signs are chosen so pressing in a
+                // direction makes the scene appear to move in that direction.
+                //
+                //   PITCH (look up / down):   I = up,    K = down
+                //   YAW   (look left / right):J = left,  L = right
+                //   ROLL  (bank L / R):       U = left,  O = right
                 KeyCode::KeyI if !state.expanded => state.orbit.pitch -= ROT_STEP_RAD,
                 KeyCode::KeyK if !state.expanded => state.orbit.pitch += ROT_STEP_RAD,
                 KeyCode::KeyJ if !state.expanded => state.orbit.yaw += ROT_STEP_RAD,
@@ -742,7 +744,9 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
                 state.orbit.radius,
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label("TAB · WASD/QE fly · IJKL/UO rotate · dbl-click reset");
+                ui.label(
+                    "TAB · WASD fwd/strafe · QE up/dn · IK pitch · JL yaw · UO roll · 2×click reset",
+                );
             });
         });
     });
