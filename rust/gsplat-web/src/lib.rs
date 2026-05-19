@@ -36,7 +36,9 @@ pub async fn start() -> Result<(), JsValue> {
         gaussians.count(),
         gaussians.sh_degree.get(),
     ));
-    gsplat_viewer::run_app(gaussians);
+    // Web path doesn't fetch a sidecar transform; pass identity. (A future
+    // change could HTTP-GET `<scene>.transform.txt` and apply it.)
+    gsplat_viewer::run_app(gaussians, glam::Mat4::IDENTITY);
     Ok(())
 }
 

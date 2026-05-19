@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use glam::Vec3;
-use gsplat_io::read_scene;
+use gsplat_io::read_scene_with_transform;
 use gsplat_render::{Bbox, Camera, Renderer};
 use gsplat_types::Gaussians;
 use image::RgbaImage;
@@ -160,12 +160,13 @@ fn bench_scene(
         .map(|s| s.physical_mem)
         .unwrap_or(0);
     let load_start = Instant::now();
-    let gaussians = read_scene(scene);
+    let (gaussians, transform) = read_scene_with_transform(scene);
     let read_scene_ms = load_start.elapsed().as_secs_f64() * 1e3;
     let gaussian_count = gaussians.count();
     let sh_degree = gaussians.sh_degree.get();
     let build_start = Instant::now();
-    let resources = renderer.build_splats_resources(&gaussians);
+    let mut resources = renderer.build_splats_resources(&gaussians);
+    resources.set_sh_rot_inv(transform.inverse());
     // Drop the parsed Gaussians (sh_rest, rotation, scale, opacity, sh_dc) —
     // resources already holds the GPU buffers + the positions clone needed
     // for per-frame depth sort.
@@ -176,7 +177,7 @@ fn bench_scene(
         .map(|s| s.physical_mem)
         .unwrap_or(0);
     let load_resident_mb = (mem_after.saturating_sub(mem_before)) as f64 / (1024.0 * 1024.0);
-    let bbox = Bbox::from_positions(resources.positions());
+    let bbox = Bbox::from_positions_robust(resources.positions());
 
     let texture = renderer.make_output_texture(viewport.0, viewport.1);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -257,10 +258,16 @@ fn bench_scene(
 }
 
 fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir: &Path) {
-    let gaussians = read_scene(scene);
-    let bbox = Bbox::from_positions(&gaussians.positions);
+    let (gaussians, transform) = read_scene_with_transform(scene);
+    let bbox = Bbox::from_positions_robust(&gaussians.positions);
     let camera = canned_orbit(&bbox, 1, viewport).pop().unwrap();
-    let pixels = renderer.render_splats(&gaussians, &camera, viewport.0, viewport.1);
+    let pixels = renderer.render_splats(
+        &gaussians,
+        transform.inverse(),
+        &camera,
+        viewport.0,
+        viewport.1,
+    );
     let img = RgbaImage::from_raw(viewport.0, viewport.1, pixels).unwrap();
     let stem = scene.file_stem().unwrap().to_string_lossy();
     let path = out_dir.join(format!("{stem}.png"));
@@ -299,7 +306,8 @@ fn progressive_load(
     }
 
     let t0 = Instant::now();
-    let gaussians = read_scene(scene);
+    let (gaussians, transform) = read_scene_with_transform(scene);
+    let inv = transform.inverse();
     let sorted = importance_sort(gaussians);
     let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
     let total = sorted.count();
@@ -309,7 +317,7 @@ fn progressive_load(
         let k = ((total as f64 * f).round() as usize).max(1).min(total);
         let prefix = truncate(&sorted, k);
         let t = Instant::now();
-        let pixels = renderer.render_splats(&prefix, camera, viewport.0, viewport.1);
+        let pixels = renderer.render_splats(&prefix, inv, camera, viewport.0, viewport.1);
         let build_render_ms = t.elapsed().as_secs_f64() * 1e3;
         let psnr_val = psnr(&pixels, golden.as_raw());
         let cumulative_ms = prep_ms + build_render_ms;
@@ -391,8 +399,14 @@ fn compare_golden(
     if !golden_path.exists() {
         return None;
     }
-    let gaussians = read_scene(scene);
-    let pixels = renderer.render_splats(&gaussians, camera, viewport.0, viewport.1);
+    let (gaussians, transform) = read_scene_with_transform(scene);
+    let pixels = renderer.render_splats(
+        &gaussians,
+        transform.inverse(),
+        camera,
+        viewport.0,
+        viewport.1,
+    );
     let golden = image::open(&golden_path).ok()?.to_rgba8();
     if golden.dimensions() != (viewport.0, viewport.1) {
         return None;

@@ -6,7 +6,7 @@ use web_time::Instant;
 
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use gsplat_profiler::FrameStats;
 use gsplat_render::{Bbox, Camera, Renderer, SplatsResources};
 use gsplat_types::Gaussians;
@@ -17,12 +17,16 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+#[derive(Clone, Copy)]
 struct Orbit {
     far: f32,
     fov_y: f32,
     near: f32,
     pitch: f32,
     radius: f32,
+    /// Roll angle in radians, applied to the camera's up vector around the
+    /// view axis. 0 = up aligned with world-Y-derived up (standard orbit).
+    roll: f32,
     target: Vec3,
     yaw: f32,
 }
@@ -36,20 +40,15 @@ impl Orbit {
             near: diag * 0.01,
             pitch: 0.0,
             radius: diag * 1.5,
+            roll: 0.0,
             target: bbox.center(),
             yaw: 0.0,
         }
     }
 
     fn camera(&self, aspect: f32) -> Camera {
-        let dir = Vec3::new(
-            self.pitch.cos() * self.yaw.sin(),
-            self.pitch.sin(),
-            self.pitch.cos() * self.yaw.cos(),
-        );
-        let eye = self.target + dir * self.radius;
-        let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
-        let up = dir.cross(side);
+        let (forward, _right, up) = self.local_basis();
+        let eye = self.target - forward * self.radius;
         Camera::look_at(
             eye,
             self.target,
@@ -59,6 +58,44 @@ impl Orbit {
             self.near,
             self.far,
         )
+    }
+
+    /// Camera-local orthonormal basis in world space, with pitch + yaw + roll
+    /// all baked in: `(forward, right, up)`.
+    ///   * `forward` is where the camera looks (eye → target).
+    ///   * `right`   is the camera's strafe-right direction.
+    ///   * `up`      is the camera's vertical, *including* roll — so it
+    ///     follows the camera when banked, not world-Y.
+    ///
+    /// Used to drive both the projection (`look_at` up vector) and WASD/QE
+    /// translation, so they stay consistent.
+    fn local_basis(&self) -> (Vec3, Vec3, Vec3) {
+        // `dir_e_from_t` points from target to eye; `forward` is the opposite.
+        let dir_e_from_t = Vec3::new(
+            self.pitch.cos() * self.yaw.sin(),
+            self.pitch.sin(),
+            self.pitch.cos() * self.yaw.cos(),
+        );
+        let forward = -dir_e_from_t;
+        let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+        let up_unrolled = dir_e_from_t.cross(side);
+        // Apply roll: rotate (side, up) around the view axis. With dir ⊥ up ⊥
+        // side, Rodrigues reduces to a 2D rotation in the (side, up) plane.
+        let (sr, cr) = self.roll.sin_cos();
+        let up = up_unrolled * cr - side * sr;
+        let right = side * cr + up_unrolled * sr;
+        (forward, right, up)
+    }
+
+    /// Translate the orbit rig along the camera-local basis (first-person fly
+    /// camera). All three axes follow pitch, yaw, *and roll*, so when the
+    /// camera is rolled, Q/E rises in the direction the camera reads as up.
+    /// Each unit = `5 % × radius` so the visual rate stays constant across
+    /// zoom levels.
+    fn fly(&mut self, forward: f32, right: f32, up: f32) {
+        let (f, r, u) = self.local_basis();
+        let step = self.radius * 0.05;
+        self.target += (f * forward + r * right + u * up) * step;
     }
 }
 
@@ -88,6 +125,9 @@ impl ProfilerTab {
 
 const MS_BUDGET: f64 = 33.333; // 30 FPS — anything above this is red.
 const MS_GOOD: f64 = 16.667; // 60 FPS — anything below this is green.
+
+/// Per-keypress rotation step ≈ 3°. Key repeat rate makes holding feel smooth.
+const ROT_STEP_RAD: f32 = 0.05;
 
 fn health_color(ms: f64) -> egui::Color32 {
     if ms < MS_GOOD {
@@ -119,8 +159,13 @@ struct State {
     frame_history: VecDeque<FrameRecord>,
     frame_stats: FrameStats,
     gaussians: Gaussians,
+    /// Initial orbit at scene load — restored on double-click.
+    initial_orbit: Orbit,
     last_anim_at: Instant,
     last_frame_at: Instant,
+    /// Timestamp of the most recent left mouse press. Two presses within
+    /// the double-click window reset the orbit to `initial_orbit`.
+    last_left_press: Option<Instant>,
     last_mouse: Option<(f64, f64)>,
     orbit: Orbit,
     paused: bool,
@@ -137,14 +182,18 @@ struct State {
 pub struct App {
     gaussians: Option<Gaussians>,
     pending: Rc<RefCell<Option<State>>>,
+    /// Inverse of the scene transform applied at load time. Forwarded to the
+    /// renderer so view-direction is rotated back into the SH frame.
+    sh_rot_inv: Mat4,
     state: Option<State>,
 }
 
 impl App {
-    pub fn new(gaussians: Gaussians) -> Self {
+    pub fn new(gaussians: Gaussians, sh_rot_inv: Mat4) -> Self {
         Self {
             gaussians: Some(gaussians),
             pending: Rc::new(RefCell::new(None)),
+            sh_rot_inv,
             state: None,
         }
     }
@@ -170,17 +219,17 @@ impl App {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_app(gaussians: Gaussians) {
+pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
     let event_loop = EventLoop::new().unwrap();
-    let mut app = App::new(gaussians);
+    let mut app = App::new(gaussians, sh_rot_inv);
     event_loop.run_app(&mut app).unwrap();
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn run_app(gaussians: Gaussians) {
+pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
     use winit::platform::web::EventLoopExtWebSys;
     let event_loop = EventLoop::new().unwrap();
-    let app = App::new(gaussians);
+    let app = App::new(gaussians, sh_rot_inv);
     event_loop.spawn_app(app);
 }
 
@@ -196,7 +245,7 @@ fn boot_log(msg: &str) {
     eprintln!("gsplat-viewer: {msg}");
 }
 
-async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
+async fn build_state(window: Arc<Window>, gaussians: Gaussians, sh_rot_inv: Mat4) -> State {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY | wgpu::Backends::BROWSER_WEBGPU,
         flags: wgpu::InstanceFlags::empty(),
@@ -222,16 +271,31 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
     ));
     // On wasm, WebGPU's spec-default limits are the safe ask. Requesting
     // adapter.limits() works on native but may exceed what some browsers
-    // grant during request_device.
+    // grant during request_device. We do bump `max_storage_buffer_binding_size`
+    // up to what the adapter allows — SH-3 scenes (sutro_tower ~2M splats,
+    // train_30k ~1M) need ~200 MB of sh_rest buffer, well over the 128 MB
+    // WebGPU spec default.
     #[cfg(target_arch = "wasm32")]
-    let req_limits = wgpu::Limits::defaults().using_resolution(adapter.limits());
+    let req_limits = {
+        let adapter_limits = adapter.limits();
+        let mut limits = wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
+        limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
+        limits.max_buffer_size = adapter_limits.max_buffer_size;
+        limits
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let req_limits = adapter.limits();
+    // The profile pipeline (used by gsplat-bench's diagnostic frame) writes
+    // counters from the vertex shader. Request the feature when available so
+    // bench-via-viewer-runtimes also get profile output. WebGPU base spec
+    // doesn't include VERTEX_WRITABLE_STORAGE, so the request only succeeds
+    // on native / Chrome with experimental features.
+    let req_features = adapter.features() & wgpu::Features::VERTEX_WRITABLE_STORAGE;
     boot_log("requesting device");
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: None,
-            required_features: wgpu::Features::empty(),
+            required_features: req_features,
             required_limits: req_limits,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -275,8 +339,15 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
     boot_log("surface configured");
 
     let renderer = Renderer::from_device(device, queue, format);
-    let resources = renderer.build_splats_resources(&gaussians);
-    let orbit = Orbit::from_bbox(&Bbox::from_positions(&gaussians.positions));
+    let mut resources = renderer.build_splats_resources(&gaussians);
+    // Robust bbox skips outlier splats (background/sky points in drone
+    // captures, sutro_tower's 22× inflated diagonal) so the orbit places
+    // the camera where the interesting geometry actually is.
+    let orbit = Orbit::from_bbox(&Bbox::from_positions_robust(&gaussians.positions));
+    let initial_orbit = orbit;
+    // If a transform sidecar was applied, feed its inverse to the renderer
+    // so SH view-direction rotates back into the pre-transform frame.
+    resources.set_sh_rot_inv(sh_rot_inv);
 
     let egui_ctx = egui::Context::default();
     let egui_state = EguiState::new(
@@ -309,8 +380,10 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
         frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
         frame_stats: FrameStats::new(),
         gaussians,
+        initial_orbit,
         last_anim_at: now,
         last_frame_at: now,
+        last_left_press: None,
         last_mouse: None,
         orbit,
         paused: false,
@@ -349,10 +422,11 @@ impl ApplicationHandler for App {
         };
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         let gaussians = self.gaussians.take().unwrap();
+        let sh_rot_inv = self.sh_rot_inv;
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let state = pollster::block_on(build_state(window, gaussians));
+            let state = pollster::block_on(build_state(window, gaussians, sh_rot_inv));
             self.state = Some(state);
         }
         #[cfg(target_arch = "wasm32")]
@@ -360,7 +434,7 @@ impl ApplicationHandler for App {
             let slot = self.pending.clone();
             let win_for_redraw = window.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let state = build_state(window, gaussians).await;
+                let state = build_state(window, gaussians, sh_rot_inv).await;
                 *slot.borrow_mut() = Some(state);
                 win_for_redraw.request_redraw();
             });
@@ -374,28 +448,62 @@ impl ApplicationHandler for App {
         };
 
         // Intercept TAB + arrow keys before egui (egui-winit swallows TAB/arrows for
-        // focus navigation and widget control).
+        // focus navigation and widget control). One-shot shortcuts (TAB, P, tab
+        // cycling) only fire on the initial press; arrow-key pan honors key repeat.
         if let WindowEvent::KeyboardInput {
             event:
                 KeyEvent {
                     state: ElementState::Pressed,
                     physical_key: PhysicalKey::Code(code),
-                    repeat: false,
+                    repeat,
                     ..
                 },
             ..
         } = &event
         {
+            let is_repeat = *repeat;
             let mut handled = true;
             match code {
-                KeyCode::Tab => state.expanded = !state.expanded,
-                KeyCode::ArrowLeft if state.expanded => {
+                KeyCode::Tab if !is_repeat => state.expanded = !state.expanded,
+                KeyCode::ArrowLeft if state.expanded && !is_repeat => {
                     state.selected_tab = state.selected_tab.cycle(-1);
                 }
-                KeyCode::ArrowRight if state.expanded => {
+                KeyCode::ArrowRight if state.expanded && !is_repeat => {
                     state.selected_tab = state.selected_tab.cycle(1);
                 }
-                KeyCode::KeyP if state.expanded => state.paused = !state.paused,
+                KeyCode::KeyP if state.expanded && !is_repeat => state.paused = !state.paused,
+                // Camera-relative fly controls (viser-style): forward/back via
+                // W/S/↑/↓, strafe via A/D/←/→, vertical (world-axis) via Q/E.
+                // Honors key repeat so holding the key keeps moving at the OS
+                // repeat rate.
+                KeyCode::KeyW | KeyCode::ArrowUp if !state.expanded => {
+                    state.orbit.fly(1.0, 0.0, 0.0);
+                }
+                KeyCode::KeyS | KeyCode::ArrowDown if !state.expanded => {
+                    state.orbit.fly(-1.0, 0.0, 0.0);
+                }
+                KeyCode::KeyA | KeyCode::ArrowLeft if !state.expanded => {
+                    state.orbit.fly(0.0, -1.0, 0.0);
+                }
+                KeyCode::KeyD | KeyCode::ArrowRight if !state.expanded => {
+                    state.orbit.fly(0.0, 1.0, 0.0);
+                }
+                KeyCode::KeyE if !state.expanded => state.orbit.fly(0.0, 0.0, 1.0),
+                KeyCode::KeyQ if !state.expanded => state.orbit.fly(0.0, 0.0, -1.0),
+                // Rotation cluster (right-hand keys, mirroring WASD/QE on the
+                // left). Each press is one `ROT_STEP_RAD` increment; key repeat
+                // gives continuous rotation. Signs are chosen so pressing in a
+                // direction makes the scene appear to move in that direction.
+                //
+                //   PITCH (look up / down):   I = up,    K = down
+                //   YAW   (look left / right):J = left,  L = right
+                //   ROLL  (bank L / R):       U = left,  O = right
+                KeyCode::KeyI if !state.expanded => state.orbit.pitch -= ROT_STEP_RAD,
+                KeyCode::KeyK if !state.expanded => state.orbit.pitch += ROT_STEP_RAD,
+                KeyCode::KeyJ if !state.expanded => state.orbit.yaw += ROT_STEP_RAD,
+                KeyCode::KeyL if !state.expanded => state.orbit.yaw -= ROT_STEP_RAD,
+                KeyCode::KeyU if !state.expanded => state.orbit.roll -= ROT_STEP_RAD,
+                KeyCode::KeyO if !state.expanded => state.orbit.roll += ROT_STEP_RAD,
                 _other => handled = false,
             }
             if handled {
@@ -429,8 +537,23 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => {
-                state.drag = true;
+                // Two presses within 400 ms = double-click → reset to the
+                // initial orbit. egui's consumed-event check earlier in the
+                // function suppresses this when the click hits a widget.
+                let now = Instant::now();
+                let double_click = state
+                    .last_left_press
+                    .is_some_and(|t| now.duration_since(t).as_secs_f32() < 0.4);
+                if double_click {
+                    state.orbit = state.initial_orbit;
+                    state.last_left_press = None;
+                    state.drag = false;
+                } else {
+                    state.last_left_press = Some(now);
+                    state.drag = true;
+                }
                 state.last_mouse = None;
+                state.window.request_redraw();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
@@ -621,7 +744,9 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
                 state.orbit.radius,
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label("TAB · ←/→");
+                ui.label(
+                    "TAB · WASD fwd/strafe · QE up/dn · IK pitch · JL yaw · UO roll · 2×click reset",
+                );
             });
         });
     });
@@ -854,6 +979,11 @@ fn camera_tab(ui: &mut egui::Ui, state: &State) {
         "pitch:  {:+.3} rad  ({:+.2}°)",
         state.orbit.pitch,
         state.orbit.pitch.to_degrees(),
+    ));
+    ui.label(format!(
+        "roll:   {:+.3} rad  ({:+.2}°)",
+        state.orbit.roll,
+        state.orbit.roll.to_degrees(),
     ));
     ui.label(format!("radius: {:.4}", state.orbit.radius));
     ui.label(format!(

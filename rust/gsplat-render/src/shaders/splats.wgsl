@@ -1,6 +1,11 @@
 struct Camera {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
+    // Inverse of the scene rotation baked into positions+rotations at load.
+    // `view_dir` is rotated back through this before SH evaluation so the
+    // SH coefficients (still in the *original* world frame) return the right
+    // view-dependent color. Identity when no transform was applied.
+    sh_rot_inv: mat4x4<f32>,
     eye: vec4<f32>,
     viewport: vec2<f32>,
     focal: vec2<f32>,
@@ -221,10 +226,13 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let sh_cap_med = select(camera.sh_degree, min(camera.sh_degree, 2u), radius_px < 12.0);
     let sh_cap_small = select(sh_cap_med, min(sh_cap_med, 1u), radius_px < 6.0 || far);
     let sh_degree_lod = select(sh_cap_small, 0u, radius_px < 2.5);
-    // view_dir is only needed for SH-1+ basis evaluation.
+    // view_dir is only needed for SH-1+ basis evaluation. The SH coefficients
+    // live in the scene's *pre-transform* frame, so rotate view_dir back into
+    // that frame via sh_rot_inv (identity when no sidecar transform).
     var view_dir = vec3<f32>(0.0);
     if sh_degree_lod >= 1u {
-        view_dir = normalize(world_pos - camera.eye.xyz);
+        let dir_post = normalize(world_pos - camera.eye.xyz);
+        view_dir = (camera.sh_rot_inv * vec4<f32>(dir_post, 0.0)).xyz;
     }
 
     let qv = QUAD_VERTS[vid];
