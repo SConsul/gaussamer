@@ -21,5 +21,6 @@ gsplat-io.workspace = true
 gsplat-render.workspace = true
 gsplat-types.workspace = true
 image.workspace = true
+memory-stats.workspace = true
 web-time.workspace = true
 wgpu.workspace = true

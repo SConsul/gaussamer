@@ -114,14 +114,19 @@ fn parse_viewport(s: &str) -> (u32, u32) {
 }
 
 struct SceneResult {
+    build_resources_ms: f64,
     encode_ms_p50: f64,
+    file_bytes: u64,
     frame_ms_mean: f64,
     frame_ms_p50: Option<f64>,
     frame_ms_p95: f64,
     frame_ms_p99: f64,
     gaussians: usize,
+    load_resident_mb: f64,
+    load_total_ms: f64,
     name: String,
     psnr: Option<f64>,
+    read_scene_ms: f64,
     sh_degree: u8,
     sort_ms_p50: f64,
     status: String,
@@ -139,8 +144,21 @@ fn bench_scene(
     timed: usize,
     goldens: &Path,
 ) -> Option<SceneResult> {
+    let file_bytes = std::fs::metadata(scene).map(|m| m.len()).unwrap_or(0);
+    let mem_before = memory_stats::memory_stats()
+        .map(|s| s.physical_mem)
+        .unwrap_or(0);
+    let load_start = Instant::now();
     let gaussians = read_scene(scene);
+    let read_scene_ms = load_start.elapsed().as_secs_f64() * 1e3;
+    let build_start = Instant::now();
     let resources = renderer.build_splats_resources(&gaussians);
+    let build_resources_ms = build_start.elapsed().as_secs_f64() * 1e3;
+    let load_total_ms = load_start.elapsed().as_secs_f64() * 1e3;
+    let mem_after = memory_stats::memory_stats()
+        .map(|s| s.physical_mem)
+        .unwrap_or(0);
+    let load_resident_mb = (mem_after.saturating_sub(mem_before)) as f64 / (1024.0 * 1024.0);
     let bbox = Bbox::from_positions(&gaussians.positions);
 
     let texture = renderer.make_output_texture(viewport.0, viewport.1);
@@ -182,14 +200,19 @@ fn bench_scene(
     .to_string();
 
     Some(SceneResult {
+        build_resources_ms,
         encode_ms_p50: percentile(&mut encode_ms, 0.50),
+        file_bytes,
         frame_ms_mean: mean(&frame_ms),
         frame_ms_p50: Some(percentile(&mut frame_ms.clone(), 0.50)),
         frame_ms_p95: percentile(&mut frame_ms.clone(), 0.95),
         frame_ms_p99: percentile(&mut frame_ms, 0.99),
         gaussians: gaussians.count(),
+        load_resident_mb,
+        load_total_ms,
         name: scene.file_name().unwrap().to_string_lossy().into_owned(),
         psnr,
+        read_scene_ms,
         sh_degree: gaussians.sh_degree.get(),
         sort_ms_p50: percentile(&mut sort_ms, 0.50),
         status,
@@ -299,6 +322,14 @@ fn print_scene(r: &SceneResult) {
     println!("viewport:         {}x{}", r.viewport.0, r.viewport.1);
     println!("warmup_frames:    {}", r.warmup);
     println!("timed_frames:     {}", r.timed);
+    println!(
+        "file_mb:          {:.2}",
+        r.file_bytes as f64 / (1024.0 * 1024.0)
+    );
+    println!("read_scene_ms:    {:.1}", r.read_scene_ms);
+    println!("build_gpu_ms:     {:.1}", r.build_resources_ms);
+    println!("load_total_ms:    {:.1}", r.load_total_ms);
+    println!("load_rss_mb:      {:.1}", r.load_resident_mb);
     println!("frame_ms_mean:    {:.3}", r.frame_ms_mean);
     if let Some(p) = r.frame_ms_p50 {
         println!("frame_ms_p50:     {:.3}", p);
