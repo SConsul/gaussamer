@@ -4,6 +4,7 @@ use clap::Parser;
 use glam::Vec3;
 use gsplat_io::read_scene;
 use gsplat_render::{Bbox, Camera, Renderer};
+use gsplat_types::Gaussians;
 use image::RgbaImage;
 use web_time::Instant;
 
@@ -112,8 +113,16 @@ fn parse_viewport(s: &str) -> (u32, u32) {
     (w.parse().unwrap(), h.parse().unwrap())
 }
 
+struct ProgressivePoint {
+    fraction: f64,
+    splats: usize,
+    cumulative_ms: f64,
+    psnr: f64,
+}
+
 struct SceneResult {
     build_resources_ms: f64,
+    counters: gsplat_render::ProfileCounters,
     encode_ms_p50: f64,
     file_bytes: u64,
     frame_ms_mean: f64,
@@ -121,14 +130,17 @@ struct SceneResult {
     frame_ms_p95: f64,
     frame_ms_p99: f64,
     gaussians: usize,
+    gpu_ms_p50: f64,
     load_resident_mb: f64,
     load_total_ms: f64,
     name: String,
+    progressive: Vec<ProgressivePoint>,
     psnr: Option<f64>,
     read_scene_ms: f64,
     sh_degree: u8,
     sort_ms_p50: f64,
     status: String,
+    visible_p50: u32,
     submit_ms_p50: f64,
     viewport: (u32, u32),
     warmup: usize,
@@ -173,25 +185,38 @@ fn bench_scene(
         renderer.render_splats_to_view(&view, &resources, c, viewport);
     }
     renderer.poll();
+    // One profile frame on the first camera — gives per-stage cull/LOD bucket
+    // counts. Slower than a timed frame; runs once outside the timed loop.
+    let counters = renderer.profile_one_frame(&resources, &cameras[0], viewport);
 
     // Timed frames.
     let mut frame_ms = Vec::with_capacity(timed);
     let mut sort_ms = Vec::with_capacity(timed);
     let mut encode_ms = Vec::with_capacity(timed);
     let mut submit_ms = Vec::with_capacity(timed);
+    let mut gpu_ms = Vec::with_capacity(timed);
+    let mut visible: Vec<u32> = Vec::with_capacity(timed);
     for c in &cameras[warmup..warmup + timed] {
         let t = Instant::now();
         let timings = renderer.render_splats_to_view(&view, &resources, c, viewport);
         // Block CPU until GPU work for this frame is done, so wall-time
         // includes GPU pass time. (Without this we'd time CPU submit only.)
         renderer.poll();
-        frame_ms.push(t.elapsed().as_secs_f64() * 1e3);
-        sort_ms.push(timings.sort_ns as f64 / 1e6);
-        encode_ms.push(timings.encode_ns as f64 / 1e6);
-        submit_ms.push(timings.submit_ns as f64 / 1e6);
+        let frame = t.elapsed().as_secs_f64() * 1e3;
+        let sort = timings.sort_ns as f64 / 1e6;
+        let enc = timings.encode_ns as f64 / 1e6;
+        let sub = timings.submit_ns as f64 / 1e6;
+        frame_ms.push(frame);
+        sort_ms.push(sort);
+        encode_ms.push(enc);
+        submit_ms.push(sub);
+        gpu_ms.push((frame - sort - enc - sub).max(0.0));
+        visible.push(timings.visible_count);
     }
 
     let psnr = compare_golden(renderer, scene, &cameras[0], viewport, goldens);
+
+    let progressive = progressive_load(renderer, scene, viewport, &cameras[0], goldens);
 
     let status = match psnr {
         Some(p) if p < 28.0 => "regress",
@@ -201,6 +226,7 @@ fn bench_scene(
 
     Some(SceneResult {
         build_resources_ms,
+        counters,
         encode_ms_p50: percentile(&mut encode_ms, 0.50),
         file_bytes,
         frame_ms_mean: mean(&frame_ms),
@@ -208,8 +234,11 @@ fn bench_scene(
         frame_ms_p95: percentile(&mut frame_ms.clone(), 0.95),
         frame_ms_p99: percentile(&mut frame_ms, 0.99),
         gaussians: gaussian_count,
+        gpu_ms_p50: percentile(&mut gpu_ms, 0.50),
         load_resident_mb,
         load_total_ms,
+        progressive,
+        visible_p50: percentile_u32(&mut visible, 0.50),
         name: scene.file_name().unwrap().to_string_lossy().into_owned(),
         psnr,
         read_scene_ms,
@@ -233,6 +262,109 @@ fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir:
     let path = out_dir.join(format!("{stem}.png"));
     img.save(&path).unwrap();
     eprintln!("locked golden: {}", path.display());
+}
+
+/// Simulate progressive (importance-ordered) loading: sort the parsed scene by
+/// per-splat importance (max axis scale × sigmoid(opacity_logit)), then build
+/// + render at 10%, 25%, 50%, 100% prefix sizes.
+///
+/// Each row reports cumulative wall-clock latency (read + sort + build_for_prefix)
+/// and PSNR vs the golden at that prefix — analogous to a progressive-JPEG
+/// quality curve.
+fn progressive_load(
+    renderer: &Renderer,
+    scene: &Path,
+    viewport: (u32, u32),
+    camera: &Camera,
+    goldens: &Path,
+) -> Vec<ProgressivePoint> {
+    let stem = match scene.file_stem() {
+        Some(s) => s.to_string_lossy().into_owned(),
+        None => return Vec::new(),
+    };
+    let golden_path = goldens.join(format!("{stem}.png"));
+    if !golden_path.exists() {
+        return Vec::new();
+    }
+    let golden = match image::open(&golden_path).ok() {
+        Some(img) => img.to_rgba8(),
+        None => return Vec::new(),
+    };
+    if golden.dimensions() != viewport {
+        return Vec::new();
+    }
+
+    let t0 = Instant::now();
+    let gaussians = read_scene(scene);
+    let sorted = importance_sort(gaussians);
+    let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let total = sorted.count();
+    let fractions = [0.10, 0.25, 0.50, 1.00];
+    let mut out = Vec::with_capacity(fractions.len());
+    for f in fractions {
+        let k = ((total as f64 * f).round() as usize).max(1).min(total);
+        let prefix = truncate(&sorted, k);
+        let t = Instant::now();
+        let pixels = renderer.render_splats(&prefix, camera, viewport.0, viewport.1);
+        let build_render_ms = t.elapsed().as_secs_f64() * 1e3;
+        let psnr_val = psnr(&pixels, golden.as_raw());
+        let cumulative_ms = prep_ms + build_render_ms;
+        out.push(ProgressivePoint {
+            fraction: f,
+            splats: k,
+            cumulative_ms,
+            psnr: psnr_val,
+        });
+    }
+    out
+}
+
+/// Stable-sort gaussian field arrays by per-splat importance descending, so
+/// the top-K prefix matches what a progressive-load preprocessor would ship
+/// first. importance = max(exp(scale.x), exp(scale.y), exp(scale.z)) ·
+/// sigmoid(opacity_logit) — same proxy the GPU's importance cull uses.
+fn importance_sort(g: Gaussians) -> Gaussians {
+    let n = g.count();
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    let scores: Vec<f32> = (0..n)
+        .map(|i| {
+            let s = g.scale[i];
+            let max_scale = s.x.exp().max(s.y.exp()).max(s.z.exp());
+            let op = 1.0 / (1.0 + (-g.opacity[i]).exp());
+            max_scale * op
+        })
+        .collect();
+    order.sort_unstable_by(|a, b| scores[*b as usize].total_cmp(&scores[*a as usize]));
+    let rest_per = g.sh_degree.rest_floats_per_gaussian();
+    let mut positions = Vec::with_capacity(n);
+    let mut rotation = Vec::with_capacity(n);
+    let mut scale = Vec::with_capacity(n);
+    let mut sh_dc = Vec::with_capacity(n);
+    let mut opacity = Vec::with_capacity(n);
+    let mut sh_rest = Vec::with_capacity(n * rest_per);
+    for idx in &order {
+        let i = *idx as usize;
+        positions.push(g.positions[i]);
+        rotation.push(g.rotation[i]);
+        scale.push(g.scale[i]);
+        sh_dc.push(g.sh_dc[i]);
+        opacity.push(g.opacity[i]);
+        sh_rest.extend_from_slice(&g.sh_rest[i * rest_per..(i + 1) * rest_per]);
+    }
+    Gaussians::new(opacity, positions, rotation, scale, sh_dc, g.sh_degree, sh_rest)
+}
+
+fn truncate(g: &Gaussians, k: usize) -> Gaussians {
+    let rest_per = g.sh_degree.rest_floats_per_gaussian();
+    Gaussians::new(
+        g.opacity[..k].to_vec(),
+        g.positions[..k].to_vec(),
+        g.rotation[..k].to_vec(),
+        g.scale[..k].to_vec(),
+        g.sh_dc[..k].to_vec(),
+        g.sh_degree,
+        g.sh_rest[..k * rest_per].to_vec(),
+    )
 }
 
 fn compare_golden(
@@ -307,6 +439,15 @@ fn percentile(values: &mut [f64], q: f64) -> f64 {
     values[idx]
 }
 
+fn percentile_u32(values: &mut [u32], q: f64) -> u32 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    let idx = ((values.len() - 1) as f64 * q).round() as usize;
+    values[idx]
+}
+
 fn mean(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -336,9 +477,49 @@ fn print_scene(r: &SceneResult) {
     println!("sort_ms_p50:      {:.3}", r.sort_ms_p50);
     println!("encode_ms_p50:    {:.3}", r.encode_ms_p50);
     println!("submit_ms_p50:    {:.3}", r.submit_ms_p50);
+    println!("gpu_ms_p50:       {:.3}", r.gpu_ms_p50);
+    println!("visible_p50:      {}", r.visible_p50);
+    let cull_pct = if r.gaussians > 0 {
+        100.0 * (1.0 - r.visible_p50 as f64 / r.gaussians as f64)
+    } else {
+        0.0
+    };
+    println!("cpu_cull_pct:     {:.1}", cull_pct);
     match r.psnr {
         Some(p) => println!("psnr_vs_baseline: {:.2}", p),
         None => println!("psnr_vs_baseline: skipped (no golden found)"),
     }
     println!("status:           {}", r.status);
+    let c = &r.counters;
+    let total = r.gaussians.max(1) as f64;
+    println!(
+        "cull_breakdown:   behind={:.1}% ndc={:.1}% opacity={:.1}% det={:.1}% importance={:.1}% aabb={:.1}% drawn={:.1}%",
+        100.0 * c.cull_behind_camera as f64 / total,
+        100.0 * c.cull_coarse_ndc as f64 / total,
+        100.0 * c.cull_opacity as f64 / total,
+        100.0 * c.cull_degenerate_cov as f64 / total,
+        100.0 * c.cull_importance as f64 / total,
+        100.0 * c.cull_aabb_off_screen as f64 / total,
+        100.0 * c.drawn as f64 / total,
+    );
+    let drawn_total = c.drawn.max(1) as f64;
+    println!(
+        "sh_lod_buckets:   sh0={:.1}% sh1={:.1}% sh2={:.1}% sh3={:.1}% (of drawn)",
+        100.0 * c.bucket_sh0 as f64 / drawn_total,
+        100.0 * c.bucket_sh1 as f64 / drawn_total,
+        100.0 * c.bucket_sh2 as f64 / drawn_total,
+        100.0 * c.bucket_sh3 as f64 / drawn_total,
+    );
+    if !r.progressive.is_empty() {
+        println!("progressive_load:");
+        for p in &r.progressive {
+            println!(
+                "  {:>5.1}%  {:>9} splats  {:>9.1} ms  psnr {:>5.2}",
+                p.fraction * 100.0,
+                p.splats,
+                p.cumulative_ms,
+                p.psnr,
+            );
+        }
+    }
 }
