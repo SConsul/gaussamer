@@ -18,11 +18,19 @@ pub struct Renderer {
     centers_uniform_layout: wgpu::BindGroupLayout,
     device: wgpu::Device,
     output_format: wgpu::TextureFormat,
-    profile_layout: wgpu::BindGroupLayout,
-    profile_pipeline: wgpu::RenderPipeline,
+    /// `Some` when the device has `VERTEX_WRITABLE_STORAGE`; required to write
+    /// atomic counters from VS. Viewers running on browsers without that feature
+    /// (WebGPU base spec doesn't include it) keep this as `None` and call sites
+    /// must handle it explicitly.
+    profile: Option<ProfilePipeline>,
     queue: wgpu::Queue,
     splats_layout: wgpu::BindGroupLayout,
     splats_pipeline: wgpu::RenderPipeline,
+}
+
+struct ProfilePipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
 }
 
 /// Per-stage cull / draw counts gathered by a single profile frame. See
@@ -274,121 +282,17 @@ impl Renderer {
             multiview_mask: None,
         });
 
-        let profile_shader =
-            device.create_shader_module(wgpu::include_wgsl!("shaders/splats_profile.wgsl"));
-        let profile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("splats_profile.bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let profile_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("splats_profile.pipeline_layout"),
-                bind_group_layouts: &[Some(&profile_layout)],
-                immediate_size: 0,
-            });
-        let profile_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("splats_profile"),
-            layout: Some(&profile_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &profile_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &profile_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: output_format_for_pipeline,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            cache: None,
-            multiview_mask: None,
-        });
+        let profile = device
+            .features()
+            .contains(wgpu::Features::VERTEX_WRITABLE_STORAGE)
+            .then(|| build_profile_pipeline(&device, output_format_for_pipeline));
 
         Self {
             centers_pipeline,
             centers_uniform_layout,
             device,
             output_format,
-            profile_layout,
-            profile_pipeline,
+            profile,
             queue,
             splats_layout,
             splats_pipeline,
@@ -608,9 +512,17 @@ impl Renderer {
         }
     }
 
+    /// `true` if the device supports VS atomic counters (and thus
+    /// [`Self::profile_one_frame`] will return real numbers instead of zeros).
+    /// False on devices/browsers without the `VERTEX_WRITABLE_STORAGE` feature.
+    pub const fn profile_supported(&self) -> bool {
+        self.profile.is_some()
+    }
+
     /// Run a single profile frame: same render path as `render_splats_to_view`
     /// except the VS atomically counts each cull/LOD branch. Returns the
-    /// counter snapshot for diagnostic output. Slower than a normal frame
+    /// counter snapshot for diagnostic output, or zeroed counters if the
+    /// device lacks `VERTEX_WRITABLE_STORAGE`. Slower than a normal frame
     /// (atomic adds, readback) — intended for one-shot diagnostics, not the
     /// timed loop.
     pub fn profile_one_frame(
@@ -619,6 +531,23 @@ impl Renderer {
         camera: &Camera,
         viewport: (u32, u32),
     ) -> ProfileCounters {
+        let Some(profile) = self.profile.as_ref() else {
+            return ProfileCounters {
+                vs_dispatches: 0,
+                cull_behind_camera: 0,
+                cull_coarse_ndc: 0,
+                cull_opacity: 0,
+                cull_degenerate_cov: 0,
+                cull_importance: 0,
+                cull_aabb_off_screen: 0,
+                drawn: 0,
+                bucket_sh0: 0,
+                bucket_sh1: 0,
+                bucket_sh2: 0,
+                bucket_sh3: 0,
+                drawn_far: 0,
+            };
+        };
         let (width, height) = viewport;
         let view_m = camera.view;
         let proj00 = camera.proj.x_axis.x;
@@ -690,7 +619,7 @@ impl Renderer {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("splats_profile.bind_group"),
-            layout: &self.profile_layout,
+            layout: &profile.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -734,7 +663,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.profile_pipeline);
+            pass.set_pipeline(&profile.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..6, 0..visible as u32);
         }
@@ -1048,6 +977,118 @@ impl From<(&Camera, [f32; 2], u8)> for SplatsCameraUbo {
             _pad: 0,
         }
     }
+}
+
+fn build_profile_pipeline(
+    device: &wgpu::Device,
+    output_format: wgpu::TextureFormat,
+) -> ProfilePipeline {
+    let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/splats_profile.wgsl"));
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("splats_profile.bind_group_layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("splats_profile.pipeline_layout"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("splats_profile"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: output_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        cache: None,
+        multiview_mask: None,
+    });
+    ProfilePipeline { layout, pipeline }
 }
 
 fn build_per_splat_arrays(gaussians: &Gaussians) -> (Vec<GaussianGpu>, Vec<[f32; 2]>) {

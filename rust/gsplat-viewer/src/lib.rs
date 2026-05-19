@@ -222,16 +222,31 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians) -> State {
     ));
     // On wasm, WebGPU's spec-default limits are the safe ask. Requesting
     // adapter.limits() works on native but may exceed what some browsers
-    // grant during request_device.
+    // grant during request_device. We do bump `max_storage_buffer_binding_size`
+    // up to what the adapter allows — SH-3 scenes (sutro_tower ~2M splats,
+    // train_30k ~1M) need ~200 MB of sh_rest buffer, well over the 128 MB
+    // WebGPU spec default.
     #[cfg(target_arch = "wasm32")]
-    let req_limits = wgpu::Limits::defaults().using_resolution(adapter.limits());
+    let req_limits = {
+        let adapter_limits = adapter.limits();
+        let mut limits = wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
+        limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
+        limits.max_buffer_size = adapter_limits.max_buffer_size;
+        limits
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let req_limits = adapter.limits();
+    // The profile pipeline (used by gsplat-bench's diagnostic frame) writes
+    // counters from the vertex shader. Request the feature when available so
+    // bench-via-viewer-runtimes also get profile output. WebGPU base spec
+    // doesn't include VERTEX_WRITABLE_STORAGE, so the request only succeeds
+    // on native / Chrome with experimental features.
+    let req_features = adapter.features() & wgpu::Features::VERTEX_WRITABLE_STORAGE;
     boot_log("requesting device");
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: None,
-            required_features: wgpu::Features::empty(),
+            required_features: req_features,
             required_limits: req_limits,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
