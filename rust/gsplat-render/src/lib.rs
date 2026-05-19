@@ -76,6 +76,11 @@ pub struct SplatsResources {
     /// when no transform sidecar was applied. See `apply_transform` in
     /// gsplat-io for the wider story.
     sh_rot_inv: Mat4,
+    /// Foveated-cull strength (0 = uniform, the bench default). Higher values
+    /// raise the importance cull threshold quadratically with NDC distance
+    /// from screen center — peripheral splats need more importance to draw.
+    /// Useful for zoomed-in / VR / eye-tracked views.
+    foveated_strength: f32,
     sort_buf: wgpu::Buffer,
     ubo: wgpu::Buffer,
 }
@@ -94,6 +99,17 @@ impl SplatsResources {
     /// Pass `Mat4::IDENTITY` (the default) when no transform was applied.
     pub const fn set_sh_rot_inv(&mut self, m: Mat4) {
         self.sh_rot_inv = m;
+    }
+
+    /// Foveated-cull strength. 0 (default) = uniform importance cull, matches
+    /// the bench. Typical interactive value 0.5–1.0; higher means more
+    /// aggressive periphery cull.
+    pub const fn set_foveated_strength(&mut self, s: f32) {
+        self.foveated_strength = s;
+    }
+
+    pub const fn foveated_strength(&self) -> f32 {
+        self.foveated_strength
     }
 }
 
@@ -373,6 +389,7 @@ impl Renderer {
             bind_group,
             count: count as u32,
             cpu_cull_proxy,
+            foveated_strength: 0.0,
             gbuf,
             positions: gaussians.positions.clone(),
             sh_degree: gaussians.sh_degree.get(),
@@ -477,6 +494,7 @@ impl Renderer {
             [width as f32, height as f32],
             resources.sh_degree,
             resources.sh_rot_inv,
+            resources.foveated_strength,
         ));
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
@@ -604,6 +622,7 @@ impl Renderer {
             [width as f32, height as f32],
             resources.sh_degree,
             resources.sh_rot_inv,
+            resources.foveated_strength,
         ));
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
@@ -969,12 +988,12 @@ struct SplatsCameraUbo {
     focal: [f32; 2],
     screen_to_view: [f32; 2],
     sh_degree: u32,
-    _pad: u32,
+    foveated_strength: f32,
 }
 
-impl From<(&Camera, [f32; 2], u8, Mat4)> for SplatsCameraUbo {
-    fn from(input: (&Camera, [f32; 2], u8, Mat4)) -> Self {
-        let (camera, viewport, sh_degree, sh_rot_inv) = input;
+impl From<(&Camera, [f32; 2], u8, Mat4, f32)> for SplatsCameraUbo {
+    fn from(input: (&Camera, [f32; 2], u8, Mat4, f32)) -> Self {
+        let (camera, viewport, sh_degree, sh_rot_inv, foveated_strength) = input;
         let proj = camera.proj.to_cols_array_2d();
         let focal = [
             viewport[0] * 0.5 * proj[0][0],
@@ -990,7 +1009,7 @@ impl From<(&Camera, [f32; 2], u8, Mat4)> for SplatsCameraUbo {
             focal,
             screen_to_view,
             sh_degree: sh_degree as u32,
-            _pad: 0,
+            foveated_strength,
         }
     }
 }
