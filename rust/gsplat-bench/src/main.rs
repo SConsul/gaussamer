@@ -506,16 +506,21 @@ fn print_scene(r: &SceneResult) {
     }
     println!("status:           {}", r.status);
     let c = &r.counters;
-    let total = r.gaussians.max(1) as f64;
+    // Numerators are the GPU-side culls; denominator is what the CPU pre-cull
+    // forwarded to the GPU (vs_dispatches). Showing as fractions-of-dispatched
+    // makes "GPU still has work to do" clear after CPU catches most.
+    let dispatched = c.vs_dispatches.max(1) as f64;
     println!(
-        "cull_breakdown:   behind={:.1}% ndc={:.1}% opacity={:.1}% det={:.1}% importance={:.1}% aabb={:.1}% drawn={:.1}%",
-        100.0 * c.cull_behind_camera as f64 / total,
-        100.0 * c.cull_coarse_ndc as f64 / total,
-        100.0 * c.cull_opacity as f64 / total,
-        100.0 * c.cull_degenerate_cov as f64 / total,
-        100.0 * c.cull_importance as f64 / total,
-        100.0 * c.cull_aabb_off_screen as f64 / total,
-        100.0 * c.drawn as f64 / total,
+        "cull_breakdown:   vs_dispatches={} (cpu_pct={:.1}%) gpu_culls: behind={:.1}% ndc={:.1}% opacity={:.1}% det={:.1}% importance={:.1}% aabb={:.1}% drawn={:.1}%",
+        c.vs_dispatches,
+        100.0 * (1.0 - c.vs_dispatches as f64 / r.gaussians.max(1) as f64),
+        100.0 * c.cull_behind_camera as f64 / dispatched,
+        100.0 * c.cull_coarse_ndc as f64 / dispatched,
+        100.0 * c.cull_opacity as f64 / dispatched,
+        100.0 * c.cull_degenerate_cov as f64 / dispatched,
+        100.0 * c.cull_importance as f64 / dispatched,
+        100.0 * c.cull_aabb_off_screen as f64 / dispatched,
+        100.0 * c.drawn as f64 / dispatched,
     );
     let drawn_total = c.drawn.max(1) as f64;
     println!(

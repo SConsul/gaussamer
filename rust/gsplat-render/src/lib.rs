@@ -525,9 +525,20 @@ impl Renderer {
             } else {
                 let mut pairs: Vec<u64> =
                     positions.par_iter().enumerate().filter_map(cull).collect();
-                pairs.par_sort_unstable();
+                // After CPU pre-cull, visible can be tiny (5-50k on heavily-culled
+                // scenes). Below ~100k, sequential pdqsort beats par_sort_unstable
+                // due to coordination overhead.
                 let v = pairs.len();
-                let sort_idx: Vec<u32> = pairs.par_iter().map(|p| *p as u32).collect();
+                if v < 100_000 {
+                    pairs.sort_unstable();
+                } else {
+                    pairs.par_sort_unstable();
+                }
+                let sort_idx: Vec<u32> = if v < 200_000 {
+                    pairs.iter().map(|p| *p as u32).collect()
+                } else {
+                    pairs.par_iter().map(|p| *p as u32).collect()
+                };
                 (sort_idx, v)
             }
         };
