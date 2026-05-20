@@ -216,7 +216,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
     let mid = 0.5 * (a + c);
     let disc = sqrt(max(mid * mid - det, 0.0));
-    let radius_px = 3.0 * sqrt(max(mid + disc, 0.0));
+    let k = min(3.0, sqrt(max(2.0 * log(255.0 * opacity), 0.0)));
+    let radius_px = k * sqrt(max(mid + disc, 0.0));
 
     let ndc_xy = clip_center.xy / clip_center.w;
     let ndc_r2 = dot(ndc_xy, ndc_xy);
