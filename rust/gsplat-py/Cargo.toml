@@ -1,0 +1,25 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "gsplat-py"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+# Python extension module: cdylib for the .so/.pyd, rlib so tests/examples can
+# still link the crate normally.
+[lib]
+name = "gsplat_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+glam.workspace = true
+gsplat-io.workspace = true
+gsplat-render.workspace = true
+gsplat-types.workspace = true
+pyo3.workspace = true
+wgpu.workspace = true
