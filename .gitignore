@@ -16,3 +16,8 @@ web/pkg/
 # Scene files copied into web/ for serving — they live in data/ (also gitignored)
 web/*.ply
 web/*.splat
+
+# Python venvs (used by the gsplat-py viser comparison harness)
+.venv*/
+__pycache__/
+*.egg-info/

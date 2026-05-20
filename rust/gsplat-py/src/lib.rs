@@ -18,29 +18,44 @@
 
 use std::sync::Mutex;
 
-use glam::{Mat4, Vec3};
-use gsplat_render::{Camera, Renderer};
-use gsplat_types::Gaussians;
+use glam::Vec3;
+use gsplat_render::{Camera, Renderer, SplatsResources};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-/// One scene + its GPU resources. Reuses a single `Renderer` across `render()`
-/// calls so we don't spin up a wgpu device per frame.
+/// Output texture cached per (width, height). Re-allocated on viewport change.
+struct CachedTarget {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// All of the wgpu state we don't want to reconstruct per-frame.
+/// Holds the renderer (device + pipelines), the per-scene resources
+/// (GPU buffers + bind group), and the cached output texture for the
+/// most recent viewport size. One Mutex because pyo3 methods take
+/// `&self`.
+struct Inner {
+    renderer: Renderer,
+    resources: SplatsResources,
+    target: Option<CachedTarget>,
+}
+
 #[pyclass]
 struct Scene {
-    gaussians: Gaussians,
-    /// Inverse of the load-time scene rotation (identity when no sidecar).
-    sh_rot_inv: Mat4,
-    /// Cached device + pipelines, behind a mutex so `render()` can take
-    /// `&self` (pyo3 expects that for non-`&mut self` methods).
-    renderer: Mutex<Renderer>,
     bbox_min: Vec3,
     bbox_max: Vec3,
+    splat_count: usize,
+    sh_deg: u8,
+    inner: Mutex<Inner>,
 }
 
 #[pymethods]
 impl Scene {
     /// Load a scene from disk, applying `<path>.transform.txt` if present.
+    /// Builds the GPU resources (gbuf, sh_rest_buf, sort_buf, bind_group)
+    /// once here; subsequent `render()` calls reuse them.
     #[staticmethod]
     fn from_path(path: &str) -> Self {
         let (gaussians, transform) =
@@ -51,23 +66,32 @@ impl Scene {
             bbox_min = bbox_min.min(*p);
             bbox_max = bbox_max.max(*p);
         }
+        let splat_count = gaussians.count();
+        let sh_deg = gaussians.sh_degree.get();
+        let renderer = Renderer::new();
+        let mut resources = renderer.build_splats_resources(&gaussians);
+        resources.set_sh_rot_inv(transform.inverse());
         Self {
-            gaussians,
-            sh_rot_inv: transform.inverse(),
-            renderer: Mutex::new(Renderer::new()),
             bbox_min,
             bbox_max,
+            splat_count,
+            sh_deg,
+            inner: Mutex::new(Inner {
+                renderer,
+                resources,
+                target: None,
+            }),
         }
     }
 
     #[getter]
     const fn count(&self) -> usize {
-        self.gaussians.count()
+        self.splat_count
     }
 
     #[getter]
     const fn sh_degree(&self) -> u8 {
-        self.gaussians.sh_degree.get()
+        self.sh_deg
     }
 
     #[getter]
@@ -114,16 +138,36 @@ impl Scene {
             diag * 0.001,
             diag * 1000.0,
         );
-        // GPU work releases the GIL; rendering can take a few ms on big scenes.
         let pixels = py.allow_threads(|| {
-            let renderer = self.renderer.lock().unwrap();
-            let mut resources = renderer.build_splats_resources(&self.gaussians);
-            resources.set_sh_rot_inv(self.sh_rot_inv);
-            resources.set_foveated_strength(foveated_strength);
-            let texture = renderer.make_output_texture(width, height);
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            renderer.render_splats_to_view(&view, &resources, &camera, (width, height));
-            renderer.read_back_texture(width, height, &texture)
+            let mut inner = self.inner.lock().unwrap();
+            inner.resources.set_foveated_strength(foveated_strength);
+            let need_new = match &inner.target {
+                Some(t) => t.width != width || t.height != height,
+                None => true,
+            };
+            if need_new {
+                let texture = inner.renderer.make_output_texture(width, height);
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                inner.target = Some(CachedTarget {
+                    width,
+                    height,
+                    texture,
+                    view,
+                });
+            }
+            // Split borrows: we need `renderer` and `target` simultaneously
+            // (one calls into the other). Take them as immutable refs after
+            // the mutable mutation above.
+            let target = inner.target.as_ref().unwrap();
+            inner.renderer.render_splats_to_view(
+                &target.view,
+                &inner.resources,
+                &camera,
+                (width, height),
+            );
+            inner
+                .renderer
+                .read_back_texture(width, height, &target.texture)
         });
         PyBytes::new_bound(py, &pixels).into()
     }
