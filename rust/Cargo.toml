@@ -3,6 +3,7 @@ members = [
   "gsplat-bench",
   "gsplat-io",
   "gsplat-profiler",
+  "gsplat-py",
   "gsplat-render",
   "gsplat-serve",
   "gsplat-types",
@@ -45,6 +46,7 @@ memmap2 = "0.9"
 memory-stats = "1"
 ply-rs = "0.1"
 pollster = "0.4"
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39"] }
 rayon = "1.10"
 thiserror = "1"
 tokio = { version = "1", default-features = false }
