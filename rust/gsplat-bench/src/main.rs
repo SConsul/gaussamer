@@ -35,6 +35,20 @@ struct Cli {
     /// scene. Defaults to scratch/goldens/ at the repo root.
     #[arg(long)]
     goldens: Option<PathBuf>,
+
+    /// Camera trajectory across the timed frames. `orbit` (the default) is
+    /// the historical constant-distance horizontal sweep that locks the
+    /// goldens. `zoom-in` and `zoom-orbit` exercise zoom-aware behavior
+    /// (foveated, sort scaling, fragment overdraw at different distances).
+    #[arg(long, value_enum, default_value_t = Trajectory::Orbit)]
+    trajectory: Trajectory,
+
+    /// Apply the viewer's adaptive-foveated policy per frame
+    /// (`strength = clamp((bbox_diag/radius - 1) · 0.5, 0, 1)`) — engages
+    /// automatically as the trajectory zooms in. Default off so the
+    /// historical `orbit` run keeps matching the locked goldens.
+    #[arg(long, default_value_t = false)]
+    adaptive_foveated: bool,
 }
 
 fn main() {
@@ -67,8 +81,19 @@ fn main() {
 
     let mut all_p50: Vec<f64> = Vec::new();
     let mut overall = "ok";
+    println!("trajectory:           {:?}", cli.trajectory);
+    println!("adaptive_foveated:    {}", cli.adaptive_foveated);
     for scene in &scenes {
-        match bench_scene(&renderer, scene, (vw, vh), cli.warmup, cli.frames, &goldens) {
+        match bench_scene(
+            &renderer,
+            scene,
+            (vw, vh),
+            cli.warmup,
+            cli.frames,
+            &goldens,
+            cli.trajectory,
+            cli.adaptive_foveated,
+        ) {
             Some(r) => {
                 print_scene(&r);
                 if r.status == "regress" && overall == "ok" {
@@ -145,8 +170,16 @@ struct SceneResult {
     viewport: (u32, u32),
     warmup: usize,
     timed: usize,
+    /// Median `bbox_diag / orbit_radius` across the trajectory's timed frames.
+    /// 1.0 means the camera was at the default load distance for the whole
+    /// trajectory; higher means the camera dipped inside the scene at some point.
+    radius_ratio_p50: f64,
+    /// Median adaptive-foveated strength across the trajectory's timed
+    /// frames. 0 when `--adaptive-foveated` is off (the default).
+    fovea_p50: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bench_scene(
     renderer: &Renderer,
     scene: &Path,
@@ -154,6 +187,8 @@ fn bench_scene(
     warmup: usize,
     timed: usize,
     goldens: &Path,
+    trajectory: Trajectory,
+    adaptive_foveated: bool,
 ) -> Option<SceneResult> {
     let file_bytes = std::fs::metadata(scene).map(|m| m.len()).unwrap_or(0);
     let mem_before = memory_stats::memory_stats().map(|s| s.physical_mem).unwrap_or(0);
@@ -174,21 +209,25 @@ fn bench_scene(
     let mem_after = memory_stats::memory_stats().map(|s| s.physical_mem).unwrap_or(0);
     let load_resident_mb = (mem_after.saturating_sub(mem_before)) as f64 / (1024.0 * 1024.0);
     let bbox = Bbox::from_positions_robust(resources.positions());
+    let bbox_diag = bbox.diag();
 
     let texture = renderer.make_output_texture(viewport.0, viewport.1);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let cameras = canned_orbit(&bbox, warmup + timed, viewport);
+    let cameras_with_r = canned_trajectory(&bbox, warmup + timed, viewport, trajectory);
 
     // Warm up the GPU pipeline + driver caches. RenderTimings isn't must_use,
     // so we just discard the return value.
-    for c in &cameras[..warmup] {
+    for (c, r) in &cameras_with_r[..warmup] {
+        if adaptive_foveated {
+            resources.set_foveated_strength(adaptive_foveated_strength(*r, bbox_diag));
+        }
         renderer.render_splats_to_view(&view, &resources, c, viewport);
     }
     renderer.poll();
     // One profile frame on the first camera — gives per-stage cull/LOD bucket
     // counts. Slower than a timed frame; runs once outside the timed loop.
-    let counters = renderer.profile_one_frame(&resources, &cameras[0], viewport);
+    let counters = renderer.profile_one_frame(&resources, &cameras_with_r[0].0, viewport);
 
     // Timed frames.
     let mut frame_ms = Vec::with_capacity(timed);
@@ -197,7 +236,19 @@ fn bench_scene(
     let mut submit_ms = Vec::with_capacity(timed);
     let mut gpu_ms = Vec::with_capacity(timed);
     let mut visible: Vec<u32> = Vec::with_capacity(timed);
-    for c in &cameras[warmup..warmup + timed] {
+    let mut radius_ratio: Vec<f64> = Vec::with_capacity(timed);
+    let mut fovea: Vec<f64> = Vec::with_capacity(timed);
+    for (c, r) in &cameras_with_r[warmup..warmup + timed] {
+        if adaptive_foveated {
+            let s = adaptive_foveated_strength(*r, bbox_diag);
+            resources.set_foveated_strength(s);
+            fovea.push(s as f64);
+        }
+        radius_ratio.push(if bbox_diag > 0.0 {
+            (bbox_diag / *r) as f64
+        } else {
+            0.0
+        });
         let t = Instant::now();
         let timings = renderer.render_splats_to_view(&view, &resources, c, viewport);
         // Block CPU until GPU work for this frame is done, so wall-time
@@ -215,9 +266,9 @@ fn bench_scene(
         visible.push(timings.visible_count);
     }
 
-    let psnr = compare_golden(renderer, scene, &cameras[0], viewport, goldens);
+    let psnr = compare_golden(renderer, scene, &cameras_with_r[0].0, viewport, goldens);
 
-    let progressive = progressive_load(renderer, scene, viewport, &cameras[0], goldens);
+    let progressive = progressive_load(renderer, scene, viewport, &cameras_with_r[0].0, goldens);
 
     let status = match psnr {
         Some(p) if p < 28.0 => "regress",
@@ -240,6 +291,12 @@ fn bench_scene(
         load_total_ms,
         progressive,
         visible_p50: percentile_u32(&mut visible, 0.50),
+        radius_ratio_p50: percentile(&mut radius_ratio, 0.50),
+        fovea_p50: if fovea.is_empty() {
+            0.0
+        } else {
+            percentile(&mut fovea, 0.50)
+        },
         name: scene.file_name().unwrap().to_string_lossy().into_owned(),
         psnr,
         read_scene_ms,
@@ -420,28 +477,91 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
     }
 }
 
-fn canned_orbit(bbox: &Bbox, n: usize, viewport: (u32, u32)) -> Vec<Camera> {
-    let aspect = viewport.0 as f32 / viewport.1 as f32;
-    let target = bbox.center();
-    let radius = bbox.diag() * 1.5;
-    let fov_y = 60_f32.to_radians();
-    let near = bbox.diag() * 0.01;
-    let far = bbox.diag() * 100.0;
-    let pitch = 0.2_f32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Trajectory {
+    /// Constant-distance horizontal orbit (the historical bench camera).
+    /// `radius = 1.5 · bbox_diag`. Same camera that locks the goldens.
+    Orbit,
+    /// Static yaw; radius shrinks from 1.5 · diag down to 0.3 · diag over the
+    /// course of N frames. Exercises "zoom in to inspect" behavior and the
+    /// adaptive foveated path.
+    ZoomIn,
+    /// Yaw orbits AND radius shrinks. Combined trajectory closer to what a
+    /// user actually does: walk around while leaning in. Roughly half the
+    /// frames are at default zoom, half at zoomed-in levels.
+    ZoomOrbit,
+}
+
+impl Trajectory {
+    fn camera_at(self, bbox: &Bbox, t: f32, viewport: (u32, u32)) -> (Camera, f32) {
+        // `t` in [0, 1) is the trajectory parameter. Returns the camera and
+        // the orbit `radius` so a caller can compute adaptive foveated.
+        let aspect = viewport.0 as f32 / viewport.1 as f32;
+        let target = bbox.center();
+        let diag = bbox.diag();
+        let fov_y = 60_f32.to_radians();
+        let near = diag * 0.01;
+        let far = diag * 100.0;
+        let pitch = 0.2_f32;
+        let (yaw, radius) = match self {
+            Self::Orbit => (t * std::f32::consts::TAU, diag * 1.5),
+            // Smooth zoom: radius_t = lerp(1.5, 0.3, t)
+            Self::ZoomIn => (0.0, diag * (1.5 + (0.3 - 1.5) * t)),
+            // Orbit yaw + zoom: yaw makes one full revolution while
+            // radius cycles 1.5 → 0.5 → 1.5 once.
+            Self::ZoomOrbit => {
+                let yaw = t * std::f32::consts::TAU;
+                let r = diag * (1.0 + 0.5 * (yaw).cos());
+                (yaw, r)
+            }
+        };
+        let dir = Vec3::new(
+            pitch.cos() * yaw.sin(),
+            pitch.sin(),
+            pitch.cos() * yaw.cos(),
+        );
+        let eye = target + dir * radius;
+        let side = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+        let up = dir.cross(side);
+        (
+            Camera::look_at(eye, target, up, fov_y, aspect, near, far),
+            radius,
+        )
+    }
+}
+
+fn canned_trajectory(
+    bbox: &Bbox,
+    n: usize,
+    viewport: (u32, u32),
+    kind: Trajectory,
+) -> Vec<(Camera, f32)> {
     (0..n)
         .map(|i| {
-            let yaw = (i as f32) / (n.max(1) as f32) * std::f32::consts::TAU;
-            let dir = Vec3::new(
-                pitch.cos() * yaw.sin(),
-                pitch.sin(),
-                pitch.cos() * yaw.cos(),
-            );
-            let eye = target + dir * radius;
-            let side = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
-            let up = dir.cross(side);
-            Camera::look_at(eye, target, up, fov_y, aspect, near, far)
+            let t = (i as f32) / (n.max(1) as f32);
+            kind.camera_at(bbox, t, viewport)
         })
         .collect()
+}
+
+/// Backward-compat helper for the lock_golden + compare_golden paths, which
+/// only ever use a single frame from the orbit trajectory.
+fn canned_orbit(bbox: &Bbox, n: usize, viewport: (u32, u32)) -> Vec<Camera> {
+    canned_trajectory(bbox, n, viewport, Trajectory::Orbit)
+        .into_iter()
+        .map(|(c, _r)| c)
+        .collect()
+}
+
+/// Same adaptive-foveated policy the viewer uses: 0 at default load distance,
+/// ramps to 1.0 as the user zooms inside. Lets the bench measure the savings
+/// the viewer would actually get on a zoom trajectory.
+fn adaptive_foveated_strength(radius: f32, bbox_diag: f32) -> f32 {
+    if bbox_diag <= 0.0 {
+        return 0.0;
+    }
+    let zoom_in = (bbox_diag / radius - 1.0).max(0.0);
+    (zoom_in * 0.5).clamp(0.0, 1.0)
 }
 
 fn percentile(values: &mut [f64], q: f64) -> f64 {
@@ -499,6 +619,8 @@ fn print_scene(r: &SceneResult) {
         0.0
     };
     println!("cpu_cull_pct:     {:.1}", cull_pct);
+    println!("radius_ratio_p50: {:.3}", r.radius_ratio_p50);
+    println!("fovea_p50:        {:.3}", r.fovea_p50);
     match r.psnr {
         Some(p) => println!("psnr_vs_baseline: {:.2}", p),
         None => println!("psnr_vs_baseline: skipped (no golden found)"),
