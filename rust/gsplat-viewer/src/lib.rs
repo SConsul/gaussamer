@@ -129,6 +129,27 @@ const MS_GOOD: f64 = 16.667; // 60 FPS — anything below this is green.
 /// Per-keypress rotation step ≈ 3°. Key repeat rate makes holding feel smooth.
 const ROT_STEP_RAD: f32 = 0.05;
 
+/// Map "how zoomed in is the user" → foveated-cull strength.
+///
+/// `radius` is the orbit distance from the look-at target; `bbox_diag` is the
+/// scene's robust-bbox diagonal. At the default load-time orbit
+/// (radius = 1.5 · bbox_diag) the user can see the whole scene, so foveated
+/// rendering would just degrade visible content — return 0. As they zoom in
+/// (radius shrinks), most of the frame is one region of the scene and the
+/// periphery is wasted work — ramp the foveated strength up.
+///
+/// The ramp: 0 while `radius ≥ bbox_diag`, linear up to 1.0 by the time
+/// `radius ≤ 0.3 · bbox_diag`. The renderer's importance threshold scales as
+/// `1.85 · (1 + strength · ndc_r²)`, so at strength = 1.0 the periphery
+/// (ndc_r² ≈ 1) needs ~3.7 px·opacity to draw, vs 1.85 at center.
+fn foveated_strength_for_zoom(radius: f32, bbox_diag: f32) -> f32 {
+    if bbox_diag <= 0.0 {
+        return 0.0;
+    }
+    let zoom_in = (bbox_diag / radius - 1.0).max(0.0);
+    (zoom_in * 0.5).clamp(0.0, 1.0)
+}
+
 fn health_color(ms: f64) -> egui::Color32 {
     if ms < MS_GOOD {
         egui::Color32::from_rgb(46, 204, 113) // green
@@ -150,12 +171,18 @@ struct FrameRecord {
 const FRAME_HISTORY_LEN: usize = 256;
 
 struct State {
+    /// Robust-bbox diagonal captured at scene load; reference for the
+    /// adaptive foveated-strength ramp (engage as user zooms inside the
+    /// scene).
+    bbox_diag: f32,
     drag: bool,
     egui_ctx: egui::Context,
     egui_renderer: EguiRenderer,
     egui_state: EguiState,
     expanded: bool,
     expansion_t: f32,
+    /// Last value set on `resources.foveated_strength`; rendered in HUD.
+    foveated_strength: f32,
     frame_history: VecDeque<FrameRecord>,
     frame_stats: FrameStats,
     gaussians: Gaussians,
@@ -343,7 +370,9 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians, sh_rot_inv: Mat4
     // Robust bbox skips outlier splats (background/sky points in drone
     // captures, sutro_tower's 22× inflated diagonal) so the orbit places
     // the camera where the interesting geometry actually is.
-    let orbit = Orbit::from_bbox(&Bbox::from_positions_robust(&gaussians.positions));
+    let bbox = Bbox::from_positions_robust(&gaussians.positions);
+    let bbox_diag = bbox.diag();
+    let orbit = Orbit::from_bbox(&bbox);
     let initial_orbit = orbit;
     // If a transform sidecar was applied, feed its inverse to the renderer
     // so SH view-direction rotates back into the pre-transform frame.
@@ -371,12 +400,14 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians, sh_rot_inv: Mat4
 
     let now = Instant::now();
     State {
+        bbox_diag,
         drag: false,
         egui_ctx,
         egui_renderer,
         egui_state,
         expanded: false,
         expansion_t: 0.0,
+        foveated_strength: 0.0,
         frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
         frame_stats: FrameStats::new(),
         gaussians,
@@ -629,6 +660,12 @@ fn redraw(state: &mut State) {
         .create_view(&wgpu::TextureViewDescriptor::default());
     let (w, h) = (state.surface_config.width, state.surface_config.height);
     let camera = state.orbit.camera(w as f32 / h as f32);
+
+    // Adaptive foveated culling: zero when looking at the full scene,
+    // ramps to 1 as user zooms inside. Cheap per-frame state update on
+    // the cached SplatsResources.
+    state.foveated_strength = foveated_strength_for_zoom(state.orbit.radius, state.bbox_diag);
+    state.resources.set_foveated_strength(state.foveated_strength);
 
     let sort_start = Instant::now();
     let timings = state
@@ -993,4 +1030,19 @@ fn camera_tab(ui: &mut egui::Ui, state: &State) {
     ui.label(format!("fov_y:  {:.1}°", state.orbit.fov_y.to_degrees()));
     ui.label(format!("near:   {:.4}", state.orbit.near));
     ui.label(format!("far:    {:.4}", state.orbit.far));
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Adaptive cull").strong());
+    let zoom_ratio = if state.bbox_diag > 0.0 {
+        state.bbox_diag / state.orbit.radius
+    } else {
+        0.0
+    };
+    ui.label(format!(
+        "bbox_diag / radius:  {:.2}×  (1.0 = scene-fit; >1 = zoomed in)",
+        zoom_ratio,
+    ));
+    ui.label(format!(
+        "foveated_strength:   {:.2}  (0 = uniform, 1 = max periphery cull)",
+        state.foveated_strength,
+    ));
 }
