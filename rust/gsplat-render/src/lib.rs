@@ -10,6 +10,7 @@ pub use wgpu::Color;
 pub use crate::camera::{Bbox, Camera};
 
 mod camera;
+mod vendored_wgpu_sort;
 
 pub const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 

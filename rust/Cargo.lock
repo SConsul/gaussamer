@@ -1072,6 +1072,7 @@ dependencies = [
  "gsplat-io",
  "gsplat-types",
  "image",
+ "log",
  "pollster",
  "rayon",
  "web-time",

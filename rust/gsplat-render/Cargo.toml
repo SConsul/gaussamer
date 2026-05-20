@@ -18,6 +18,7 @@ wgsl = []
 bytemuck.workspace = true
 glam.workspace = true
 gsplat-types.workspace = true
+log.workspace = true
 pollster.workspace = true
 web-time.workspace = true
 wgpu.workspace = true
