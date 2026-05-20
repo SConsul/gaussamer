@@ -214,7 +214,13 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     // High-opacity splats render *more accurately*; low-opacity splats spawn
     // proportionally fewer fragments — a big win on dense foliage scenes like
     // garden where most splats are low-opacity.
-    let k = sqrt(max(2.0 * log(255.0 * opacity), 0.0));
+    // Cap at 3 σ. Below opacity ≈ 0.357 the alpha cutoff falls inside 3 σ
+    // and we can shrink; above it, the cutoff is *outside* 3 σ but the
+    // missed edge pixels have alpha < exp(-4.5) ≈ 0.011 which the old
+    // shader already truncated. Keeping the cap matches that behavior on
+    // high-opacity splats (no more fragments) while still shrinking quads
+    // for low-opacity splats (the garden win).
+    let k = min(3.0, sqrt(max(2.0 * log(255.0 * opacity), 0.0)));
     let radius_px = k * sqrt(max(mid + disc, 0.0));
 
     // Importance cull: small splats with low opacity contribute < 1/255 even
