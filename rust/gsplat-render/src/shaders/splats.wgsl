@@ -205,7 +205,17 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
     let mid = 0.5 * (a + c);
     let disc = sqrt(max(mid * mid - det, 0.0));
-    let radius_px = 3.0 * sqrt(max(mid + disc, 0.0));
+    // Opacity-adaptive quad radius. The Gaussian falls off as
+    //   alpha(d) = opacity * exp(-d² / (2 σ²))
+    // and the FS already discards alpha < 1/255. So the smallest enclosing
+    // quad that's still pixel-perfect is `d = σ · sqrt(2 · ln(255 · opacity))`,
+    // i.e., k σ where k depends on opacity. For opacity = 1, k ≈ 3.33 (slightly
+    // wider than the old 3σ); for opacity ≤ 1/255, k = 0 (already culled).
+    // High-opacity splats render *more accurately*; low-opacity splats spawn
+    // proportionally fewer fragments — a big win on dense foliage scenes like
+    // garden where most splats are low-opacity.
+    let k = sqrt(max(2.0 * log(255.0 * opacity), 0.0));
+    let radius_px = k * sqrt(max(mid + disc, 0.0));
 
     // Importance cull: small splats with low opacity contribute < 1/255 even
     // at peak intensity, so they're invisible. radius * opacity < threshold
