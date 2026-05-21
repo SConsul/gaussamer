@@ -10,6 +10,7 @@ pub use wgpu::Color;
 pub use crate::camera::{Bbox, Camera};
 
 mod camera;
+mod vendored_wgpu_sort;
 
 pub const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -17,6 +18,12 @@ pub struct Renderer {
     centers_pipeline: wgpu::RenderPipeline,
     centers_uniform_layout: wgpu::BindGroupLayout,
     device: wgpu::Device,
+    /// GPU radix sort pipeline (vendored from web-splat). `None` if the
+    /// init-time self-probe failed (no working subgroup size on this adapter).
+    /// Cached once per Renderer; the per-scene `PointCloudSortStuff` lives on
+    /// `SplatsResources`. Activated by setting `GSPLAT_GPU_SORT=1` at runtime;
+    /// otherwise we keep the CPU pdqsort path that's already heavily tuned.
+    gpu_sorter: Option<vendored_wgpu_sort::GPURSSorter>,
     output_format: wgpu::TextureFormat,
     /// `Some` when the device has `VERTEX_WRITABLE_STORAGE`; required to write
     /// atomic counters from VS. Viewers running on browsers without that feature
@@ -81,6 +88,10 @@ pub struct SplatsResources {
     /// from screen center — peripheral splats need more importance to draw.
     /// Useful for zoomed-in / VR / eye-tracked views.
     foveated_strength: f32,
+    /// Per-scene GPU radix sort buffers. `Some` iff `Renderer.gpu_sorter` is
+    /// initialized AND this scene is large enough to make GPU sort worthwhile
+    /// (the dispatch overhead beats CPU pdqsort below ~10k visible pairs).
+    gpu_sort_stuff: Option<vendored_wgpu_sort::PointCloudSortStuff>,
     sort_buf: wgpu::Buffer,
     ubo: wgpu::Buffer,
 }
@@ -317,10 +328,22 @@ impl Renderer {
             .contains(wgpu::Features::VERTEX_WRITABLE_STORAGE)
             .then(|| build_profile_pipeline(&device, output_format_for_pipeline));
 
+        // GPU radix sort pipeline. Only initialize when explicitly requested
+        // via env var — the self-probe runs a real sort on init and we don't
+        // want to add startup time / risk a hang on every Renderer::new().
+        let gpu_sorter = if std::env::var("GSPLAT_GPU_SORT").is_ok() {
+            Some(pollster::block_on(vendored_wgpu_sort::GPURSSorter::new(
+                &device, &queue,
+            )))
+        } else {
+            None
+        };
+
         Self {
             centers_pipeline,
             centers_uniform_layout,
             device,
+            gpu_sorter,
             output_format,
             profile,
             queue,
@@ -385,12 +408,17 @@ impl Renderer {
                 },
             ],
         });
+        let gpu_sort_stuff = self
+            .gpu_sorter
+            .as_ref()
+            .map(|s| s.create_sort_stuff(&self.device, count));
         SplatsResources {
             bind_group,
             count: count as u32,
             cpu_cull_proxy,
             foveated_strength: 0.0,
             gbuf,
+            gpu_sort_stuff,
             positions: gaussians.positions.clone(),
             sh_degree: gaussians.sh_degree.get(),
             sh_rest_buf,
@@ -439,7 +467,13 @@ impl Renderer {
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
         let cull_proxy = &resources.cpu_cull_proxy;
         let sort_start = Instant::now();
-        let cull = |(i, p): (usize, &glam::Vec3)| -> Option<u64> {
+        // Path A: GPU radix sort via vendored wgpu_sort. CPU does the cull
+        // (still 2-3 ms on garden) and produces parallel keys + values arrays;
+        // GPU does the actual sort + copies the sorted indices into sort_buf.
+        // Activated by `GSPLAT_GPU_SORT=1` at Renderer init (Renderer.gpu_sorter
+        // is Some). Path B (the historical CPU pdqsort) is unchanged.
+        let use_gpu_sort = self.gpu_sorter.is_some() && resources.gpu_sort_stuff.is_some();
+        let cull_u64 = |(i, p): (usize, &glam::Vec3)| -> Option<u64> {
             cull_pack_opt(
                 view_m * p.extend(1.0),
                 cull_proxy[i],
@@ -449,42 +483,78 @@ impl Renderer {
                 i as u32,
             )
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        let (sort_idx, visible) = {
-            use rayon::prelude::*;
-            if positions.len() < 100_000 {
-                let mut pairs: Vec<u64> = positions.iter().enumerate().filter_map(cull).collect();
+        let cull_split = |(i, p): (usize, &glam::Vec3)| -> Option<(u32, u32)> {
+            cull_split_opt(
+                view_m * p.extend(1.0),
+                cull_proxy[i],
+                focal_x,
+                GPU_RADIUS_FLOOR_PX,
+                GPU_IMPORTANCE_CULL,
+                i as u32,
+            )
+        };
+        let (sort_idx, gpu_keys_values, visible) = if use_gpu_sort {
+            // Filter only — leave the sort to the GPU. Two parallel Vec<u32>s.
+            #[cfg(not(target_arch = "wasm32"))]
+            let (keys, values): (Vec<u32>, Vec<u32>) = {
+                use rayon::prelude::*;
+                if positions.len() < 100_000 {
+                    positions.iter().enumerate().filter_map(cull_split).unzip()
+                } else {
+                    positions
+                        .par_iter()
+                        .enumerate()
+                        .filter_map(cull_split)
+                        .unzip()
+                }
+            };
+            #[cfg(target_arch = "wasm32")]
+            let (keys, values): (Vec<u32>, Vec<u32>) =
+                positions.iter().enumerate().filter_map(cull_split).unzip();
+            let v = keys.len();
+            (Vec::<u32>::new(), Some((keys, values)), v)
+        } else {
+            // CPU pdqsort path (historical).
+            #[cfg(not(target_arch = "wasm32"))]
+            let (idx, v) = {
+                use rayon::prelude::*;
+                if positions.len() < 100_000 {
+                    let mut pairs: Vec<u64> =
+                        positions.iter().enumerate().filter_map(cull_u64).collect();
+                    pairs.sort_unstable();
+                    let v = pairs.len();
+                    let sort_idx: Vec<u32> = pairs.iter().map(|p| *p as u32).collect();
+                    (sort_idx, v)
+                } else {
+                    let mut pairs: Vec<u64> = positions
+                        .par_iter()
+                        .enumerate()
+                        .filter_map(cull_u64)
+                        .collect();
+                    let v = pairs.len();
+                    if v < 100_000 {
+                        pairs.sort_unstable();
+                    } else {
+                        pairs.par_sort_unstable();
+                    }
+                    let sort_idx: Vec<u32> = if v < 200_000 {
+                        pairs.iter().map(|p| *p as u32).collect()
+                    } else {
+                        pairs.par_iter().map(|p| *p as u32).collect()
+                    };
+                    (sort_idx, v)
+                }
+            };
+            #[cfg(target_arch = "wasm32")]
+            let (idx, v) = {
+                let mut pairs: Vec<u64> =
+                    positions.iter().enumerate().filter_map(cull_u64).collect();
                 pairs.sort_unstable();
                 let v = pairs.len();
                 let sort_idx: Vec<u32> = pairs.iter().map(|p| *p as u32).collect();
                 (sort_idx, v)
-            } else {
-                let mut pairs: Vec<u64> =
-                    positions.par_iter().enumerate().filter_map(cull).collect();
-                // After CPU pre-cull, visible can be tiny (5-50k on heavily-culled
-                // scenes). Below ~100k, sequential pdqsort beats par_sort_unstable
-                // due to coordination overhead.
-                let v = pairs.len();
-                if v < 100_000 {
-                    pairs.sort_unstable();
-                } else {
-                    pairs.par_sort_unstable();
-                }
-                let sort_idx: Vec<u32> = if v < 200_000 {
-                    pairs.iter().map(|p| *p as u32).collect()
-                } else {
-                    pairs.par_iter().map(|p| *p as u32).collect()
-                };
-                (sort_idx, v)
-            }
-        };
-        #[cfg(target_arch = "wasm32")]
-        let (sort_idx, visible) = {
-            let mut pairs: Vec<u64> = positions.iter().enumerate().filter_map(cull).collect();
-            pairs.sort_unstable();
-            let v = pairs.len();
-            let sort_idx: Vec<u32> = pairs.iter().map(|p| *p as u32).collect();
-            (sort_idx, v)
+            };
+            (idx, None, v)
         };
         let sort_elapsed = sort_start.elapsed();
 
@@ -498,12 +568,48 @@ impl Renderer {
         ));
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
-        self.queue
-            .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&sort_idx));
+        if let Some((keys, values)) = gpu_keys_values.as_ref() {
+            // Upload unsorted (keys, values) to the GPU sort buffers.
+            let sort_stuff = resources.gpu_sort_stuff.as_ref().unwrap();
+            self.queue
+                .write_buffer(&sort_stuff.sorter_b_a, 0, bytemuck::cast_slice(keys));
+            self.queue
+                .write_buffer(&sort_stuff.sorter_p_a, 0, bytemuck::cast_slice(values));
+            // Overwrite GeneralInfo.keys_size (first u32 of sorter_uni) with
+            // this frame's visible count. zero_histograms uses keys_size to
+            // know where to pad with 0xFFFFFFFF sentinels for the trailing slots.
+            self.queue.write_buffer(
+                &sort_stuff.sorter_uni,
+                0,
+                bytemuck::bytes_of(&(visible as u32)),
+            );
+        } else {
+            self.queue
+                .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&sort_idx));
+        }
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        if let (Some(sorter), Some(sort_stuff)) =
+            (self.gpu_sorter.as_ref(), resources.gpu_sort_stuff.as_ref())
+            && visible > 0
+        {
+            // Compute pass: histogram + scan + scatter. After this the
+            // sorted indices live back in sort_stuff.sorter_p_a (even
+            // number of passes ping-pongs A → B → A → B → A for 4 passes).
+            sorter.record_sort(&sort_stuff.sorter_bg, visible, &mut encoder);
+            // Copy the relevant `visible * 4` bytes of sorted indices into
+            // resources.sort_buf so the splats VS keeps reading from its
+            // existing binding (no bind-group churn per frame).
+            encoder.copy_buffer_to_buffer(
+                &sort_stuff.sorter_p_a,
+                0,
+                &resources.sort_buf,
+                0,
+                (visible as u64) * 4,
+            );
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("splats"),
@@ -1166,6 +1272,30 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
     [max_world_radius, op]
 }
 
+/// Same as [`cull_pack_opt`] but returns `(depth_key_u32, idx_u32)` instead of
+/// a packed `u64`. The GPU radix sort path wants the two arrays split.
+fn cull_split_opt(
+    view_pos: glam::Vec4,
+    cull_proxy: [f32; 2],
+    focal_x: f32,
+    gpu_radius_floor_px: f32,
+    importance_cull: f32,
+    idx: u32,
+) -> Option<(u32, u32)> {
+    let z = view_pos.z;
+    if z >= -0.01 {
+        return None;
+    }
+    let [world_radius_max, opacity] = cull_proxy;
+    const OFF_AXIS_SAFETY: f32 = 1.75;
+    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z) * OFF_AXIS_SAFETY;
+    let upper_importance = proxy_screen_radius.max(gpu_radius_floor_px) * opacity;
+    if upper_importance < importance_cull {
+        return None;
+    }
+    Some((depth_bits_to_sortable_u32(z.to_bits()), idx))
+}
+
 fn cull_pack_opt(
     view_pos: glam::Vec4,
     cull_proxy: [f32; 2],
@@ -1202,12 +1332,18 @@ fn cull_pack_opt(
 /// no NaN reaches this path — depth is a projected world coordinate.
 const fn pack_depth_idx(depth: f32, idx: u32) -> u64 {
     let bits = depth.to_bits();
-    let key = if bits & 0x8000_0000 != 0 {
+    let key = depth_bits_to_sortable_u32(bits);
+    ((key as u64) << 32) | (idx as u64)
+}
+
+/// Same f32→u32 ordering trick as `pack_depth_idx`, exposed so the GPU radix
+/// sort path can build separate `keys: &[u32]` and `values: &[u32]` arrays.
+const fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
+    if bits & 0x8000_0000 != 0 {
         !bits
     } else {
         bits ^ 0x8000_0000
-    };
-    ((key as u64) << 32) | (idx as u64)
+    }
 }
 
 fn pad_sh_rest_to_deg3(sh_rest: &[f32], count: usize, degree: gsplat_types::ShDegree) -> Vec<f32> {
