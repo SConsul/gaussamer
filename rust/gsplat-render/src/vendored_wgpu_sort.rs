@@ -49,11 +49,13 @@ pub struct GPURSSorter {
 
 pub struct PointCloudSortStuff {
     pub num_points: usize,
-    pub(crate) sorter_uni: wgpu::Buffer, // uniform buffer information
-    pub(crate) sorter_dis: wgpu::Buffer, // dispatch buffer
-    pub(crate) sorter_bg: wgpu::BindGroup, // sorter bind group
-    pub(crate) sorter_render_bg: wgpu::BindGroup, // bind group only with the sorted indices for rendering
-    pub(crate) sorter_bg_pre: wgpu::BindGroup, // bind group for the preprocess (is the sorter_dis and sorter_bg merged as we only have a limited amount of bgs for the preprocessing)
+    pub sorter_uni: wgpu::Buffer, // uniform buffer information
+    pub sorter_dis: wgpu::Buffer, // dispatch buffer
+    pub sorter_bg: wgpu::BindGroup, // sorter bind group
+    pub sorter_render_bg: wgpu::BindGroup, // bind group only with the sorted indices for rendering
+    pub sorter_bg_pre: wgpu::BindGroup, // bind group for the preprocess (is the sorter_dis and sorter_bg merged as we only have a limited amount of bgs for the preprocessing)
+    pub sorter_b_a: wgpu::Buffer, // key buffer (a side of A/B); upload depths here, sorted result lands back here after even passes
+    pub sorter_p_a: wgpu::Buffer, // payload buffer (a side of A/B); upload indices here, sorted result lands back here after even passes
 }
 
 #[allow(dead_code)]
@@ -185,6 +187,8 @@ impl GPURSSorter {
             sorter_bg,
             sorter_render_bg,
             sorter_bg_pre,
+            sorter_b_a,
+            sorter_p_a,
         }
     }
 
