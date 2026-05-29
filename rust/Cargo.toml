@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "gsplat-bench",
+  "gsplat-gpu-sort",
   "gsplat-io",
   "gsplat-profiler",
   "gsplat-py",
@@ -35,6 +36,7 @@ egui-winit = { version = "0.34", default-features = false, features = [
 ] }
 flate2 = "1"
 glam = { version = "0.29", features = ["bytemuck"] }
+gsplat-gpu-sort = { path = "gsplat-gpu-sort", version = "0.1.0" }
 gsplat-io = { path = "gsplat-io", version = "0.1.0" }
 gsplat-profiler = { path = "gsplat-profiler", version = "0.1.0" }
 gsplat-render = { path = "gsplat-render", version = "0.1.0" }

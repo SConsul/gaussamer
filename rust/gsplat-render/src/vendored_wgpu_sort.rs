@@ -2,9 +2,20 @@
 // (commit 4cb640e). Apache-2.0 licensed; LICENSE-web-splat is alongside the
 // WGSL in `shaders/vendored_wgpu_sort/`. Original header below.
 //
-// Local modifications: include_str! path points at
-// `shaders/vendored_wgpu_sort/radix_sort.wgsl`; otherwise algorithm + API
-// untouched. Suppress clippy lints we don't own.
+// Local modifications:
+// - include_str! path points at `shaders/vendored_wgpu_sort/radix_sort.wgsl`.
+// - GPURSSorter::new no longer runs the upstream `test_sort` self-probe.
+//   That probe deadlocked on Apple Metal (M-series) because the scatter
+//   shader's inter-workgroup lookback (`while true { atomicLoad … }`)
+//   relies on a forward-progress guarantee Metal doesn't provide. The
+//   probe hangs forever rather than returning a verdict, so the wrapping
+//   `pollster::block_on(GPURSSorter::new(...))` in `Renderer::from_device`
+//   never returns. We pick a sg_size by adapter family instead and skip
+//   the probe entirely. The same algorithm hang still affects the actual
+//   sort dispatches on Metal — see GPURSSorter::new for the backend gate.
+// - `subgroup_size_for_adapter` chooses 32 for Apple/AMD/Nvidia and 64
+//   for Intel/RDNA as sensible defaults. Override at runtime with
+//   `GSPLAT_GPU_SORT_SG_SIZE=<n>` for experimentation.
 
 #![allow(
     dead_code,
@@ -49,9 +60,9 @@ pub struct GPURSSorter {
 
 pub struct PointCloudSortStuff {
     pub num_points: usize,
-    pub sorter_uni: wgpu::Buffer, // uniform buffer information
-    pub sorter_dis: wgpu::Buffer, // dispatch buffer
-    pub sorter_bg: wgpu::BindGroup, // sorter bind group
+    pub sorter_uni: wgpu::Buffer,          // uniform buffer information
+    pub sorter_dis: wgpu::Buffer,          // dispatch buffer
+    pub sorter_bg: wgpu::BindGroup,        // sorter bind group
     pub sorter_render_bg: wgpu::BindGroup, // bind group only with the sorted indices for rendering
     pub sorter_bg_pre: wgpu::BindGroup, // bind group for the preprocess (is the sorter_dis and sorter_bg merged as we only have a limited amount of bgs for the preprocessing)
     pub sorter_b_a: wgpu::Buffer, // key buffer (a side of A/B); upload depths here, sorted result lands back here after even passes
@@ -77,81 +88,72 @@ unsafe fn any_as_u8_slice<T: Sized>(p: &T) -> &[u8] {
     ::core::slice::from_raw_parts((p as *const T) as *const u8, ::core::mem::size_of::<T>())
 }
 
-impl GPURSSorter {
-    // The new call also needs the queue to be able to determine the maximum subgroup size (Does so by running test runs)
-    pub async fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let sg_size = device.adapter_info().subgroup_min_size;
-        if sg_size == 0 || sg_size > 512 {
-            let mut cur_sorter: GPURSSorter;
+fn subgroup_size_for_adapter(info: &wgpu::AdapterInfo) -> u32 {
+    // Order matters: env override > backend default. The override exists for
+    // bisecting the hang — `GSPLAT_GPU_SORT_SG_SIZE=8` etc.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(v) = std::env::var("GSPLAT_GPU_SORT_SG_SIZE")
+        && let Ok(n) = v.parse::<u32>()
+    {
+        return n;
+    }
+    // Apple SIMD-group width is 32 (M1/M2/M3 series).
+    // AMD RDNA is 32, GCN was 64. Nvidia is 32. Intel varies (8/16/32).
+    // wgpu 29's adapter_info.subgroup_min_size is unreliable on Metal, so
+    // we use the vendor name as the heuristic.
+    let name = info.name.to_ascii_lowercase();
+    if name.contains("apple") || name.contains("nvidia") || name.contains("rtx") {
+        32
+    } else if name.contains("amd") || name.contains("radeon") {
+        32
+    } else if name.contains("intel") {
+        // 16 is the safe Iris default; some have 32. Override via env if needed.
+        16
+    } else {
+        32
+    }
+}
 
+impl GPURSSorter {
+    /// Build the sorter without running the upstream `test_sort` probe. The
+    /// probe dispatches a real radix sort and waits for it to come back;
+    /// the wgpu_sort scatter shader uses an inter-workgroup lookback loop
+    /// (`while true { atomicLoad … }`) that assumes Vulkan-style forward
+    /// progress between workgroups. Apple Metal doesn't provide that
+    /// guarantee, so on M-series GPUs the probe never completes — and any
+    /// `device.poll(Wait { timeout: None })` waiting on it blocks forever.
+    ///
+    /// Returns `None` when the backend is known not to support this
+    /// algorithm at all (Metal today), so the caller can fall back to the
+    /// CPU sort path instead of producing wrong pixels.
+    #[allow(unused_variables)]
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        let info = device.adapter_info();
+        // Metal (Apple) is the known-broken backend for this algorithm —
+        // both the init-time probe and the real sort dispatches deadlock in
+        // the scatter lookback loop. Bail out early so callers see `None`
+        // and fall back to the CPU path instead of hanging the renderer.
+        if info.backend == wgpu::Backend::Metal {
             log::warn!(
-                "Searching for the maximum subgroup size (wgpu currently does not allow to query subgroup sizes)"
+                "GPU radix sort disabled on Metal backend (adapter '{}'): \
+                wgpu_sort's scatter shader relies on inter-workgroup forward \
+                progress that Metal does not provide; falling back to CPU sort. \
+                Set GSPLAT_GPU_SORT_FORCE=1 to try anyway.",
+                info.name
             );
-            let sizes = vec![1, 8, 16, 32];
-            let mut cur_size = 2;
-            enum State {
-                Init,
-                Increasing,
-                Decreasing,
+            #[cfg(not(target_arch = "wasm32"))]
+            if std::env::var("GSPLAT_GPU_SORT_FORCE").is_err() {
+                return None;
             }
-            let mut biggest_that_worked = 0;
-            let mut s = State::Init;
-            loop {
-                if cur_size >= sizes.len() {
-                    break;
-                }
-                log::debug!("Checking sorting with subgroupsize {}", sizes[cur_size]);
-                cur_sorter = Self::new_with_sg_size(device, sizes[cur_size]);
-                let sort_success = cur_sorter.test_sort(device, queue).await;
-                log::debug!("{} worked: {}", sizes[cur_size], sort_success);
-                match s {
-                    State::Init => {
-                        if sort_success {
-                            biggest_that_worked = sizes[cur_size];
-                            s = State::Increasing;
-                            cur_size += 1;
-                        } else {
-                            s = State::Decreasing;
-                            cur_size -= 1;
-                        }
-                    }
-                    State::Increasing => {
-                        if sort_success {
-                            if sizes[cur_size] > biggest_that_worked {
-                                biggest_that_worked = sizes[cur_size];
-                            }
-                            cur_size += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    State::Decreasing => {
-                        if sort_success {
-                            if sizes[cur_size] > biggest_that_worked {
-                                biggest_that_worked = sizes[cur_size];
-                            }
-                            break;
-                        } else {
-                            cur_size -= 1;
-                        }
-                    }
-                }
-            }
-            if biggest_that_worked == 0 {
-                panic!(
-                    "GPURSSorter::new() No workgroup size that works was found. Unable to use sorter"
-                );
-            }
-            cur_sorter = Self::new_with_sg_size(device, biggest_that_worked as u32);
-            log::info!(
-                "Created a sorter with subgroup size {}\n",
-                cur_sorter.subgroup_size
-            );
-            return cur_sorter;
-        } else {
-            log::info!("Created a sorter with subgroup size {}\n", sg_size);
-            return Self::new_with_sg_size(device, sg_size);
         }
+        let sg_size = subgroup_size_for_adapter(&info);
+        log::info!(
+            "Created GPU radix sorter (subgroup_size={}, backend={:?}, adapter='{}')",
+            sg_size,
+            info.backend,
+            info.name
+        );
+        Some(Self::new_with_sg_size(device, sg_size))
     }
 
     pub fn create_sort_stuff(
