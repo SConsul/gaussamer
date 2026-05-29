@@ -19,14 +19,23 @@ crate-type = ["cdylib", "rlib"]
 console_error_panic_hook.workspace = true
 glam.workspace = true
 gsplat-io.workspace = true
+gsplat-profiler.workspace = true
 gsplat-viewer.workspace = true
 js-sys.workspace = true
+# wasm-bindgen-rayon provides `init_thread_pool` — the host-side handshake
+# that spins up Web Workers backed by SharedArrayBuffer so the same `rayon`
+# we use natively can parallelize on wasm. Requires nightly Rust to rebuild
+# std with the atomics target feature; see `web/build.sh`.
+rayon.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
+wasm-bindgen-rayon = "1"
+web-time.workspace = true
 web-sys = { workspace = true, features = [
   "console",
   "Document",
   "Location",
+  "Navigator",
   "Request",
   "RequestInit",
   "RequestMode",

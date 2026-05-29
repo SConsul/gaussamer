@@ -228,50 +228,46 @@ fn decode_body_with_index(body: &[u8], header: FastHeader) -> Gaussians {
 
     // Body fields are independent per gaussian. Parallelize the per-field decode:
     // each `par_chunks_exact` pass is O(N) memory-bound, so multiple passes beat
-    // a single sequential pass on multi-core machines.
-    #[cfg(not(target_arch = "wasm32"))]
-    let (positions, rotation, scale, sh_dc, opacity, sh_rest) = {
-        use rayon::prelude::*;
-        if vertex_count < 50_000 {
-            decode_sequential(body, stride, &pos_off, &rot_off, &scale_off, &sh_dc_off, opacity_off, &sh_rest_off)
-        } else {
-            let positions: Vec<Vec3> = body
-                .par_chunks_exact(stride)
-                .map(|chunk| read_vec3(chunk, &pos_off))
-                .collect();
-            let rotation: Vec<[f32; 4]> = body
-                .par_chunks_exact(stride)
-                .map(|chunk| {
-                    [
-                        read_f32(chunk, rot_off[0]),
-                        read_f32(chunk, rot_off[1]),
-                        read_f32(chunk, rot_off[2]),
-                        read_f32(chunk, rot_off[3]),
-                    ]
-                })
-                .collect();
-            let scale: Vec<Vec3> = body
-                .par_chunks_exact(stride)
-                .map(|chunk| read_vec3(chunk, &scale_off))
-                .collect();
-            let sh_dc: Vec<Vec3> = body
-                .par_chunks_exact(stride)
-                .map(|chunk| read_vec3(chunk, &sh_dc_off))
-                .collect();
-            let opacity: Vec<f32> = body
-                .par_chunks_exact(stride)
-                .map(|chunk| read_f32(chunk, opacity_off))
-                .collect();
-            let sh_rest: Vec<f32> = body
-                .par_chunks_exact(stride)
-                .flat_map_iter(|chunk| sh_rest_off.iter().map(move |o| read_f32(chunk, *o)))
-                .collect();
-            (positions, rotation, scale, sh_dc, opacity, sh_rest)
-        }
+    // a single sequential pass on multi-core machines. On wasm without a rayon
+    // thread pool initialized, rayon falls back to single-threaded sequential
+    // — same shape as the explicit fallback we used to have.
+    use rayon::prelude::*;
+    let (positions, rotation, scale, sh_dc, opacity, sh_rest) = if vertex_count < 50_000 {
+        decode_sequential(body, stride, &pos_off, &rot_off, &scale_off, &sh_dc_off, opacity_off, &sh_rest_off)
+    } else {
+        let positions: Vec<Vec3> = body
+            .par_chunks_exact(stride)
+            .map(|chunk| read_vec3(chunk, &pos_off))
+            .collect();
+        let rotation: Vec<[f32; 4]> = body
+            .par_chunks_exact(stride)
+            .map(|chunk| {
+                [
+                    read_f32(chunk, rot_off[0]),
+                    read_f32(chunk, rot_off[1]),
+                    read_f32(chunk, rot_off[2]),
+                    read_f32(chunk, rot_off[3]),
+                ]
+            })
+            .collect();
+        let scale: Vec<Vec3> = body
+            .par_chunks_exact(stride)
+            .map(|chunk| read_vec3(chunk, &scale_off))
+            .collect();
+        let sh_dc: Vec<Vec3> = body
+            .par_chunks_exact(stride)
+            .map(|chunk| read_vec3(chunk, &sh_dc_off))
+            .collect();
+        let opacity: Vec<f32> = body
+            .par_chunks_exact(stride)
+            .map(|chunk| read_f32(chunk, opacity_off))
+            .collect();
+        let sh_rest: Vec<f32> = body
+            .par_chunks_exact(stride)
+            .flat_map_iter(|chunk| sh_rest_off.iter().map(move |o| read_f32(chunk, *o)))
+            .collect();
+        (positions, rotation, scale, sh_dc, opacity, sh_rest)
     };
-    #[cfg(target_arch = "wasm32")]
-    let (positions, rotation, scale, sh_dc, opacity, sh_rest) =
-        decode_sequential(body, stride, &pos_off, &rot_off, &scale_off, &sh_dc_off, opacity_off, &sh_rest_off);
 
     assert_eq!(sh_rest.len(), vertex_count * rest);
     Gaussians::new(
