@@ -160,12 +160,13 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         return degenerate();
     }
 
-    // sigmoid(opacity_logit) < 0.01  iff  opacity_logit < log(0.01/0.99) ≈ -4.595
-    let opacity_logit = g.scale_opacity.w;
-    if opacity_logit < -4.595 {
+    // `scale_opacity.w` is pre-sigmoid'd at scene load (was the raw logit).
+    // Cull anything with effective opacity below 1% — same threshold as the
+    // old `opacity_logit < log(0.01/0.99) ≈ -4.595` check.
+    let opacity = g.scale_opacity.w;
+    if opacity < 0.01 {
         return degenerate();
     }
-    let opacity = 1.0 / (1.0 + exp(-opacity_logit));
 
     let view_pos = vec3<f32>(
         clip_center.x * camera.screen_to_view.x,
@@ -173,7 +174,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         -clip_center.w,
     );
 
-    let scale = exp(g.scale_opacity.xyz);
+    // `scale_opacity.xyz` is pre-exp'd at scene load (was log-scale).
+    let scale = g.scale_opacity.xyz;
     let rotation = quat_to_mat3(g.rot);
     let m = mat3x3<f32>(rotation[0] * scale.x, rotation[1] * scale.y, rotation[2] * scale.z);
     let cov3d = m * transpose(m);

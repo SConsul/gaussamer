@@ -20,11 +20,14 @@ glam.workspace = true
 gsplat-types.workspace = true
 log.workspace = true
 pollster.workspace = true
+# rayon used both natively and on wasm (single-thread fallback unless
+# wasm-bindgen-rayon's pool is initialized — see gsplat-web).
+rayon.workspace = true
 web-time.workspace = true
 wgpu.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rayon.workspace = true
+gsplat-gpu-sort.workspace = true
 
 [dev-dependencies]
 gsplat-io.workspace = true
