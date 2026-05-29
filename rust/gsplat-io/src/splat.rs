@@ -24,53 +24,48 @@ pub fn read_splat_bytes(bytes: &[u8]) -> Gaussians {
         bytes.len(),
     );
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let (positions, rotation, scale, sh_dc, opacity) = {
-        use rayon::prelude::*;
-        if bytes.len() / STRIDE < 50_000 {
-            decode_seq(bytes)
-        } else {
-            let positions: Vec<Vec3> = bytes
-                .par_chunks_exact(STRIDE)
-                .map(|c| Vec3::new(f32_at(c, 0), f32_at(c, 4), f32_at(c, 8)))
-                .collect();
-            let scale: Vec<Vec3> = bytes
-                .par_chunks_exact(STRIDE)
-                .map(|c| Vec3::new(f32_at(c, 12).ln(), f32_at(c, 16).ln(), f32_at(c, 20).ln()))
-                .collect();
-            let sh_dc: Vec<Vec3> = bytes
-                .par_chunks_exact(STRIDE)
-                .map(|c| {
-                    Vec3::new(
-                        (f32::from(c[24]) / 255.0 - 0.5) / SH_C0,
-                        (f32::from(c[25]) / 255.0 - 0.5) / SH_C0,
-                        (f32::from(c[26]) / 255.0 - 0.5) / SH_C0,
-                    )
-                })
-                .collect();
-            let opacity: Vec<f32> = bytes
-                .par_chunks_exact(STRIDE)
-                .map(|c| {
-                    let a01 = (f32::from(c[27]) / 255.0).clamp(1.0 / 512.0, 1.0 - 1.0 / 512.0);
-                    (a01 / (1.0 - a01)).ln()
-                })
-                .collect();
-            let rotation: Vec<[f32; 4]> = bytes
-                .par_chunks_exact(STRIDE)
-                .map(|c| {
-                    [
-                        (f32::from(c[28]) - 128.0) / 128.0,
-                        (f32::from(c[29]) - 128.0) / 128.0,
-                        (f32::from(c[30]) - 128.0) / 128.0,
-                        (f32::from(c[31]) - 128.0) / 128.0,
-                    ]
-                })
-                .collect();
-            (positions, rotation, scale, sh_dc, opacity)
-        }
+    use rayon::prelude::*;
+    let (positions, rotation, scale, sh_dc, opacity) = if bytes.len() / STRIDE < 50_000 {
+        decode_seq(bytes)
+    } else {
+        let positions: Vec<Vec3> = bytes
+            .par_chunks_exact(STRIDE)
+            .map(|c| Vec3::new(f32_at(c, 0), f32_at(c, 4), f32_at(c, 8)))
+            .collect();
+        let scale: Vec<Vec3> = bytes
+            .par_chunks_exact(STRIDE)
+            .map(|c| Vec3::new(f32_at(c, 12).ln(), f32_at(c, 16).ln(), f32_at(c, 20).ln()))
+            .collect();
+        let sh_dc: Vec<Vec3> = bytes
+            .par_chunks_exact(STRIDE)
+            .map(|c| {
+                Vec3::new(
+                    (f32::from(c[24]) / 255.0 - 0.5) / SH_C0,
+                    (f32::from(c[25]) / 255.0 - 0.5) / SH_C0,
+                    (f32::from(c[26]) / 255.0 - 0.5) / SH_C0,
+                )
+            })
+            .collect();
+        let opacity: Vec<f32> = bytes
+            .par_chunks_exact(STRIDE)
+            .map(|c| {
+                let a01 = (f32::from(c[27]) / 255.0).clamp(1.0 / 512.0, 1.0 - 1.0 / 512.0);
+                (a01 / (1.0 - a01)).ln()
+            })
+            .collect();
+        let rotation: Vec<[f32; 4]> = bytes
+            .par_chunks_exact(STRIDE)
+            .map(|c| {
+                [
+                    (f32::from(c[28]) - 128.0) / 128.0,
+                    (f32::from(c[29]) - 128.0) / 128.0,
+                    (f32::from(c[30]) - 128.0) / 128.0,
+                    (f32::from(c[31]) - 128.0) / 128.0,
+                ]
+            })
+            .collect();
+        (positions, rotation, scale, sh_dc, opacity)
     };
-    #[cfg(target_arch = "wasm32")]
-    let (positions, rotation, scale, sh_dc, opacity) = decode_seq(bytes);
 
     Gaussians::new(
         opacity,

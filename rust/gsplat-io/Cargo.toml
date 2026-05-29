@@ -17,6 +17,11 @@ flate2.workspace = true
 glam.workspace = true
 gsplat-types.workspace = true
 ply-rs.workspace = true
+# rayon works on wasm32 only when the build enables the atomics target
+# feature + rebuilds std (see web/build.sh). On a stock wasm build the
+# `rayon::*::par_iter` calls compile to single-threaded fallbacks anyway,
+# so it's safe to depend on rayon everywhere.
+rayon.workspace = true
 
 [[bin]]
 name = "to_spz"
@@ -25,4 +30,3 @@ required-features = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2.workspace = true
-rayon.workspace = true
