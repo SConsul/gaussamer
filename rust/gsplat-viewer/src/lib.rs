@@ -7,7 +7,7 @@ use web_time::Instant;
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use glam::{Mat4, Vec3};
-use gsplat_profiler::FrameStats;
+use gsplat_profiler::{FrameStats, IoTimings};
 use gsplat_render::{Bbox, Camera, Renderer, SplatsResources};
 use gsplat_types::Gaussians;
 use winit::application::ApplicationHandler;
@@ -102,16 +102,18 @@ impl Orbit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProfilerTab {
     Camera,
+    Io,
     Performance,
 }
 
 impl ProfilerTab {
     // Display order (intentionally NOT alphabetical).
-    const ORDER: [Self; 2] = [Self::Performance, Self::Camera];
+    const ORDER: [Self; 3] = [Self::Performance, Self::Io, Self::Camera];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Camera => "Camera",
+            Self::Io => "IO",
             Self::Performance => "Performance",
         }
     }
@@ -125,6 +127,110 @@ impl ProfilerTab {
 
 const MS_BUDGET: f64 = 33.333; // 30 FPS — anything above this is red.
 const MS_GOOD: f64 = 16.667; // 60 FPS — anything below this is green.
+
+/// Headless benchmark mode for the web viewer. Mirrors the native
+/// `gsplat-bench` Orbit trajectory: yaw sweeps a full 2π over the timed
+/// frames at constant pitch + radius (whatever `Orbit::from_bbox` produced
+/// at scene load). After the timed range completes, the viewer
+/// `console.log`s a single `bench.*` line per metric so a Playwright
+/// harness can grep the numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct BenchSpec {
+    /// Untimed frames before measurement starts — gives wgpu's pipelines
+    /// + the browser compositor a chance to warm up.
+    pub warmup: u32,
+    /// Number of timed frames recorded after warmup.
+    pub timed: u32,
+}
+
+impl Default for BenchSpec {
+    fn default() -> Self {
+        Self {
+            warmup: 30,
+            timed: 120,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BenchSample {
+    total_ms: f64,
+    sort_ms: f64,
+    encode_ms: f64,
+    submit_ms: f64,
+    visible: u32,
+}
+
+struct BenchState {
+    spec: BenchSpec,
+    /// 0..warmup → warmup frame. warmup..warmup+timed → timed frame.
+    /// Once we hit warmup+timed we flush stats and set `done = true`.
+    frame_idx: u32,
+    /// Camera yaw at scene load — sweep relative to this so the trajectory
+    /// matches `gsplat-bench`'s Orbit (starts at the "natural" view).
+    initial_yaw: f32,
+    samples: Vec<BenchSample>,
+    done: bool,
+}
+
+impl BenchState {
+    fn new(spec: BenchSpec, initial_yaw: f32) -> Self {
+        Self {
+            spec,
+            frame_idx: 0,
+            initial_yaw,
+            samples: Vec::with_capacity(spec.timed as usize),
+            done: false,
+        }
+    }
+}
+
+/// Stable sort + quantile-by-index. Returns the value at the given quantile
+/// of the sample vector (0.5 = median). Safe on empty input (returns 0.0).
+fn percentile(values: &mut [f64], q: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let k = ((values.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    values[k.min(values.len() - 1)]
+}
+
+fn emit_bench_results(bench: &BenchState) {
+    let n = bench.samples.len();
+    if n == 0 {
+        boot_log("bench: no samples collected (timed = 0?)");
+        return;
+    }
+    let mut total: Vec<f64> = bench.samples.iter().map(|s| s.total_ms).collect();
+    let mut sort: Vec<f64> = bench.samples.iter().map(|s| s.sort_ms).collect();
+    let mut encode: Vec<f64> = bench.samples.iter().map(|s| s.encode_ms).collect();
+    let mut submit: Vec<f64> = bench.samples.iter().map(|s| s.submit_ms).collect();
+    let visible_avg = bench.samples.iter().map(|s| s.visible as u64).sum::<u64>() / n as u64;
+
+    let p50 = percentile(&mut total.clone(), 0.50);
+    let p95 = percentile(&mut total.clone(), 0.95);
+    let p99 = percentile(&mut total.clone(), 0.99);
+    let mean = total.iter().sum::<f64>() / n as f64;
+    let sort_p50 = percentile(&mut sort, 0.50);
+    let encode_p50 = percentile(&mut encode, 0.50);
+    let submit_p50 = percentile(&mut submit, 0.50);
+
+    // Log each metric on its own line so a Playwright/console-capture
+    // harness can grep them cleanly. Match the native gsplat-bench
+    // column names so the two paths report comparable numbers.
+    boot_log(&format!(
+        "bench: bench.n={n} bench.warmup={} bench.timed={}",
+        bench.spec.warmup, bench.spec.timed
+    ));
+    boot_log(&format!(
+        "bench: bench.frame_ms_p50={p50:.3} bench.frame_ms_p95={p95:.3} bench.frame_ms_p99={p99:.3} bench.frame_ms_mean={mean:.3}"
+    ));
+    boot_log(&format!(
+        "bench: bench.sort_ms_p50={sort_p50:.3} bench.encode_ms_p50={encode_p50:.3} bench.submit_ms_p50={submit_p50:.3}"
+    ));
+    boot_log(&format!("bench: bench.visible_avg={visible_avg}"));
+}
 
 /// Per-keypress rotation step ≈ 3°. Key repeat rate makes holding feel smooth.
 const ROT_STEP_RAD: f32 = 0.05;
@@ -186,6 +292,12 @@ struct State {
     frame_history: VecDeque<FrameRecord>,
     frame_stats: FrameStats,
     gaussians: Gaussians,
+    /// Wall-time measurements captured during `App::resumed` — surfaced in
+    /// the IO tab so users can see where startup time went.
+    io_timings: IoTimings,
+    /// Headless bench driver. `Some` from scene-load until the timed
+    /// frames finish + we emit the `bench.*` console log; then `None`.
+    bench: Option<BenchState>,
     /// Initial orbit at scene load — restored on double-click.
     initial_orbit: Orbit,
     last_anim_at: Instant,
@@ -213,15 +325,27 @@ pub struct App {
     /// renderer so view-direction is rotated back into the SH frame.
     sh_rot_inv: Mat4,
     state: Option<State>,
+    /// Pre-populated IO timings from the launcher (gsplat-web fills in
+    /// fetch/parse; gsplat-serve / gsplat-viewer pass empty).
+    io_seed: IoTimings,
+    /// `Some` when the launcher requested headless bench mode.
+    bench: Option<BenchSpec>,
 }
 
 impl App {
-    pub fn new(gaussians: Gaussians, sh_rot_inv: Mat4) -> Self {
+    pub fn new(
+        gaussians: Gaussians,
+        sh_rot_inv: Mat4,
+        io_seed: IoTimings,
+        bench: Option<BenchSpec>,
+    ) -> Self {
         Self {
             gaussians: Some(gaussians),
             pending: Rc::new(RefCell::new(None)),
             sh_rot_inv,
             state: None,
+            io_seed,
+            bench,
         }
     }
 
@@ -247,16 +371,45 @@ impl App {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
-    let event_loop = EventLoop::new().unwrap();
-    let mut app = App::new(gaussians, sh_rot_inv);
-    event_loop.run_app(&mut app).unwrap();
+    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None);
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
+    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None);
+}
+
+/// Back-compat shim: same as [`run_app_with_options`] with `bench = None`.
+pub fn run_app_with_io(gaussians: Gaussians, sh_rot_inv: Mat4, io_seed: IoTimings) {
+    run_app_with_options(gaussians, sh_rot_inv, io_seed, None);
+}
+
+/// Launch the viewer with a pre-populated [`IoTimings`] from the caller
+/// (e.g. gsplat-web fills in `fetch_ms` + `parse_ms` before launching) and
+/// an optional [`BenchSpec`] that drives a headless fixed-orbit bench and
+/// `console.log`s `bench.*` stats once the timed range completes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_app_with_options(
+    gaussians: Gaussians,
+    sh_rot_inv: Mat4,
+    io_seed: IoTimings,
+    bench: Option<BenchSpec>,
+) {
+    let event_loop = EventLoop::new().unwrap();
+    let mut app = App::new(gaussians, sh_rot_inv, io_seed, bench);
+    event_loop.run_app(&mut app).unwrap();
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn run_app_with_options(
+    gaussians: Gaussians,
+    sh_rot_inv: Mat4,
+    io_seed: IoTimings,
+    bench: Option<BenchSpec>,
+) {
     use winit::platform::web::EventLoopExtWebSys;
     let event_loop = EventLoop::new().unwrap();
-    let app = App::new(gaussians, sh_rot_inv);
+    let app = App::new(gaussians, sh_rot_inv, io_seed, bench);
     event_loop.spawn_app(app);
 }
 
@@ -272,7 +425,13 @@ fn boot_log(msg: &str) {
     eprintln!("gsplat-viewer: {msg}");
 }
 
-async fn build_state(window: Arc<Window>, gaussians: Gaussians, sh_rot_inv: Mat4) -> State {
+async fn build_state(
+    window: Arc<Window>,
+    gaussians: Gaussians,
+    sh_rot_inv: Mat4,
+    io_seed: IoTimings,
+    bench: Option<BenchSpec>,
+) -> State {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY | wgpu::Backends::BROWSER_WEBGPU,
         flags: wgpu::InstanceFlags::empty(),
@@ -365,8 +524,20 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians, sh_rot_inv: Mat4
     surface.configure(&device, &surface_config);
     boot_log("surface configured");
 
+    let renderer_start = Instant::now();
     let renderer = Renderer::from_device(device, queue, format);
+    let renderer_init_ms = renderer_start.elapsed().as_secs_f64() * 1e3;
+    let build_start = Instant::now();
     let mut resources = renderer.build_splats_resources(&gaussians);
+    let build_resources_ms = build_start.elapsed().as_secs_f64() * 1e3;
+    // Extend the launcher's IO seed with the per-renderer timings; the IO
+    // tab in the egui sidebar reads from this merged struct.
+    let mut io_timings = io_seed;
+    io_timings.renderer_init_ms = Some(renderer_init_ms);
+    io_timings.build_resources_ms = Some(build_resources_ms);
+    boot_log(&format!(
+        "io.renderer_init_ms={renderer_init_ms:.1} io.build_resources_ms={build_resources_ms:.1}"
+    ));
     // Robust bbox skips outlier splats (background/sky points in drone
     // captures, sutro_tower's 22× inflated diagonal) so the orbit places
     // the camera where the interesting geometry actually is.
@@ -411,6 +582,8 @@ async fn build_state(window: Arc<Window>, gaussians: Gaussians, sh_rot_inv: Mat4
         frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
         frame_stats: FrameStats::new(),
         gaussians,
+        io_timings,
+        bench: bench.map(|spec| BenchState::new(spec, orbit.yaw)),
         initial_orbit,
         last_anim_at: now,
         last_frame_at: now,
@@ -454,10 +627,13 @@ impl ApplicationHandler for App {
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         let gaussians = self.gaussians.take().unwrap();
         let sh_rot_inv = self.sh_rot_inv;
+        let io_seed = self.io_seed.clone();
+        let bench = self.bench;
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let state = pollster::block_on(build_state(window, gaussians, sh_rot_inv));
+            let state =
+                pollster::block_on(build_state(window, gaussians, sh_rot_inv, io_seed, bench));
             self.state = Some(state);
         }
         #[cfg(target_arch = "wasm32")]
@@ -465,7 +641,7 @@ impl ApplicationHandler for App {
             let slot = self.pending.clone();
             let win_for_redraw = window.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let state = build_state(window, gaussians, sh_rot_inv).await;
+                let state = build_state(window, gaussians, sh_rot_inv, io_seed, bench).await;
                 *slot.borrow_mut() = Some(state);
                 win_for_redraw.request_redraw();
             });
@@ -634,6 +810,21 @@ fn redraw(state: &mut State) {
     }
     state.last_frame_at = frame_start;
 
+    // Bench mode: drive `orbit.yaw` deterministically before camera is
+    // sampled, so the timed frames render a known trajectory. Yaw sweeps
+    // a full 2π across the *timed* range (warmup frames sit at the
+    // initial yaw to give pipelines / browser compositor time to settle).
+    if let Some(bench) = state.bench.as_mut()
+        && !bench.done
+    {
+        let warmup = bench.spec.warmup;
+        let timed = bench.spec.timed.max(1);
+        if bench.frame_idx >= warmup {
+            let t = (bench.frame_idx - warmup) as f32 / timed as f32;
+            state.orbit.yaw = bench.initial_yaw + t * std::f32::consts::TAU;
+        }
+    }
+
     // Slide animation: exponential ease toward target (open=1, closed=0).
     let dt_anim = frame_start
         .saturating_duration_since(state.last_anim_at)
@@ -690,6 +881,32 @@ fn redraw(state: &mut State) {
             }
         }
         state.frame_history.push_back(record);
+    }
+
+    // Bench mode: record timed-range frames + emit stats once we hit the
+    // target count. We sample `render_total_ns` (CPU wall-time around
+    // `render_splats_to_view`) since that captures both the encode + the
+    // synchronous part of submit; vsync gating shows up only in
+    // `frame_ms`, which the egui sidebar already exposes.
+    if let Some(bench) = state.bench.as_mut()
+        && !bench.done
+    {
+        let warmup = bench.spec.warmup;
+        let timed = bench.spec.timed;
+        if bench.frame_idx >= warmup && bench.frame_idx < warmup + timed {
+            bench.samples.push(BenchSample {
+                total_ms: render_total_ns as f64 / 1e6,
+                sort_ms: timings.sort_ns as f64 / 1e6,
+                encode_ms: timings.encode_ns as f64 / 1e6,
+                submit_ms: timings.submit_ns as f64 / 1e6,
+                visible: timings.visible_count,
+            });
+        }
+        bench.frame_idx += 1;
+        if bench.frame_idx >= warmup + timed {
+            emit_bench_results(bench);
+            bench.done = true;
+        }
     }
 
     let raw_input = state.egui_state.take_egui_input(state.window.as_ref());
@@ -824,8 +1041,57 @@ fn tabs_bar(ui: &mut egui::Ui, state: &mut State) {
 fn tab_content(ui: &mut egui::Ui, state: &mut State) {
     match state.selected_tab {
         ProfilerTab::Performance => perf_tab(ui, state),
+        ProfilerTab::Io => io_tab(ui, state),
         ProfilerTab::Camera => camera_tab(ui, state),
     }
+}
+
+fn io_tab(ui: &mut egui::Ui, state: &mut State) {
+    let io = &state.io_timings;
+    ui.label(egui::RichText::new("Scene load / startup IO").strong());
+    ui.add_space(4.0);
+    let row = |ui: &mut egui::Ui, k: &str, v: String| {
+        ui.horizontal(|ui| {
+            ui.label(format!("{k:<24}"));
+            ui.label(egui::RichText::new(v).monospace());
+        });
+    };
+    if let Some(b) = io.scene_file_bytes {
+        row(
+            ui,
+            "scene_file_mb",
+            format!("{:.2}", b as f64 / (1024.0 * 1024.0)),
+        );
+    } else {
+        row(ui, "scene_file_mb", "—".into());
+    }
+    match (io.fetch_ms, io.fetch_mb_per_s()) {
+        (Some(ms), Some(mbps)) => row(ui, "fetch_ms", format!("{ms:.1} ({mbps:.1} MB/s)")),
+        (Some(ms), None) => row(ui, "fetch_ms", format!("{ms:.1}")),
+        (None, _) => row(ui, "fetch_ms", "— (native, no fetch)".into()),
+    }
+    if let Some(ms) = io.parse_ms {
+        row(ui, "parse_ms", format!("{ms:.1}"));
+    } else {
+        row(ui, "parse_ms", "—".into());
+    }
+    if let Some(ms) = io.renderer_init_ms {
+        row(ui, "renderer_init_ms", format!("{ms:.1}"));
+    }
+    if let Some(ms) = io.build_resources_ms {
+        row(ui, "build_resources_ms", format!("{ms:.1}"));
+    }
+    if let Some(ms) = io.time_to_first_frame_ms {
+        row(ui, "time_to_first_frame_ms", format!("{ms:.1}"));
+    }
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(
+            "fetch / parse are populated only on the web build (gsplat-web); native is launched with already-parsed scenes by gsplat-serve.",
+        )
+        .small()
+        .color(egui::Color32::GRAY),
+    );
 }
 
 fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
