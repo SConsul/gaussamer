@@ -70,15 +70,24 @@ fn main() {
             }
         };
 
-        // The scene file lives wherever the user pointed us; serve it directly.
+        // The scene file lives wherever the user pointed us. Anything else in
+        // the same directory is also accessible (useful when benching multiple
+        // scenes in one serve session) — fall back to the web dir for the JS
+        // / wasm bundle.
+        let scene_dir = scene_path.parent().unwrap();
         let resolved: Option<PathBuf> = if rel == scene_name {
             Some(scene_path.clone())
         } else {
-            let candidate = web_dir.join(rel);
-            if candidate.starts_with(&web_dir) && candidate.is_file() {
-                Some(candidate)
+            let sibling = scene_dir.join(rel);
+            if sibling.starts_with(scene_dir) && sibling.is_file() {
+                Some(sibling)
             } else {
-                None
+                let candidate = web_dir.join(rel);
+                if candidate.starts_with(&web_dir) && candidate.is_file() {
+                    Some(candidate)
+                } else {
+                    None
+                }
             }
         };
 
