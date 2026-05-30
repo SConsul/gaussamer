@@ -23,6 +23,7 @@ ply-rs.workspace = true
 # so it's safe to depend on rayon everywhere.
 rayon.workspace = true
 web-time.workspace = true
+zstd.workspace = true
 
 [[bin]]
 name = "to_spz"
