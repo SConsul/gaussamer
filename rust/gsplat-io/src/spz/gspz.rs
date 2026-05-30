@@ -1,4 +1,8 @@
-//! SPZ — a compact binary scene format for gsplat_rs.
+//! GSPZ — gsplat_rs' in-house SPZ-flavoured format. Predates the
+//! Niantic SPZ standard (see the sibling [`super::ngsp`] module) and
+//! remains for backward compat with `.spz` files this crate has already
+//! emitted. New encoders should prefer [`super::ngsp`] — same `.spz`
+//! extension, smaller file size, multi-stream ZSTD for parallel decode.
 //!
 //! Layout (little-endian):
 //! - Header (16 B, uncompressed): `[b"GSPZ", version: u32, count: u32, sh_degree: u32]`.
@@ -16,11 +20,7 @@
 //! After gzip the on-disk size drops further (positions/scales are typically
 //! compressible due to spatial coherence).
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::fs::File;
 use std::io::{Read, Write};
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::Path;
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -28,19 +28,12 @@ use flate2::write::GzEncoder;
 use glam::Vec3;
 use gsplat_types::{Gaussians, ShDegree};
 
-const MAGIC: [u8; 4] = *b"GSPZ";
+pub(super) const MAGIC: [u8; 4] = *b"GSPZ";
 const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 16;
 const SH_REST_SCALE: f32 = 8.0;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn read_spz_file(path: &Path) -> Gaussians {
-    let file = File::open(path).unwrap();
-    let mmap = unsafe { memmap2::Mmap::map(&file).unwrap() };
-    read_spz_bytes(&mmap)
-}
-
-pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
+pub(super) fn read_bytes(bytes: &[u8]) -> Gaussians {
     assert!(bytes.len() >= HEADER_BYTES);
     let magic: [u8; 4] = bytes[0..4].try_into().unwrap();
     assert_eq!(magic, MAGIC, "spz magic mismatch");
@@ -150,13 +143,7 @@ fn decode_i8_quat(bytes: &[u8]) -> Vec<[f32; 4]> {
         .collect()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn write_spz_file(path: &Path, gaussians: &Gaussians) {
-    let mut file = File::create(path).unwrap();
-    file.write_all(&encode_spz(gaussians)).unwrap();
-}
-
-pub fn encode_spz(gaussians: &Gaussians) -> Vec<u8> {
+pub(super) fn encode(gaussians: &Gaussians) -> Vec<u8> {
     let count = gaussians.count();
     let sh_degree = gaussians.sh_degree;
     let rest_per = sh_degree.rest_floats_per_gaussian();
@@ -219,8 +206,8 @@ mod tests {
             ShDegree::new(0),
             Vec::new(),
         );
-        let bytes = encode_spz(&g);
-        let back = read_spz_bytes(&bytes);
+        let bytes = encode(&g);
+        let back = read_bytes(&bytes);
         assert_eq!(back.count(), 1);
         assert_eq!(back.positions[0], Vec3::new(1.0, 2.0, 3.0));
         // Rotation i8 quantization: 0.1 * 127 ≈ 13, /127 ≈ 0.1024
@@ -242,8 +229,8 @@ mod tests {
             ShDegree::new(3),
             rest.clone(),
         );
-        let bytes = encode_spz(&g);
-        let back = read_spz_bytes(&bytes);
+        let bytes = encode(&g);
+        let back = read_bytes(&bytes);
         assert_eq!(back.sh_rest.len(), 45);
         for (i, (orig, decoded)) in rest.iter().zip(back.sh_rest.iter()).enumerate() {
             // i8 quantization with ×8 scale: step is 8/127 ≈ 0.063; error ≤ half-step.

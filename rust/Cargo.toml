@@ -64,6 +64,7 @@ web-sys = "0.3"
 web-time = "1"
 wgpu = "29"
 winit = "0.30"
+zstd = { version = "0.13", default-features = false }
 
 [profile.release]
 codegen-units = 1
