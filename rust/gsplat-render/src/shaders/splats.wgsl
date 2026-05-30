@@ -36,6 +36,14 @@ struct VsOut {
     @location(1) conic: vec3<f32>,
     @location(2) color: vec3<f32>,
     @location(3) opacity: f32,
+    // (alpha_floor, inv_norm) for the FS smooth-to-zero taper:
+    //   alpha_floor = exp(-k²/2) — the Gaussian's value at the quad's edge.
+    //   inv_norm    = 1 / (1 - alpha_floor) — keeps centre alpha = opacity.
+    // FS computes alpha = opacity · max(exp(power) − alpha_floor, 0) · inv_norm,
+    // which tapers to *exactly* zero at the quad edge instead of stepping from
+    // ~exp(−4.5) ≈ 0.011 down to 0 the way the old `alpha < 1/255 discard`
+    // did. That step is what made the sutro_tower antenna lattice jaggy.
+    @location(4) alpha_norm: vec2<f32>,
 };
 
 const SH_C0: f32 = 0.2820948;
@@ -138,6 +146,7 @@ fn degenerate() -> VsOut {
     out.conic = vec3<f32>(0.0);
     out.color = vec3<f32>(0.0);
     out.opacity = 0.0;
+    out.alpha_norm = vec2<f32>(0.0, 1.0);
     return out;
 }
 
@@ -276,6 +285,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     out.conic = conic;
     out.color = eval_sh(view_dir, g.sh_dc.xyz, sh_base, sh_degree_lod);
     out.opacity = opacity;
+    let alpha_floor = exp(-0.5 * k * k);
+    out.alpha_norm = vec2<f32>(alpha_floor, 1.0 / max(1.0 - alpha_floor, 1e-6));
     return out;
 }
 
@@ -284,12 +295,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let x = in.screen_offset;
     let power = -0.5 * (in.conic.x * x.x * x.x + in.conic.z * x.y * x.y)
                 - in.conic.y * x.x * x.y;
-    if power > 0.0 {
+    let alpha_unscaled = max(exp(power) - in.alpha_norm.x, 0.0) * in.alpha_norm.y;
+    if alpha_unscaled <= 0.0 {
         discard;
     }
-    let alpha = in.opacity * exp(power);
-    if alpha < 1.0 / 255.0 {
-        discard;
-    }
+    let alpha = in.opacity * alpha_unscaled;
     return vec4<f32>(in.color * alpha, alpha);
 }
