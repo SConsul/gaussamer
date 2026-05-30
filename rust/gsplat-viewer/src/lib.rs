@@ -32,15 +32,22 @@ struct Orbit {
 }
 
 impl Orbit {
-    fn from_bbox(bbox: &Bbox) -> Self {
+    fn from_bbox(bbox: &Bbox, flip_up: bool) -> Self {
         let diag = bbox.diag();
+        // NeRF / OpenCV-convention 3DGS captures have world +Y pointing
+        // *down*, but our renderer projects with +Y up. For those scenes
+        // (sutro_tower, garden, …) callers pass `flip_up = true`, which
+        // starts the orbit with `roll = π` so the load-time view is
+        // right-side-up. Author-side scenes like luigi already use +Y up
+        // and want `flip_up = false`.
+        let roll = if flip_up { std::f32::consts::PI } else { 0.0 };
         Self {
             far: diag * 100.0,
             fov_y: 60_f32.to_radians(),
             near: diag * 0.01,
             pitch: 0.0,
             radius: diag * 1.5,
-            roll: 0.0,
+            roll,
             target: bbox.center(),
             yaw: 0.0,
         }
@@ -425,6 +432,31 @@ fn boot_log(msg: &str) {
     eprintln!("gsplat-viewer: {msg}");
 }
 
+#[cfg(target_arch = "wasm32")]
+fn url_query_flag(key: &str) -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let Ok(search) = win.location().search() else {
+        return false;
+    };
+    let trimmed = search.trim_start_matches('?');
+    for pair in trimmed.split('&') {
+        let mut it = pair.splitn(2, '=');
+        let k = it.next().unwrap_or("");
+        let v = it.next().unwrap_or("");
+        if k == key {
+            return matches!(v, "1" | "true" | "yes" | "");
+        }
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn url_query_flag(_key: &str) -> bool {
+    false
+}
+
 async fn build_state(
     window: Arc<Window>,
     gaussians: Gaussians,
@@ -543,7 +575,12 @@ async fn build_state(
     // the camera where the interesting geometry actually is.
     let bbox = Bbox::from_positions_robust(&gaussians.positions);
     let bbox_diag = bbox.diag();
-    let orbit = Orbit::from_bbox(&bbox);
+    // 3DGS scenes don't all agree on world-up. Browser viewer reads the
+    // `?flip-up=1` URL flag (sutro_tower, garden) and falls through to the
+    // +Y-up default (luigi). Native viewer just uses the default; the bench
+    // gets its own --flip-up flag.
+    let flip_up = url_query_flag("flip-up");
+    let orbit = Orbit::from_bbox(&bbox, flip_up);
     let initial_orbit = orbit;
     // If a transform sidecar was applied, feed its inverse to the renderer
     // so SH view-direction rotates back into the pre-transform frame.
