@@ -33,6 +33,7 @@ gsplat-io.workspace = true
 # pull-in via gsplat-viewer) so that the `[features]` passthrough below
 # can target it — Cargo features can only forward to direct dependencies.
 gsplat-render.workspace = true
+gsplat-types.workspace = true
 gsplat-viewer.workspace = true
 js-sys.workspace = true
 vantage = { workspace = true, features = ["web"] }
@@ -50,6 +51,8 @@ web-sys = { workspace = true, features = [
   "Document",
   "Location",
   "Navigator",
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
   "Request",
   "RequestInit",
   "RequestMode",

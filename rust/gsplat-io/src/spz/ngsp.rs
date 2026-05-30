@@ -43,22 +43,43 @@ use glam::Vec3;
 use gsplat_types::{Gaussians, ShDegree};
 
 pub(super) const MAGIC: [u8; 4] = *b"NGSP";
-const VERSION: u32 = 4;
-const HEADER_BYTES: usize = 32;
+pub(super) const VERSION: u32 = 4;
+pub(super) const HEADER_BYTES: usize = 32;
 /// Default fixed-point precision — matches Niantic's reference encoder.
 /// `2^-12 ≈ 0.000244` units; sub-millimetre at unit scale.
 const FRACTIONAL_BITS: u8 = 12;
 const COLOR_SCALE: f32 = 0.15;
-const NUM_STREAMS: u8 = 6;
-const STREAM_IDX_POSITIONS: usize = 0;
-const STREAM_IDX_ALPHAS: usize = 1;
-const STREAM_IDX_COLORS: usize = 2;
-const STREAM_IDX_SCALES: usize = 3;
-const STREAM_IDX_ROTATIONS: usize = 4;
-const STREAM_IDX_SH: usize = 5;
+pub(super) const NUM_STREAMS: u8 = 6;
+pub(super) const STREAM_IDX_POSITIONS: usize = 0;
+pub(super) const STREAM_IDX_ALPHAS: usize = 1;
+pub(super) const STREAM_IDX_COLORS: usize = 2;
+pub(super) const STREAM_IDX_SCALES: usize = 3;
+pub(super) const STREAM_IDX_ROTATIONS: usize = 4;
+pub(super) const STREAM_IDX_SH: usize = 5;
 
-pub(super) fn read_bytes(bytes: &[u8]) -> Gaussians {
-    assert!(bytes.len() >= HEADER_BYTES, "ngsp file truncated");
+/// Parsed header fields. Available after the first 32 bytes of an
+/// NGSP v4 file arrive.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NgspHeader {
+    pub num_points: usize,
+    pub sh_degree: ShDegree,
+    pub fixed_scale: f32,
+    pub toc_byte_offset: usize,
+}
+
+/// Per-stream entry in the TOC: file offset of the compressed bytes,
+/// compressed size, uncompressed size. After header + TOC parse, all
+/// six entries are filled and the streaming decoder knows exactly how
+/// many bytes to wait for before invoking each decoder.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TocEntry {
+    pub file_offset: usize,
+    pub compressed_size: usize,
+    pub uncompressed_size: usize,
+}
+
+pub(super) fn parse_header(bytes: &[u8]) -> NgspHeader {
+    assert!(bytes.len() >= HEADER_BYTES, "ngsp header truncated");
     let magic: [u8; 4] = bytes[0..4].try_into().unwrap();
     assert_eq!(magic, MAGIC, "ngsp magic mismatch");
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -69,74 +90,115 @@ pub(super) fn read_bytes(bytes: &[u8]) -> Gaussians {
     let flags = bytes[14];
     let num_streams = bytes[15];
     let toc_byte_offset = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
-    // bytes[20..32] are reserved per spec.
+    // bytes[20..32] are reserved.
     assert_eq!(num_streams, NUM_STREAMS, "expected 6 NGSP streams");
     assert!(
         flags & 0b10 == 0,
         "NGSP extensions unsupported (flags={flags:#04x})"
     );
-    let sh_degree = ShDegree::new(sh_degree_raw);
-    let rest_per = sh_degree.rest_floats_per_gaussian();
-    let fixed_scale = 1.0 / (1u32 << fractional_bits) as f32;
-
-    // TOC = num_streams × (u64 compressed, u64 uncompressed).
-    let toc_bytes = num_streams as usize * 16;
-    assert!(
-        bytes.len() >= toc_byte_offset + toc_bytes,
-        "NGSP TOC out of bounds"
-    );
-    let mut offsets = [(0usize, 0usize, 0usize); NUM_STREAMS as usize];
-    let mut cursor = toc_byte_offset + toc_bytes;
-    for i in 0..num_streams as usize {
-        let toc_off = toc_byte_offset + i * 16;
-        let comp = u64::from_le_bytes(bytes[toc_off..toc_off + 8].try_into().unwrap()) as usize;
-        let raw = u64::from_le_bytes(bytes[toc_off + 8..toc_off + 16].try_into().unwrap()) as usize;
-        offsets[i] = (cursor, comp, raw);
-        cursor += comp;
+    NgspHeader {
+        num_points,
+        sh_degree: ShDegree::new(sh_degree_raw),
+        fixed_scale: 1.0 / (1u32 << fractional_bits) as f32,
+        toc_byte_offset,
     }
-
-    let positions = decode_positions(
-        &decompress_stream(bytes, offsets[STREAM_IDX_POSITIONS]),
-        num_points,
-        fixed_scale,
-    );
-    let opacity = decode_alphas(
-        &decompress_stream(bytes, offsets[STREAM_IDX_ALPHAS]),
-        num_points,
-    );
-    let sh_dc = decode_colors(
-        &decompress_stream(bytes, offsets[STREAM_IDX_COLORS]),
-        num_points,
-    );
-    let scale = decode_scales(
-        &decompress_stream(bytes, offsets[STREAM_IDX_SCALES]),
-        num_points,
-    );
-    let rotation = decode_rotations(
-        &decompress_stream(bytes, offsets[STREAM_IDX_ROTATIONS]),
-        num_points,
-    );
-    let sh_rest = decode_sh(
-        &decompress_stream(bytes, offsets[STREAM_IDX_SH]),
-        num_points,
-        rest_per,
-    );
-
-    Gaussians::new(opacity, positions, rotation, scale, sh_dc, sh_degree, sh_rest)
 }
 
-fn decompress_stream(file: &[u8], (off, comp, raw): (usize, usize, usize)) -> Vec<u8> {
-    let comp_bytes = &file[off..off + comp];
-    let mut out = Vec::with_capacity(raw);
-    zstd::Decoder::new(comp_bytes)
+pub(super) fn parse_toc(bytes: &[u8], header: &NgspHeader) -> [TocEntry; NUM_STREAMS as usize] {
+    let toc_bytes = NUM_STREAMS as usize * 16;
+    assert!(
+        bytes.len() >= header.toc_byte_offset + toc_bytes,
+        "NGSP TOC out of bounds"
+    );
+    let mut entries = [TocEntry::default(); NUM_STREAMS as usize];
+    let mut cursor = header.toc_byte_offset + toc_bytes;
+    for (i, entry) in entries.iter_mut().enumerate() {
+        let toc_off = header.toc_byte_offset + i * 16;
+        let comp = u64::from_le_bytes(bytes[toc_off..toc_off + 8].try_into().unwrap()) as usize;
+        let raw =
+            u64::from_le_bytes(bytes[toc_off + 8..toc_off + 16].try_into().unwrap()) as usize;
+        *entry = TocEntry {
+            file_offset: cursor,
+            compressed_size: comp,
+            uncompressed_size: raw,
+        };
+        cursor += comp;
+    }
+    entries
+}
+
+/// Decompress a single ZSTD stream from a slice. Used by both the
+/// eager [`read_bytes`] reader and the streaming [`super::ngsp_stream`]
+/// decoder.
+///
+/// Native uses the `zstd` crate (C-bindgen, fast). Wasm uses `ruzstd`
+/// (pure-Rust) because zstd-sys can't cross-compile to wasm32. Both
+/// produce identical bytes — the decoder choice is invisible above
+/// this fn.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn decompress(compressed: &[u8], uncompressed_size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(uncompressed_size);
+    zstd::Decoder::new(compressed)
         .unwrap()
         .read_to_end(&mut out)
         .unwrap();
-    assert_eq!(out.len(), raw, "NGSP stream uncompressed-size mismatch");
+    assert_eq!(
+        out.len(),
+        uncompressed_size,
+        "NGSP stream uncompressed-size mismatch"
+    );
     out
 }
 
-fn decode_positions(bytes: &[u8], count: usize, fixed_scale: f32) -> Vec<Vec3> {
+#[cfg(target_arch = "wasm32")]
+pub(super) fn decompress(compressed: &[u8], uncompressed_size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(uncompressed_size);
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(compressed).unwrap();
+    decoder.read_to_end(&mut out).unwrap();
+    assert_eq!(
+        out.len(),
+        uncompressed_size,
+        "NGSP stream uncompressed-size mismatch"
+    );
+    out
+}
+
+pub(super) fn read_bytes(bytes: &[u8]) -> Gaussians {
+    assert!(bytes.len() >= HEADER_BYTES, "ngsp file truncated");
+    let header = parse_header(bytes);
+    let toc = parse_toc(bytes, &header);
+
+    let stream_slice = |i: usize| -> Vec<u8> {
+        let e = &toc[i];
+        decompress(
+            &bytes[e.file_offset..e.file_offset + e.compressed_size],
+            e.uncompressed_size,
+        )
+    };
+    let rest_per = header.sh_degree.rest_floats_per_gaussian();
+    let positions = decode_positions(
+        &stream_slice(STREAM_IDX_POSITIONS),
+        header.num_points,
+        header.fixed_scale,
+    );
+    let opacity = decode_alphas(&stream_slice(STREAM_IDX_ALPHAS), header.num_points);
+    let sh_dc = decode_colors(&stream_slice(STREAM_IDX_COLORS), header.num_points);
+    let scale = decode_scales(&stream_slice(STREAM_IDX_SCALES), header.num_points);
+    let rotation = decode_rotations(&stream_slice(STREAM_IDX_ROTATIONS), header.num_points);
+    let sh_rest = decode_sh(&stream_slice(STREAM_IDX_SH), header.num_points, rest_per);
+
+    Gaussians::new(
+        opacity,
+        positions,
+        rotation,
+        scale,
+        sh_dc,
+        header.sh_degree,
+        sh_rest,
+    )
+}
+
+pub(super) fn decode_positions(bytes: &[u8], count: usize, fixed_scale: f32) -> Vec<Vec3> {
     assert_eq!(bytes.len(), count * 9);
     (0..count)
         .map(|i| {
@@ -159,7 +221,7 @@ fn decode_i24(b: &[u8]) -> i32 {
     v
 }
 
-fn decode_alphas(bytes: &[u8], count: usize) -> Vec<f32> {
+pub(super) fn decode_alphas(bytes: &[u8], count: usize) -> Vec<f32> {
     assert_eq!(bytes.len(), count);
     bytes.iter().map(|b| inv_sigmoid(*b as f32 / 255.0)).collect()
 }
@@ -169,7 +231,7 @@ fn inv_sigmoid(x: f32) -> f32 {
     (clamped / (1.0 - clamped)).ln()
 }
 
-fn decode_colors(bytes: &[u8], count: usize) -> Vec<Vec3> {
+pub(super) fn decode_colors(bytes: &[u8], count: usize) -> Vec<Vec3> {
     assert_eq!(bytes.len(), count * 3);
     bytes
         .chunks_exact(3)
@@ -183,7 +245,7 @@ fn decode_colors(bytes: &[u8], count: usize) -> Vec<Vec3> {
         .collect()
 }
 
-fn decode_scales(bytes: &[u8], count: usize) -> Vec<Vec3> {
+pub(super) fn decode_scales(bytes: &[u8], count: usize) -> Vec<Vec3> {
     assert_eq!(bytes.len(), count * 3);
     bytes
         .chunks_exact(3)
@@ -197,7 +259,7 @@ fn decode_scales(bytes: &[u8], count: usize) -> Vec<Vec3> {
         .collect()
 }
 
-fn decode_rotations(bytes: &[u8], count: usize) -> Vec<[f32; 4]> {
+pub(super) fn decode_rotations(bytes: &[u8], count: usize) -> Vec<[f32; 4]> {
     assert_eq!(bytes.len(), count * 4);
     bytes.chunks_exact(4).map(decode_smallest_three).collect()
 }
@@ -239,7 +301,7 @@ fn decode_smallest_three(b: &[u8]) -> [f32; 4] {
     q
 }
 
-fn decode_sh(bytes: &[u8], count: usize, rest_per: usize) -> Vec<f32> {
+pub(super) fn decode_sh(bytes: &[u8], count: usize, rest_per: usize) -> Vec<f32> {
     assert_eq!(bytes.len(), count * rest_per);
     bytes
         .iter()
@@ -247,6 +309,10 @@ fn decode_sh(bytes: &[u8], count: usize, rest_per: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Native-only — zstd encoder requires zstd-sys's C bindings which
+/// don't cross-compile to wasm32. Wasm builds use the streaming
+/// decoder only.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn encode(gaussians: &Gaussians) -> Vec<u8> {
     let count = gaussians.count();
     let sh_degree = gaussians.sh_degree;
@@ -295,6 +361,7 @@ pub(super) fn encode(gaussians: &Gaussians) -> Vec<u8> {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn zstd_compress(data: &[u8]) -> Vec<u8> {
     zstd::encode_all(data, 3).unwrap()
 }

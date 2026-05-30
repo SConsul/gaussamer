@@ -18,6 +18,9 @@ use gsplat_types::Gaussians;
 
 mod gspz;
 mod ngsp;
+mod ngsp_stream;
+
+pub use ngsp_stream::{DecodeEvent, FieldMask, PartialGaussians, StreamingDecoder};
 
 /// Wire format detected from a `.spz` byte stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,6 +86,10 @@ pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
 /// Encode `gaussians` using `format`. The returned bytes are
 /// self-describing — [`read_spz_bytes`] will pick the right decoder
 /// based on magic.
+///
+/// Native-only — both encoders need zstd or gzip writers that don't
+/// cross-compile to wasm. Browser code only ever needs to decode.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn encode_spz(gaussians: &Gaussians, format: SpzEncoder) -> Vec<u8> {
     match format {
         SpzEncoder::Gspz => gspz::encode(gaussians),
