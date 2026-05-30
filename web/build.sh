@@ -63,10 +63,21 @@ export RUSTFLAGS="${RUSTFLAGS:-} \
 # is a nightly-only flag (the `build-std` cargo feature itself is unstable),
 # which is why we pin `+nightly` here even though the rest of the workspace
 # compiles on stable.
+# Default the web build to the GPU sort + GPU cull path on native (best
+# current configuration on M3 Metal). Override with `GSPLAT_FEATURES`
+# to switch — e.g. `GSPLAT_FEATURES="" ./web/build.sh` for the CPU
+# fallback, or `GSPLAT_FEATURES="gpu-cull lod"` to try LOD on top.
+FEATURES="${GSPLAT_FEATURES-gpu-cull}"
+FEATURE_FLAG=()
+if [[ -n "$FEATURES" ]]; then
+  FEATURE_FLAG=(--features "$FEATURES")
+fi
+
 cargo +nightly build \
   --target wasm32-unknown-unknown \
   -Z build-std=panic_abort,std \
   -p gsplat-web \
+  "${FEATURE_FLAG[@]}" \
   --release
 
 WASM_BG="$(command -v wasm-bindgen || true)"

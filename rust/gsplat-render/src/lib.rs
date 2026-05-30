@@ -484,36 +484,39 @@ impl Renderer {
             .contains(wgpu::Features::VERTEX_WRITABLE_STORAGE)
             .then(|| build_profile_pipeline(&device, output_format_for_pipeline));
 
-        // GPU radix sort pipeline. Only initialize when explicitly requested
-        // via env var (native) — wasm builds use `vendored_wgpu_sort` but the
-        // env-var path isn't reachable from a browser, so the web build keeps
-        // GPU sort off until a future caller wires a different toggle.
+        // Renderer-path toggles are now Cargo features (gpu-sort, gpu-cull,
+        // tile-raster, lod). The dependency arrows live in Cargo.toml:
+        // `gpu-cull = ["gpu-sort"]`, `tile-raster = ["gpu-cull"]`,
+        // `lod = ["gpu-cull"]`. `cfg!(feature = "...")` evaluates at compile
+        // time so the alternative arm is dead-code-eliminated by the
+        // optimizer — same shape as the old env-var gates, no runtime cost.
         #[cfg(not(target_arch = "wasm32"))]
-        let gpu_sorter = std::env::var("GSPLAT_GPU_SORT")
-            .is_ok()
-            .then(|| gsplat_gpu_sort::GpuRadixSort::new(&device));
+        let gpu_sorter =
+            cfg!(feature = "gpu-sort").then(|| gsplat_gpu_sort::GpuRadixSort::new(&device));
         #[cfg(target_arch = "wasm32")]
         let gpu_sorter: Option<vendored_wgpu_sort::GPURSSorter> = None;
         #[cfg(target_arch = "wasm32")]
         let _ = &queue; // silence unused-var when GPU sort is off on wasm
 
-        // GPU-cull pass. Only when both env vars are set — the cull writes
-        // straight into the sorter's input buffers, so it requires the GPU
-        // sort to be active.
+        // GPU-cull pass. The cull writes straight into the sorter's input
+        // buffers, so it requires the GPU sort to be active — the
+        // `gpu-cull = ["gpu-sort"]` feature dep makes that automatic, but we
+        // still guard at runtime in case a future caller constructs a
+        // sorter-less Renderer via a different path.
         #[cfg(not(target_arch = "wasm32"))]
-        let gpu_cull = (gpu_sorter.is_some() && std::env::var("GSPLAT_GPU_CULL").is_ok())
-            .then(|| build_gpu_cull(&device));
+        let gpu_cull =
+            (gpu_sorter.is_some() && cfg!(feature = "gpu-cull")).then(|| build_gpu_cull(&device));
 
-        // Tile-raster pass. Requires gpu_sort + gpu_cull both on; composes on
-        // top of them by consuming the cull's depth-sorted visible splats
-        // into a per-tile binning + compositing compute pipeline.
+        // Tile-raster path. Composes on top of gpu-cull by consuming its
+        // depth-sorted visible-splat list into a per-tile binning +
+        // compositing compute pipeline.
         #[cfg(not(target_arch = "wasm32"))]
-        let tile_raster = (gpu_cull.is_some() && std::env::var("GSPLAT_TILE_RASTER").is_ok())
+        let tile_raster = (gpu_cull.is_some() && cfg!(feature = "tile-raster"))
             .then(|| build_tile_raster(&device, output_format_for_pipeline));
 
-        // LOD pipeline. Requires gpu_sort + gpu_cull both on.
+        // Hierarchical LOD path.
         #[cfg(not(target_arch = "wasm32"))]
-        let lod = (gpu_cull.is_some() && std::env::var("GSPLAT_LOD").is_ok())
+        let lod = (gpu_cull.is_some() && cfg!(feature = "lod"))
             .then(|| build_lod_pipelines(&device, output_format_for_pipeline));
 
         Self {
