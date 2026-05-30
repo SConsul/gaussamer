@@ -14,6 +14,22 @@ workspace = true
 default = []
 wgsl = []
 
+# Opt-in renderer-path features. Each is off by default; the default build
+# uses the original CPU pdqsort path (zero runtime conditional cost — the
+# alternative branches are dead-code-eliminated). The dependency arrows
+# (e.g. `gpu-cull` implies `gpu-sort`) match the runtime requirements that
+# the env-var gating used to enforce manually.
+#
+# Suggested combinations:
+#   --features gpu-cull       : current best on native M3 (GPU sort + GPU cull).
+#   --features lod            : adds opt-in hierarchical LOD on top of gpu-cull.
+#   --features tile-raster    : 3DGS-style tile compositor (regression on M3,
+#                                kept for future hardware / experimentation).
+gpu-sort = []
+gpu-cull = ["gpu-sort"]
+tile-raster = ["gpu-cull"]
+lod = ["gpu-cull"]
+
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true

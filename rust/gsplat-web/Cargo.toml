@@ -13,6 +13,16 @@ workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# Passthrough to gsplat-render's renderer-path features. Built into the
+# wasm bundle at compile time, so the browser sees whichever paths the
+# build script enabled.
+[features]
+default = []
+gpu-sort = ["gsplat-render/gpu-sort", "gsplat-viewer/gpu-sort"]
+gpu-cull = ["gsplat-render/gpu-cull", "gsplat-viewer/gpu-cull"]
+tile-raster = ["gsplat-render/tile-raster", "gsplat-viewer/tile-raster"]
+lod = ["gsplat-render/lod", "gsplat-viewer/lod"]
+
 [dependencies]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -20,6 +30,10 @@ console_error_panic_hook.workspace = true
 glam.workspace = true
 gsplat-io.workspace = true
 gsplat-profiler.workspace = true
+# gsplat-render listed as a direct dep (in addition to its transitive
+# pull-in via gsplat-viewer) so that the `[features]` passthrough below
+# can target it — Cargo features can only forward to direct dependencies.
+gsplat-render.workspace = true
 gsplat-viewer.workspace = true
 js-sys.workspace = true
 # wasm-bindgen-rayon provides `init_thread_pool` — the host-side handshake

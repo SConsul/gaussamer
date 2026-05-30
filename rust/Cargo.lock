@@ -1136,6 +1136,7 @@ dependencies = [
  "glam",
  "gsplat-io",
  "gsplat-profiler",
+ "gsplat-render",
  "gsplat-viewer",
  "js-sys",
  "rayon",

@@ -10,6 +10,14 @@ version.workspace = true
 [lints]
 workspace = true
 
+# Passthrough to gsplat-render's renderer-path features.
+[features]
+default = []
+gpu-sort = ["gsplat-render/gpu-sort"]
+gpu-cull = ["gsplat-render/gpu-cull"]
+tile-raster = ["gsplat-render/tile-raster"]
+lod = ["gsplat-render/lod"]
+
 [lib]
 name = "gsplat_viewer"
 path = "src/lib.rs"

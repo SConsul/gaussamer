@@ -25,6 +25,32 @@ brew install binaryen            # optional: provides `wasm-opt`
 cd rust && cargo run -p gsplat-serve -r -- ../data/luigi.ply
 ```
 
+### Renderer-path feature flags
+
+The renderer paths (GPU sort, GPU cull, tile rasterizer, hierarchical
+LOD) are now Cargo features instead of runtime env vars. `web/build.sh`
+defaults to `--features gpu-cull` (the current best on M3 Metal).
+Override via the `GSPLAT_FEATURES` env var:
+
+```sh
+GSPLAT_FEATURES=""               ./web/build.sh   # CPU sort path
+GSPLAT_FEATURES="gpu-sort"       ./web/build.sh   # GPU sort, CPU cull
+GSPLAT_FEATURES="gpu-cull"       ./web/build.sh   # GPU sort + GPU cull (default)
+GSPLAT_FEATURES="gpu-cull lod"   ./web/build.sh   # +LOD (only wins on sh3 scenes)
+```
+
+Native builds use the same feature names directly:
+
+```sh
+cd rust && cargo run -p gsplat-bench --release --features gpu-cull -- <scenes>
+cd rust && cargo run -p gsplat-viewer --release --features gpu-cull -- <scene>
+```
+
+Numeric tuning knobs that can't be expressed as features stay as env
+vars: `GSPLAT_LOD_K` (cluster size, default 32), `GSPLAT_LOD_THRESH_PX`
+(screen-radius threshold below which a cluster collapses to its summary,
+default 8 px).
+
 Then open <http://localhost:8000/> — the server redirects you to
 `?scene=luigi.ply` automatically. The scene file is read directly from
 wherever you point it; nothing gets copied.
