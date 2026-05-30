@@ -509,8 +509,7 @@ async fn build_state(
     // bench-via-viewer-runtimes also get profile output. WebGPU base spec
     // doesn't include VERTEX_WRITABLE_STORAGE, so the request only succeeds
     // on native / Chrome with experimental features.
-    let want_features = wgpu::Features::VERTEX_WRITABLE_STORAGE | wgpu::Features::TIMESTAMP_QUERY;
-    let req_features = adapter.features() & want_features;
+    let req_features = adapter.features() & wgpu::Features::VERTEX_WRITABLE_STORAGE;
     boot_log("requesting device");
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {

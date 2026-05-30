@@ -10,7 +10,6 @@ pub use wgpu::Color;
 pub use crate::camera::{Bbox, Camera};
 
 mod camera;
-mod gpu_timer;
 #[cfg(not(target_arch = "wasm32"))]
 mod lod;
 // Two GPU radix sort backends:
@@ -57,10 +56,6 @@ pub struct Renderer {
     /// render time.
     #[cfg(not(target_arch = "wasm32"))]
     lod: Option<LodPipelines>,
-    /// `Some` when the device exposes `wgpu::Features::TIMESTAMP_QUERY`.
-    /// Wraps the splats render pass with begin/end timestamps and pushes
-    /// the resolved nanosecond delta to `vantage::record_gpu`.
-    gpu_timer: Option<gpu_timer::GpuTimer>,
     output_format: wgpu::TextureFormat,
     /// `Some` when the device has `VERTEX_WRITABLE_STORAGE`; required to write
     /// atomic counters from VS. Viewers running on browsers without that feature
@@ -524,10 +519,6 @@ impl Renderer {
         let lod = (gpu_cull.is_some() && cfg!(feature = "lod"))
             .then(|| build_lod_pipelines(&device, output_format_for_pipeline));
 
-        let gpu_timer = device
-            .features()
-            .contains(wgpu::Features::TIMESTAMP_QUERY)
-            .then(|| gpu_timer::GpuTimer::new(&device, &queue));
         Self {
             centers_pipeline,
             centers_uniform_layout,
@@ -539,7 +530,6 @@ impl Renderer {
             tile_raster,
             #[cfg(not(target_arch = "wasm32"))]
             lod,
-            gpu_timer,
             output_format,
             profile,
             queue,
@@ -715,10 +705,6 @@ impl Renderer {
     ) -> RenderTimings {
         use web_time::Instant;
         let total_start = Instant::now();
-        if let Some(timer) = self.gpu_timer.as_ref() {
-            timer.drain_previous(&self.device);
-        }
-        let use_gpu_timer = self.gpu_timer.as_ref().is_some_and(|t| t.ready());
         let positions: &[Vec3] = &resources.positions;
         let (width, height) = viewport;
 
@@ -1101,14 +1087,6 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
         } else {
-            let timestamp_writes = use_gpu_timer.then(|| {
-                let qs = &self.gpu_timer.as_ref().unwrap().query_set;
-                wgpu::RenderPassTimestampWrites {
-                    query_set: qs,
-                    beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: Some(1),
-                }
-            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("splats"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1121,7 +1099,7 @@ impl Renderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes,
+                timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1144,14 +1122,6 @@ impl Renderer {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let timestamp_writes = use_gpu_timer.then(|| {
-                let qs = &self.gpu_timer.as_ref().unwrap().query_set;
-                wgpu::RenderPassTimestampWrites {
-                    query_set: qs,
-                    beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: Some(1),
-                }
-            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("splats"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1164,7 +1134,7 @@ impl Renderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes,
+                timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1172,17 +1142,9 @@ impl Renderer {
             pass.set_bind_group(0, &resources.bind_group, &[]);
             pass.draw(0..6, 0..visible as u32);
         }
-        if use_gpu_timer {
-            let timer = self.gpu_timer.as_ref().unwrap();
-            encoder.resolve_query_set(&timer.query_set, 0..2, &timer.resolve_buf, 0);
-            encoder.copy_buffer_to_buffer(&timer.resolve_buf, 0, &timer.readback_buf, 0, 16);
-        }
         let encode_elapsed = encode_start.elapsed();
         let submit_start = Instant::now();
         self.queue.submit(std::iter::once(encoder.finish()));
-        if use_gpu_timer {
-            self.gpu_timer.as_ref().unwrap().submit_readback();
-        }
         let submit_elapsed = submit_start.elapsed();
         // With GPU cull, the CPU never learns the real visible count without
         // a readback (which would defeat the throughput win). Report the
@@ -1584,7 +1546,7 @@ pub fn create_default_device(
         force_fallback_adapter: false,
     }))
     .unwrap();
-    let want = wgpu::Features::VERTEX_WRITABLE_STORAGE | wgpu::Features::TIMESTAMP_QUERY;
+    let want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
     let features = adapter.features() & want;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: None,
