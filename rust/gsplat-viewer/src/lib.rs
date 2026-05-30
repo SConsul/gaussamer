@@ -211,8 +211,7 @@ fn emit_bench_results(bench: &BenchState) {
     let mut sort: Vec<f64> = bench.samples.iter().map(|s| s.sort_ms).collect();
     let mut encode: Vec<f64> = bench.samples.iter().map(|s| s.encode_ms).collect();
     let mut submit: Vec<f64> = bench.samples.iter().map(|s| s.submit_ms).collect();
-    let visible_avg =
-        bench.samples.iter().map(|s| s.visible as u64).sum::<u64>() / n as u64;
+    let visible_avg = bench.samples.iter().map(|s| s.visible as u64).sum::<u64>() / n as u64;
 
     let p50 = percentile(&mut total.clone(), 0.50);
     let p95 = percentile(&mut total.clone(), 0.95);
@@ -510,7 +509,8 @@ async fn build_state(
     // bench-via-viewer-runtimes also get profile output. WebGPU base spec
     // doesn't include VERTEX_WRITABLE_STORAGE, so the request only succeeds
     // on native / Chrome with experimental features.
-    let req_features = adapter.features() & wgpu::Features::VERTEX_WRITABLE_STORAGE;
+    let want_features = wgpu::Features::VERTEX_WRITABLE_STORAGE | wgpu::Features::TIMESTAMP_QUERY;
+    let req_features = adapter.features() & want_features;
     boot_log("requesting device");
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -892,7 +892,9 @@ fn redraw(state: &mut State) {
     // ramps to 1 as user zooms inside. Cheap per-frame state update on
     // the cached SplatsResources.
     state.foveated_strength = foveated_strength_for_zoom(state.orbit.radius, state.bbox_diag);
-    state.resources.set_foveated_strength(state.foveated_strength);
+    state
+        .resources
+        .set_foveated_strength(state.foveated_strength);
 
     let render_start = Instant::now();
     let timings = state
@@ -1111,7 +1113,11 @@ fn load_timings_block(ui: &mut egui::Ui, io: &IoTimings) {
         });
     };
     match io.scene_file_bytes {
-        Some(b) => row(ui, "scene_file_mb", format!("{:.2}", b as f64 / (1024.0 * 1024.0))),
+        Some(b) => row(
+            ui,
+            "scene_file_mb",
+            format!("{:.2}", b as f64 / (1024.0 * 1024.0)),
+        ),
         None => row(ui, "scene_file_mb", "—".into()),
     }
     match (io.fetch_ms, io.fetch_mb_per_s()) {

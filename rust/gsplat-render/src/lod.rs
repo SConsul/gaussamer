@@ -77,7 +77,10 @@ pub(crate) fn read_env_threshold_px() -> f32 {
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
         .inspect(|&t| {
-            assert!(t > 0.0 && t < 256.0, "GSPLAT_LOD_THRESH_PX out of range: {t}");
+            assert!(
+                t > 0.0 && t < 256.0,
+                "GSPLAT_LOD_THRESH_PX out of range: {t}"
+            );
         })
         .unwrap_or(DEFAULT_LOD_THRESH_PX)
 }

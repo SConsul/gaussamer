@@ -10,6 +10,7 @@ pub use wgpu::Color;
 pub use crate::camera::{Bbox, Camera};
 
 mod camera;
+mod gpu_timer;
 #[cfg(not(target_arch = "wasm32"))]
 mod lod;
 // Two GPU radix sort backends:
@@ -56,6 +57,10 @@ pub struct Renderer {
     /// render time.
     #[cfg(not(target_arch = "wasm32"))]
     lod: Option<LodPipelines>,
+    /// `Some` when the device exposes `wgpu::Features::TIMESTAMP_QUERY`.
+    /// Wraps the splats render pass with begin/end timestamps and pushes
+    /// the resolved nanosecond delta to `vantage::record_gpu`.
+    gpu_timer: Option<gpu_timer::GpuTimer>,
     output_format: wgpu::TextureFormat,
     /// `Some` when the device has `VERTEX_WRITABLE_STORAGE`; required to write
     /// atomic counters from VS. Viewers running on browsers without that feature
@@ -491,8 +496,8 @@ impl Renderer {
         // time so the alternative arm is dead-code-eliminated by the
         // optimizer — same shape as the old env-var gates, no runtime cost.
         #[cfg(not(target_arch = "wasm32"))]
-        let gpu_sorter = cfg!(feature = "gpu-sort")
-            .then(|| gsplat_gpu_sort::GpuRadixSort::new(&device));
+        let gpu_sorter =
+            cfg!(feature = "gpu-sort").then(|| gsplat_gpu_sort::GpuRadixSort::new(&device));
         #[cfg(target_arch = "wasm32")]
         let gpu_sorter: Option<vendored_wgpu_sort::GPURSSorter> = None;
         #[cfg(target_arch = "wasm32")]
@@ -504,8 +509,8 @@ impl Renderer {
         // still guard at runtime in case a future caller constructs a
         // sorter-less Renderer via a different path.
         #[cfg(not(target_arch = "wasm32"))]
-        let gpu_cull = (gpu_sorter.is_some() && cfg!(feature = "gpu-cull"))
-            .then(|| build_gpu_cull(&device));
+        let gpu_cull =
+            (gpu_sorter.is_some() && cfg!(feature = "gpu-cull")).then(|| build_gpu_cull(&device));
 
         // Tile-raster path. Composes on top of gpu-cull by consuming its
         // depth-sorted visible-splat list into a per-tile binning +
@@ -519,6 +524,10 @@ impl Renderer {
         let lod = (gpu_cull.is_some() && cfg!(feature = "lod"))
             .then(|| build_lod_pipelines(&device, output_format_for_pipeline));
 
+        let gpu_timer = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| gpu_timer::GpuTimer::new(&device, &queue));
         Self {
             centers_pipeline,
             centers_uniform_layout,
@@ -530,6 +539,7 @@ impl Renderer {
             tile_raster,
             #[cfg(not(target_arch = "wasm32"))]
             lod,
+            gpu_timer,
             output_format,
             profile,
             queue,
@@ -643,7 +653,11 @@ impl Renderer {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let lod_stuff = match (self.lod.as_ref(), gpu_sort_stuff.as_ref(), gpu_cull_stuff.as_ref()) {
+        let lod_stuff = match (
+            self.lod.as_ref(),
+            gpu_sort_stuff.as_ref(),
+            gpu_cull_stuff.as_ref(),
+        ) {
             (Some(lod), Some(sort_stuff), Some(cull_stuff)) => Some(build_lod_stuff(
                 &self.device,
                 lod,
@@ -701,6 +715,10 @@ impl Renderer {
     ) -> RenderTimings {
         use web_time::Instant;
         let total_start = Instant::now();
+        if let Some(timer) = self.gpu_timer.as_ref() {
+            timer.drain_previous(&self.device);
+        }
+        let use_gpu_timer = self.gpu_timer.as_ref().is_some_and(|t| t.ready());
         let positions: &[Vec3] = &resources.positions;
         let (width, height) = viewport;
 
@@ -1083,6 +1101,14 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
         } else {
+            let timestamp_writes = use_gpu_timer.then(|| {
+                let qs = &self.gpu_timer.as_ref().unwrap().query_set;
+                wgpu::RenderPassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                }
+            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("splats"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1095,7 +1121,7 @@ impl Renderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1118,6 +1144,14 @@ impl Renderer {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            let timestamp_writes = use_gpu_timer.then(|| {
+                let qs = &self.gpu_timer.as_ref().unwrap().query_set;
+                wgpu::RenderPassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                }
+            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("splats"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1130,7 +1164,7 @@ impl Renderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1138,9 +1172,17 @@ impl Renderer {
             pass.set_bind_group(0, &resources.bind_group, &[]);
             pass.draw(0..6, 0..visible as u32);
         }
+        if use_gpu_timer {
+            let timer = self.gpu_timer.as_ref().unwrap();
+            encoder.resolve_query_set(&timer.query_set, 0..2, &timer.resolve_buf, 0);
+            encoder.copy_buffer_to_buffer(&timer.resolve_buf, 0, &timer.readback_buf, 0, 16);
+        }
         let encode_elapsed = encode_start.elapsed();
         let submit_start = Instant::now();
         self.queue.submit(std::iter::once(encoder.finish()));
+        if use_gpu_timer {
+            self.gpu_timer.as_ref().unwrap().submit_readback();
+        }
         let submit_elapsed = submit_start.elapsed();
         // With GPU cull, the CPU never learns the real visible count without
         // a readback (which would defeat the throughput win). Report the
@@ -1542,7 +1584,7 @@ pub fn create_default_device(
         force_fallback_adapter: false,
     }))
     .unwrap();
-    let want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
+    let want = wgpu::Features::VERTEX_WRITABLE_STORAGE | wgpu::Features::TIMESTAMP_QUERY;
     let features = adapter.features() & want;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: None,
@@ -2302,8 +2344,8 @@ fn build_tile_raster_stuff(
     // tile_entry_count). It used to also sentinel the keys buffer
     // (entries_capacity slots) but the indirect sort+range_extract clamp to
     // `tile_entry_count`, so the sentinels are unread.
-    let num_tiles_max = (initial_viewport.0.div_ceil(TILE_SIZE))
-        * (initial_viewport.1.div_ceil(TILE_SIZE));
+    let num_tiles_max =
+        (initial_viewport.0.div_ceil(TILE_SIZE)) * (initial_viewport.1.div_ceil(TILE_SIZE));
     let init_workgroups = num_tiles_max.div_ceil(TILE_BLOCK);
     let tile_assign_workgroups = num_splats.div_ceil(TILE_BLOCK);
 
@@ -2615,14 +2657,10 @@ const _: fn() = || {
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_lod_pipelines(
-    device: &wgpu::Device,
-    output_format: wgpu::TextureFormat,
-) -> LodPipelines {
+fn build_lod_pipelines(device: &wgpu::Device, output_format: wgpu::TextureFormat) -> LodPipelines {
     let cluster_k = lod::read_env_k();
     let threshold_px = lod::read_env_threshold_px();
-    let cull_shader =
-        device.create_shader_module(wgpu::include_wgsl!("shaders/gpu_cull_lod.wgsl"));
+    let cull_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/gpu_cull_lod.wgsl"));
     let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -2646,16 +2684,16 @@ fn build_lod_pipelines(
     let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gpu_cull_lod.bind_group_layout"),
         entries: &[
-            uniform(0),       // camera
-            storage(1, true), // gaussians
-            storage(2, true), // cull_proxy
+            uniform(0),        // camera
+            storage(1, true),  // gaussians
+            storage(2, true),  // cull_proxy
             storage(3, false), // keys
             storage(4, false), // values
             storage(5, false), // indirect_args
-            uniform(6),       // params (LodParams)
+            uniform(6),        // params (LodParams)
             storage(7, false), // sort_uniforms
             storage(8, false), // sort_dispatch_args
-            storage(9, true), // summaries
+            storage(9, true),  // summaries
             storage(10, true), // member_table
         ],
     });
@@ -2681,8 +2719,7 @@ fn build_lod_pipelines(
     // Splats render pipeline (LOD variant). Same vertex/fragment shape as
     // the regular splats pipeline, but with one extra storage binding for
     // the summary super-splat buffer.
-    let splats_shader =
-        device.create_shader_module(wgpu::include_wgsl!("shaders/splats_lod.wgsl"));
+    let splats_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/splats_lod.wgsl"));
     let splats_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("splats_lod.bind_group_layout"),
         entries: &[
@@ -2881,13 +2918,34 @@ fn build_lod_stuff(
         label: Some("lod.cull_bind_group"),
         layout: &lod.cull_layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: ubo.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: gbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: cull_proxy_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: sort_stuff.keys_a.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: sort_stuff.values_a.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: indirect_args_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 6, resource: params_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubo.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: gbuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: cull_proxy_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: sort_stuff.keys_a.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: sort_stuff.values_a.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: indirect_args_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: params_buf.as_entire_binding(),
+            },
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: sort_stuff.uniforms_buffer().as_entire_binding(),
@@ -2896,23 +2954,41 @@ fn build_lod_stuff(
                 binding: 8,
                 resource: sort_dispatch_args_buf.as_entire_binding(),
             },
-            wgpu::BindGroupEntry { binding: 9, resource: summary_gbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 10, resource: member_table_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: summary_gbuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: member_table_buf.as_entire_binding(),
+            },
         ],
     });
     let splats_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("lod.splats_bind_group"),
         layout: &lod.splats_layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: ubo.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: gbuf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubo.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: gbuf.as_entire_binding(),
+            },
             // bind sort_buf at binding 2 — same as the regular splats pipeline.
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: sort_stuff.values_a.as_entire_binding(),
             },
-            wgpu::BindGroupEntry { binding: 3, resource: sh_rest_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: summary_gbuf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: sh_rest_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: summary_gbuf.as_entire_binding(),
+            },
         ],
     });
     LodStuff {
