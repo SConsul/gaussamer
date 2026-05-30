@@ -177,6 +177,12 @@ struct SceneResult {
     /// Median adaptive-foveated strength across the trajectory's timed
     /// frames. 0 when `--adaptive-foveated` is off (the default).
     fovea_p50: f64,
+    /// Per-phase `(p50_ms, p95_ms, sample_count)` for the four
+    /// [`Phase`]s of [`Trajectory::Flythrough`]. `None` for other
+    /// trajectories. Lets a regression alert pinpoint *which* part of
+    /// the flythrough slowed down (close-up rendering, transition,
+    /// far view, etc.).
+    per_phase_flythrough: Option<[(f64, f64, usize); 4]>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,11 +221,17 @@ fn bench_scene(
     let texture = renderer.make_output_texture(viewport.0, viewport.1);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let cameras_with_r = canned_trajectory(&bbox, warmup + timed, viewport, trajectory, init_scale);
+    // Warmup cameras and timed cameras come from separate sweeps of the
+    // trajectory so the warmup pass doesn't consume part of the timed
+    // window (otherwise e.g. Flythrough's `hold_close` quarter would
+    // shrink to a handful of frames). Warmup just hammers the first
+    // frame; timed spans t ∈ [0, 1) evenly across `timed` samples.
+    let warmup_cameras = canned_trajectory(&bbox, warmup.max(1), viewport, trajectory, init_scale);
+    let cameras_with_r = canned_trajectory(&bbox, timed, viewport, trajectory, init_scale);
 
     // Warm up the GPU pipeline + driver caches. RenderTimings isn't must_use,
     // so we just discard the return value.
-    for (c, r) in &cameras_with_r[..warmup] {
+    for (c, r) in &warmup_cameras[..warmup.min(warmup_cameras.len())] {
         if adaptive_foveated {
             resources.set_foveated_strength(adaptive_foveated_strength(*r, bbox_diag));
         }
@@ -239,7 +251,12 @@ fn bench_scene(
     let mut visible: Vec<u32> = Vec::with_capacity(timed);
     let mut radius_ratio: Vec<f64> = Vec::with_capacity(timed);
     let mut fovea: Vec<f64> = Vec::with_capacity(timed);
-    for (c, r) in &cameras_with_r[warmup..warmup + timed] {
+    // Per-phase frame_ms — only populated when the trajectory is
+    // `Flythrough`; other trajectories leave the buckets empty so the
+    // printer skips them. Indexed by `Phase::ALL`.
+    let mut per_phase_ms: [Vec<f64>; 4] = Default::default();
+    let total_frames = timed as f32;
+    for (i, (c, r)) in cameras_with_r.iter().enumerate() {
         if adaptive_foveated {
             let s = adaptive_foveated_strength(*r, bbox_diag);
             resources.set_foveated_strength(s);
@@ -265,7 +282,26 @@ fn bench_scene(
         submit_ms.push(sub);
         gpu_ms.push((frame - sort - enc - sub).max(0.0));
         visible.push(timings.visible_count);
+        if trajectory == Trajectory::Flythrough {
+            let t_norm = i as f32 / total_frames;
+            let idx = Phase::ALL
+                .iter()
+                .position(|p| *p == flythrough_phase(t_norm))
+                .unwrap();
+            per_phase_ms[idx].push(frame);
+        }
     }
+    let per_phase = if trajectory == Trajectory::Flythrough {
+        Some(per_phase_ms.map(|mut v| {
+            (
+                percentile(&mut v.clone(), 0.50),
+                percentile(&mut v, 0.95),
+                v.len(),
+            )
+        }))
+    } else {
+        None
+    };
 
     let psnr = compare_golden(renderer, scene, &cameras_with_r[0].0, viewport, goldens);
 
@@ -308,6 +344,7 @@ fn bench_scene(
         viewport,
         warmup,
         timed,
+        per_phase_flythrough: per_phase,
     })
 }
 
@@ -479,19 +516,61 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+/// One quarter of the [`Trajectory::Flythrough`] cycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    HoldClose,
+    FlyOut,
+    HoldFar,
+    FlyIn,
+}
+
+impl Phase {
+    const ALL: [Self; 4] = [Self::HoldClose, Self::FlyOut, Self::HoldFar, Self::FlyIn];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::HoldClose => "hold_close",
+            Self::FlyOut => "fly_out",
+            Self::HoldFar => "hold_far",
+            Self::FlyIn => "fly_in",
+        }
+    }
+}
+
+fn flythrough_phase(t: f32) -> Phase {
+    if t < 0.25 {
+        Phase::HoldClose
+    } else if t < 0.50 {
+        Phase::FlyOut
+    } else if t < 0.75 {
+        Phase::HoldFar
+    } else {
+        Phase::FlyIn
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 enum Trajectory {
     /// Constant-distance horizontal orbit (the historical bench camera).
-    /// `radius = 1.5 · bbox_diag`. Same camera that locks the goldens.
+    /// `radius = 1.5 · bbox_diag · init_scale`. Same camera that locks the
+    /// goldens.
     Orbit,
-    /// Static yaw; radius shrinks from 1.5 · diag down to 0.3 · diag over the
-    /// course of N frames. Exercises "zoom in to inspect" behavior and the
-    /// adaptive foveated path.
+    /// Static yaw; radius shrinks from 1.5 · diag down to 0.3 · diag over
+    /// the course of N frames. Exercises "zoom in to inspect" behavior and
+    /// the adaptive foveated path.
     ZoomIn,
     /// Yaw orbits AND radius shrinks. Combined trajectory closer to what a
     /// user actually does: walk around while leaning in. Roughly half the
     /// frames are at default zoom, half at zoomed-in levels.
     ZoomOrbit,
+    /// Four-phase flythrough that exercises both regimes a user actually
+    /// hits: hold close (`init_scale · 1.5 · diag`), fly out to the bbox-edge
+    /// view (`1.5 · diag`), hold far, fly back in. Yaw sweeps one full
+    /// revolution across the whole trajectory. Each phase gets one quarter
+    /// of the timed frames; per-phase p50/p95 are reported separately so
+    /// close-vs-far regressions don't average out.
+    Flythrough,
 }
 
 impl Trajectory {
@@ -517,6 +596,34 @@ impl Trajectory {
             Self::ZoomOrbit => {
                 let yaw = t * std::f32::consts::TAU;
                 let r = diag * (1.0 + 0.5 * (yaw).cos()) * init_scale;
+                (yaw, r)
+            }
+            // Four-phase flythrough. Yaw is linear across the whole [0, 1]
+            // window so each phase covers a 90° sector. Radius oscillates
+            // between the scene's authored close distance and the historical
+            // far distance:
+            //   phase 0  [0.00, 0.25) — hold close
+            //   phase 1  [0.25, 0.50) — fly out (smoothstep close → far)
+            //   phase 2  [0.50, 0.75) — hold far
+            //   phase 3  [0.75, 1.00) — fly in  (smoothstep far → close)
+            Self::Flythrough => {
+                let yaw = t * std::f32::consts::TAU;
+                let close = diag * 1.5 * init_scale;
+                let far = diag * 1.5;
+                let r = match flythrough_phase(t) {
+                    Phase::HoldClose => close,
+                    Phase::FlyOut => {
+                        let u = ((t - 0.25) / 0.25).clamp(0.0, 1.0);
+                        let s = u * u * (3.0 - 2.0 * u);
+                        close + (far - close) * s
+                    }
+                    Phase::HoldFar => far,
+                    Phase::FlyIn => {
+                        let u = ((t - 0.75) / 0.25).clamp(0.0, 1.0);
+                        let s = u * u * (3.0 - 2.0 * u);
+                        far + (close - far) * s
+                    }
+                };
                 (yaw, r)
             }
         };
@@ -657,6 +764,18 @@ fn print_scene(r: &SceneResult) {
         100.0 * c.bucket_sh2 as f64 / drawn_total,
         100.0 * c.bucket_sh3 as f64 / drawn_total,
     );
+    if let Some(per_phase) = r.per_phase_flythrough {
+        println!("flythrough_phases:");
+        for (i, (p50, p95, n)) in per_phase.iter().enumerate() {
+            println!(
+                "  {:>10}  p50 {:>7.3} ms  p95 {:>7.3} ms  n={}",
+                Phase::ALL[i].label(),
+                p50,
+                p95,
+                n,
+            );
+        }
+    }
     if !r.progressive.is_empty() {
         println!("progressive_load:");
         for p in &r.progressive {
