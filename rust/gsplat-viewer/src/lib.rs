@@ -207,7 +207,7 @@ fn emit_bench_results(bench: &BenchState) {
         boot_log("bench: no samples collected (timed = 0?)");
         return;
     }
-    let mut total: Vec<f64> = bench.samples.iter().map(|s| s.total_ms).collect();
+    let total: Vec<f64> = bench.samples.iter().map(|s| s.total_ms).collect();
     let mut sort: Vec<f64> = bench.samples.iter().map(|s| s.sort_ms).collect();
     let mut encode: Vec<f64> = bench.samples.iter().map(|s| s.encode_ms).collect();
     let mut submit: Vec<f64> = bench.samples.iter().map(|s| s.submit_ms).collect();
