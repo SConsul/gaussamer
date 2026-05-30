@@ -1047,6 +1047,8 @@ dependencies = [
  "memmap2",
  "ply-rs",
  "rayon",
+ "vantage",
+ "web-time",
 ]
 
 [[package]]
@@ -1128,6 +1130,7 @@ dependencies = [
  "gsplat-viewer",
  "js-sys",
  "rayon",
+ "vantage",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-rayon",

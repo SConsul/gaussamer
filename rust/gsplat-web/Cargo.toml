@@ -35,6 +35,7 @@ gsplat-io.workspace = true
 gsplat-render.workspace = true
 gsplat-viewer.workspace = true
 js-sys.workspace = true
+vantage = { workspace = true, features = ["web"] }
 # wasm-bindgen-rayon provides `init_thread_pool` — the host-side handshake
 # that spins up Web Workers backed by SharedArrayBuffer so the same `rayon`
 # we use natively can parallelize on wasm. Requires nightly Rust to rebuild

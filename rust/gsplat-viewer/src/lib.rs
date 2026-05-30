@@ -112,20 +112,16 @@ impl Orbit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProfilerTab {
     Camera,
-    Flame,
-    Io,
     Performance,
 }
 
 impl ProfilerTab {
     // Display order (intentionally NOT alphabetical).
-    const ORDER: [Self; 4] = [Self::Flame, Self::Performance, Self::Io, Self::Camera];
+    const ORDER: [Self; 2] = [Self::Performance, Self::Camera];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Camera => "Camera",
-            Self::Flame => "Flame",
-            Self::Io => "IO",
             Self::Performance => "Performance",
         }
     }
@@ -136,9 +132,6 @@ impl ProfilerTab {
         Self::ORDER[((i + delta).rem_euclid(n)) as usize]
     }
 }
-
-const MS_BUDGET: f64 = 33.333; // 30 FPS — anything above this is red.
-const MS_GOOD: f64 = 16.667; // 60 FPS — anything below this is green.
 
 /// Headless benchmark mode for the web viewer. Mirrors the native
 /// `gsplat-bench` Orbit trajectory: yaw sweeps a full 2π over the timed
@@ -269,16 +262,6 @@ fn foveated_strength_for_zoom(radius: f32, bbox_diag: f32) -> f32 {
     (zoom_in * 0.5).clamp(0.0, 1.0)
 }
 
-fn health_color(ms: f64) -> egui::Color32 {
-    if ms < MS_GOOD {
-        egui::Color32::from_rgb(46, 204, 113) // green
-    } else if ms < MS_BUDGET {
-        egui::Color32::from_rgb(241, 196, 15) // yellow
-    } else {
-        egui::Color32::from_rgb(231, 76, 60) // red
-    }
-}
-
 /// Per-frame workload signals — gsplat-app-specific metrics that go
 /// alongside vantage's automatic system row (frame_ms / memory_mb /
 /// io_*). The `frame_ms` field stays for the existing perf_tab; the
@@ -286,7 +269,6 @@ fn health_color(ms: f64) -> egui::Color32 {
 #[derive(Clone, Copy)]
 struct FrameRecord {
     encode_ms: f64,
-    frame_ms: f64,
     sh_degree: u8,
     sort_ms: f64,
     submit_ms: f64,
@@ -352,11 +334,9 @@ struct State {
     last_mouse: Option<(f64, f64)>,
     orbit: Orbit,
     paused: bool,
-    pinned_frame: Option<usize>,
     renderer: Renderer,
     resources: SplatsResources,
     selected_tab: ProfilerTab,
-    sort_stats: FrameStats,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
     window: Arc<Window>,
@@ -648,11 +628,9 @@ async fn build_state(
         last_mouse: None,
         orbit,
         paused: false,
-        pinned_frame: None,
         renderer,
         resources,
-        selected_tab: ProfilerTab::Flame,
-        sort_stats: FrameStats::new(),
+        selected_tab: ProfilerTab::Performance,
         surface,
         surface_config,
         window,
@@ -918,18 +896,16 @@ fn redraw(state: &mut State) {
     state.foveated_strength = foveated_strength_for_zoom(state.orbit.radius, state.bbox_diag);
     state.resources.set_foveated_strength(state.foveated_strength);
 
-    let sort_start = Instant::now();
+    let render_start = Instant::now();
     let timings = state
         .renderer
         .render_splats_to_view(&view, &state.resources, &camera, (w, h));
-    let render_total_ns = sort_start.elapsed().as_nanos() as u64;
-    state.sort_stats.record_ns(render_total_ns);
+    let render_total_ns = render_start.elapsed().as_nanos() as u64;
 
     if !state.paused {
         state.flame.tick();
         let record = FrameRecord {
             encode_ms: timings.encode_ns as f64 / 1e6,
-            frame_ms: (dt_ns.max(1)) as f64 / 1e6,
             sh_degree: state.gaussians.sh_degree.get(),
             sort_ms: timings.sort_ns as f64 / 1e6,
             submit_ms: timings.submit_ns as f64 / 1e6,
@@ -937,9 +913,6 @@ fn redraw(state: &mut State) {
         };
         if state.frame_history.len() >= FRAME_HISTORY_LEN {
             state.frame_history.pop_front();
-            if let Some(idx) = state.pinned_frame {
-                state.pinned_frame = idx.checked_sub(1);
-            }
         }
         state.frame_history.push_back(record);
     }
@@ -1101,39 +1074,56 @@ fn tabs_bar(ui: &mut egui::Ui, state: &mut State) {
 
 fn tab_content(ui: &mut egui::Ui, state: &mut State) {
     match state.selected_tab {
-        ProfilerTab::Flame => {
-            vantage::viz::show(ui, &mut state.flame, &state.frame_history, METRICS)
-        }
         ProfilerTab::Performance => perf_tab(ui, state),
-        ProfilerTab::Io => io_tab(ui, state),
         ProfilerTab::Camera => camera_tab(ui, state),
     }
 }
 
-fn io_tab(ui: &mut egui::Ui, state: &mut State) {
-    let io = &state.io_timings;
-    ui.label(egui::RichText::new("Scene load / startup IO").strong());
-    ui.add_space(4.0);
+fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
+    let fps = if state.frame_stats.count() > 0 {
+        1e9 / state.frame_stats.mean_ns().max(1.0)
+    } else {
+        0.0
+    };
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.heading(format!("{fps:.1} FPS"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("reset stats").clicked() {
+                    state.frame_stats.clear();
+                    state.frame_history.clear();
+                    state.flame.unpin();
+                }
+            });
+        });
+        vantage::viz::show(ui, &mut state.flame, &state.frame_history, METRICS);
+        ui.separator();
+        load_timings_block(ui, &state.io_timings);
+        ui.separator();
+        scene_block(ui, state);
+    });
+}
+
+fn load_timings_block(ui: &mut egui::Ui, io: &IoTimings) {
+    ui.label(egui::RichText::new("Load timings").strong());
     let row = |ui: &mut egui::Ui, k: &str, v: String| {
         ui.horizontal(|ui| {
             ui.label(format!("{k:<24}"));
             ui.label(egui::RichText::new(v).monospace());
         });
     };
-    if let Some(b) = io.scene_file_bytes {
-        row(ui, "scene_file_mb", format!("{:.2}", b as f64 / (1024.0 * 1024.0)));
-    } else {
-        row(ui, "scene_file_mb", "—".into());
+    match io.scene_file_bytes {
+        Some(b) => row(ui, "scene_file_mb", format!("{:.2}", b as f64 / (1024.0 * 1024.0))),
+        None => row(ui, "scene_file_mb", "—".into()),
     }
     match (io.fetch_ms, io.fetch_mb_per_s()) {
         (Some(ms), Some(mbps)) => row(ui, "fetch_ms", format!("{ms:.1} ({mbps:.1} MB/s)")),
         (Some(ms), None) => row(ui, "fetch_ms", format!("{ms:.1}")),
         (None, _) => row(ui, "fetch_ms", "— (native, no fetch)".into()),
     }
-    if let Some(ms) = io.parse_ms {
-        row(ui, "parse_ms", format!("{ms:.1}"));
-    } else {
-        row(ui, "parse_ms", "—".into());
+    match io.parse_ms {
+        Some(ms) => row(ui, "parse_ms", format!("{ms:.1}")),
+        None => row(ui, "parse_ms", "—".into()),
     }
     if let Some(ms) = io.renderer_init_ms {
         row(ui, "renderer_init_ms", format!("{ms:.1}"));
@@ -1144,193 +1134,23 @@ fn io_tab(ui: &mut egui::Ui, state: &mut State) {
     if let Some(ms) = io.time_to_first_frame_ms {
         row(ui, "time_to_first_frame_ms", format!("{ms:.1}"));
     }
-    ui.add_space(8.0);
-    ui.label(
-        egui::RichText::new(
-            "fetch / parse are populated only on the web build (gsplat-web); native is launched with already-parsed scenes by gsplat-serve.",
-        )
-        .small()
-        .color(egui::Color32::GRAY),
-    );
 }
 
-fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
-    let fps = if state.frame_stats.count() > 0 {
-        1e9 / state.frame_stats.mean_ns().max(1.0)
-    } else {
-        0.0
-    };
-
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.heading(format!("{fps:.1} FPS"));
-            ui.add_space(12.0);
-            ui.label(egui::RichText::new("● 60+").color(health_color(0.0)));
-            ui.label(egui::RichText::new("● 30–60").color(health_color(20.0)));
-            ui.label(egui::RichText::new("● <30").color(health_color(40.0)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("reset stats").clicked() {
-                    state.frame_stats.clear();
-                    state.sort_stats.clear();
-                    state.frame_history.clear();
-                    state.pinned_frame = None;
-                }
-                let pause_label = if state.paused { "▶ resume (P)" } else { "⏸ pause (P)" };
-                if ui.button(pause_label).clicked() {
-                    state.paused = !state.paused;
-                }
-            });
-        });
-        ui.add_space(2.0);
-
-        // Per-frame health bars. Click any bar to pin it for inspection.
-        ui.label(egui::RichText::new("Frame timeline · click a bar to inspect").strong());
-        frame_bars(ui, state);
-
-        if let Some(idx) = state.pinned_frame
-            && let Some(rec) = state.frame_history.get(idx)
-        {
-            let from_end = state.frame_history.len().saturating_sub(idx + 1);
-            ui.colored_label(
-                health_color(rec.frame_ms),
-                format!(
-                    "frame -{from_end:3}  total {:6.2} ms   sort {:5.2} ms   encode {:5.2} ms   submit {:5.2} ms",
-                    rec.frame_ms, rec.sort_ms, rec.encode_ms, rec.submit_ms,
-                ),
-            );
-        } else if let Some(rec) = state.frame_history.back() {
-            ui.label(format!(
-                "latest:      total {:6.2} ms   sort {:5.2} ms   encode {:5.2} ms   submit {:5.2} ms",
-                rec.frame_ms, rec.sort_ms, rec.encode_ms, rec.submit_ms,
-            ));
-        }
-        ui.separator();
-
-        // Tracks: main thread vs sort workers.
-        ui.label(egui::RichText::new("Thread tracks (last frame)").strong());
-        let latest = state.frame_history.back().copied();
-        let (sort_ms, main_ms) = match latest {
-            Some(r) => (r.sort_ms, r.encode_ms + r.submit_ms),
-            None => (0.0, 0.0),
-        };
-        track_row(ui, "main (encode+submit)", main_ms);
-        track_row(ui, "rayon workers (sort)", sort_ms);
-        ui.add_space(4.0);
-
-        ui.label(egui::RichText::new("Memory").strong());
-        if let Some(rss) = vantage::current_memory_bytes() {
-            ui.label(format!("process RSS:    {:7.1} MB", rss as f64 / 1e6));
-        }
-        let gauss_bytes = state.gaussians.count() as f64 * 64.0;
-        let sh_rest_bytes = state.gaussians.count() as f64 * 180.0;
-        ui.label(format!(
-            "gaussians:      {:7.1} MB  ({} × 64 B)",
-            gauss_bytes / 1e6,
-            state.gaussians.count(),
-        ));
-        ui.label(format!(
-            "sh_rest buffer: {:7.1} MB  ({} × 45 × 4)",
-            sh_rest_bytes / 1e6,
-            state.gaussians.count(),
-        ));
-        ui.label(format!(
-            "approx GPU res: {:7.1} MB",
-            (gauss_bytes + sh_rest_bytes) / 1e6,
-        ));
-        ui.add_space(4.0);
-
-        ui.label(egui::RichText::new("Scene").strong());
-        ui.label(format!(
-            "splats: {:.2}M   sh degree: {}   viewport: {} × {}",
-            state.gaussians.count() as f64 / 1e6,
-            state.gaussians.sh_degree.get(),
-            state.surface_config.width,
-            state.surface_config.height,
-        ));
-    });
-}
-
-fn frame_bars(ui: &mut egui::Ui, state: &mut State) {
-    let desired = egui::vec2(ui.available_width().min(800.0), 90.0);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(18));
-
-    let n = state.frame_history.len();
-    if n == 0 {
-        return;
-    }
-    let slot_w = rect.width() / FRAME_HISTORY_LEN as f32;
-    let bar_w = (slot_w - 1.0).max(1.0);
-    let y_max = MS_BUDGET as f32 * 1.5;
-
-    // 60 FPS guideline.
-    let y_60 = rect.bottom() - rect.height() * (MS_GOOD as f32 / y_max);
-    painter.line_segment(
-        [
-            egui::pos2(rect.left(), y_60),
-            egui::pos2(rect.right(), y_60),
-        ],
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(46, 204, 113)),
-    );
-    let y_30 = rect.bottom() - rect.height() * (MS_BUDGET as f32 / y_max);
-    painter.line_segment(
-        [
-            egui::pos2(rect.left(), y_30),
-            egui::pos2(rect.right(), y_30),
-        ],
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(231, 76, 60)),
-    );
-
-    let base_x = rect.right() - (n as f32) * slot_w;
-    for (i, rec) in state.frame_history.iter().enumerate() {
-        let x = base_x + (i as f32) * slot_w;
-        let h = (rec.frame_ms as f32 / y_max).clamp(0.02, 1.0) * rect.height();
-        let bar = egui::Rect::from_min_max(
-            egui::pos2(x, rect.bottom() - h),
-            egui::pos2(x + bar_w, rect.bottom()),
-        );
-        painter.rect_filled(bar, 0.0, health_color(rec.frame_ms));
-    }
-
-    if let Some(idx) = state.pinned_frame
-        && idx < n
-    {
-        let x = base_x + (idx as f32) * slot_w + bar_w * 0.5;
-        painter.line_segment(
-            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            egui::Stroke::new(1.5, egui::Color32::WHITE),
-        );
-    }
-
-    if let Some(pos) = response.hover_pos() {
-        let rel = (pos.x - base_x) / slot_w;
-        if rel >= 0.0 && (rel as usize) < n {
-            let idx = rel as usize;
-            let x = base_x + (idx as f32) * slot_w + bar_w * 0.5;
-            painter.line_segment(
-                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                egui::Stroke::new(1.0, egui::Color32::from_gray(200)),
-            );
-            if response.clicked() {
-                state.pinned_frame = Some(idx);
-                state.paused = true;
-            }
-        }
-    }
-}
-
-fn track_row(ui: &mut egui::Ui, label: &str, ms: f64) {
-    ui.horizontal(|ui| {
-        ui.set_min_width(180.0);
-        ui.label(label);
-        let progress = (ms / MS_BUDGET).clamp(0.0, 1.0) as f32;
-        ui.add_sized(
-            [220.0, 14.0],
-            egui::ProgressBar::new(progress).fill(egui::Color32::from_rgb(100, 149, 237)),
-        );
-        ui.label(format!("{ms:6.3} ms"));
-    });
+fn scene_block(ui: &mut egui::Ui, state: &State) {
+    let n = state.gaussians.count();
+    let gauss_mb = n as f64 * 64.0 / 1e6;
+    let sh_rest_mb = n as f64 * 180.0 / 1e6;
+    ui.label(egui::RichText::new("Scene").strong());
+    ui.label(format!(
+        "{:.2}M splats · SH {} · {}×{} · gauss {:.1} MB · sh_rest {:.1} MB · GPU ≈ {:.1} MB",
+        n as f64 / 1e6,
+        state.gaussians.sh_degree.get(),
+        state.surface_config.width,
+        state.surface_config.height,
+        gauss_mb,
+        sh_rest_mb,
+        gauss_mb + sh_rest_mb,
+    ));
 }
 
 fn camera_tab(ui: &mut egui::Ui, state: &State) {
