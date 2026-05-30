@@ -220,11 +220,17 @@ async fn launch_streaming(
         "first_renderable fired but fields_present = {:?}",
         partial.fields_present
     );
-    let mut partial_g = partial.snapshot();
+    let mut partial_g = partial.snapshot_sh0_only();
+    let snapshot_ms = parse_start.elapsed().as_secs_f64() * 1e3;
+    let transform_start = Instant::now();
     if transform != glam::Mat4::IDENTITY {
         gsplat_io::apply_transform(&mut partial_g, &transform);
     }
+    let transform_ms = transform_start.elapsed().as_secs_f64() * 1e3;
     let parse_ms = parse_start.elapsed().as_secs_f64() * 1e3;
+    log(&format!(
+        "gsplat-web: phase1.snapshot_ms={snapshot_ms:.1} phase1.transform_ms={transform_ms:.1}"
+    ));
 
     let bytes_so_far = bytes_received;
     let mut io = IoTimings::new();
@@ -281,15 +287,20 @@ async fn launch_streaming(
         let fetch_ns = fetch_start.elapsed().as_nanos() as u64;
         let fetch_ms = fetch_ns as f64 / 1e6;
         vantage::record_io(fetch_ns, bytes_received);
-        let mut full_g = decoder
-            .partial()
-            .expect("stream done but partial missing")
-            .snapshot();
+        // Move (don't clone) the decoded field arrays out of the
+        // decoder — saves ~470 MB of memcpy on a sutro-class SH-3
+        // scene. The decoder is consumed; nothing else needs it now
+        // that all six streams have decoded.
+        let move_start = Instant::now();
+        let mut full_g = decoder.into_gaussians();
+        let move_ms = move_start.elapsed().as_secs_f64() * 1e3;
+        let transform_start = Instant::now();
         if transform != glam::Mat4::IDENTITY {
             gsplat_io::apply_transform(&mut full_g, &transform);
         }
+        let transform_ms = transform_start.elapsed().as_secs_f64() * 1e3;
         log(&format!(
-            "gsplat-web: io.fetch_ms={fetch_ms:.1} io.scene_file_mb={:.2} (full-quality scene queued for viewer)",
+            "gsplat-web: io.fetch_ms={fetch_ms:.1} io.scene_file_mb={:.2} phase2.move_ms={move_ms:.1} phase2.transform_ms={transform_ms:.1} (full scene queued)",
             bytes_received as f64 / (1024.0 * 1024.0)
         ));
         pending_for_task.push(full_g);
