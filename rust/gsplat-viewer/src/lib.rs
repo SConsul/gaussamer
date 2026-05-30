@@ -112,17 +112,19 @@ impl Orbit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProfilerTab {
     Camera,
+    Flame,
     Io,
     Performance,
 }
 
 impl ProfilerTab {
     // Display order (intentionally NOT alphabetical).
-    const ORDER: [Self; 3] = [Self::Performance, Self::Io, Self::Camera];
+    const ORDER: [Self; 4] = [Self::Flame, Self::Performance, Self::Io, Self::Camera];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Camera => "Camera",
+            Self::Flame => "Flame",
             Self::Io => "IO",
             Self::Performance => "Performance",
         }
@@ -277,15 +279,45 @@ fn health_color(ms: f64) -> egui::Color32 {
     }
 }
 
+/// Per-frame workload signals — gsplat-app-specific metrics that go
+/// alongside vantage's automatic system row (frame_ms / memory_mb /
+/// io_*). The `frame_ms` field stays for the existing perf_tab; the
+/// Flame tab reads frame timing from vantage instead.
 #[derive(Clone, Copy)]
 struct FrameRecord {
     encode_ms: f64,
     frame_ms: f64,
+    sh_degree: u8,
     sort_ms: f64,
     submit_ms: f64,
+    visible: u32,
 }
 
 const FRAME_HISTORY_LEN: usize = 256;
+
+const METRICS: &[vantage::viz::Metric<FrameRecord>] = &[
+    vantage::viz::Metric::new("sort_ms", sort_ms_of, "ms"),
+    vantage::viz::Metric::new("encode_ms", encode_ms_of, "ms"),
+    vantage::viz::Metric::new("submit_ms", submit_ms_of, "ms"),
+    vantage::viz::Metric::new("visible", visible_of, "splats").as_integer(),
+    vantage::viz::Metric::new("sh_degree", sh_degree_of, "").as_integer(),
+];
+
+const fn sort_ms_of(r: &FrameRecord) -> f64 {
+    r.sort_ms
+}
+const fn encode_ms_of(r: &FrameRecord) -> f64 {
+    r.encode_ms
+}
+const fn submit_ms_of(r: &FrameRecord) -> f64 {
+    r.submit_ms
+}
+const fn visible_of(r: &FrameRecord) -> f64 {
+    r.visible as f64
+}
+const fn sh_degree_of(r: &FrameRecord) -> f64 {
+    r.sh_degree as f64
+}
 
 struct State {
     /// Robust-bbox diagonal captured at scene load; reference for the
@@ -309,6 +341,7 @@ struct State {
     /// Headless bench driver. `Some` from scene-load until the timed
     /// frames finish + we emit the `bench.*` console log; then `None`.
     bench: Option<BenchState>,
+    flame: vantage::viz::PanelState,
     /// Initial orbit at scene load — restored on double-click.
     initial_orbit: Orbit,
     last_anim_at: Instant,
@@ -592,6 +625,7 @@ async fn build_state(
     );
 
     let now = Instant::now();
+    vantage::enable();
     State {
         bbox_diag,
         drag: false,
@@ -600,6 +634,7 @@ async fn build_state(
         egui_state,
         expanded: false,
         expansion_t: 0.0,
+        flame: vantage::viz::PanelState::new(vantage::viz::PanelConfig::FRAME_MS),
         foveated_strength: 0.0,
         frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
         frame_stats: FrameStats::new(),
@@ -616,7 +651,7 @@ async fn build_state(
         pinned_frame: None,
         renderer,
         resources,
-        selected_tab: ProfilerTab::Performance,
+        selected_tab: ProfilerTab::Flame,
         sort_stats: FrameStats::new(),
         surface,
         surface_config,
@@ -891,11 +926,14 @@ fn redraw(state: &mut State) {
     state.sort_stats.record_ns(render_total_ns);
 
     if !state.paused {
+        state.flame.tick();
         let record = FrameRecord {
             encode_ms: timings.encode_ns as f64 / 1e6,
             frame_ms: (dt_ns.max(1)) as f64 / 1e6,
+            sh_degree: state.gaussians.sh_degree.get(),
             sort_ms: timings.sort_ns as f64 / 1e6,
             submit_ms: timings.submit_ns as f64 / 1e6,
+            visible: timings.visible_count,
         };
         if state.frame_history.len() >= FRAME_HISTORY_LEN {
             state.frame_history.pop_front();
@@ -1063,6 +1101,9 @@ fn tabs_bar(ui: &mut egui::Ui, state: &mut State) {
 
 fn tab_content(ui: &mut egui::Ui, state: &mut State) {
     match state.selected_tab {
+        ProfilerTab::Flame => {
+            vantage::viz::show(ui, &mut state.flame, &state.frame_history, METRICS)
+        }
         ProfilerTab::Performance => perf_tab(ui, state),
         ProfilerTab::Io => io_tab(ui, state),
         ProfilerTab::Camera => camera_tab(ui, state),

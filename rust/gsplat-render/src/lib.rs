@@ -542,6 +542,7 @@ impl Renderer {
     /// `positions` is cloned into [`SplatsResources`] so the caller can drop
     /// the rest of [`Gaussians`] right after — sh_rest / rotation / scale /
     /// opacity / sh_dc don't need to stay resident.
+    #[vantage::profile]
     pub fn build_splats_resources(&self, gaussians: &Gaussians) -> SplatsResources {
         let count = gaussians.count();
         let (gpu_data, cpu_cull_proxy) = build_per_splat_arrays(gaussians);
@@ -690,6 +691,7 @@ impl Renderer {
         self.render_splats_to_view_inner(view, resources, camera, viewport)
     }
 
+    #[vantage::profile]
     fn render_splats_to_view_inner(
         &self,
         view: &wgpu::TextureView,
