@@ -14,6 +14,7 @@ fn main() {
         IoTimings::default(),
         None,
         init_scale,
+        None,
     );
 }
 
