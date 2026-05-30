@@ -49,6 +49,12 @@ struct Cli {
     /// historical `orbit` run keeps matching the locked goldens.
     #[arg(long, default_value_t = false)]
     adaptive_foveated: bool,
+
+    /// Flip the camera up-vector. NeRF/OpenCV-convention captures (sutro_tower,
+    /// garden) have world +Y pointing down; without this flag the bench
+    /// renders the underside. Author-side scenes like luigi keep this off.
+    #[arg(long, default_value_t = false)]
+    flip_up: bool,
 }
 
 fn main() {
@@ -74,7 +80,7 @@ fn main() {
     if let Some(out_dir) = cli.lock_goldens.as_ref() {
         std::fs::create_dir_all(out_dir).unwrap();
         for scene in &scenes {
-            lock_golden(&renderer, scene, (vw, vh), out_dir);
+            lock_golden(&renderer, scene, (vw, vh), out_dir, cli.flip_up);
         }
         return;
     }
@@ -93,6 +99,7 @@ fn main() {
             &goldens,
             cli.trajectory,
             cli.adaptive_foveated,
+            cli.flip_up,
         ) {
             Some(r) => {
                 print_scene(&r);
@@ -189,6 +196,7 @@ fn bench_scene(
     goldens: &Path,
     trajectory: Trajectory,
     adaptive_foveated: bool,
+    flip_up: bool,
 ) -> Option<SceneResult> {
     let file_bytes = std::fs::metadata(scene).map(|m| m.len()).unwrap_or(0);
     let mem_before = memory_stats::memory_stats().map(|s| s.physical_mem).unwrap_or(0);
@@ -214,7 +222,7 @@ fn bench_scene(
     let texture = renderer.make_output_texture(viewport.0, viewport.1);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let cameras_with_r = canned_trajectory(&bbox, warmup + timed, viewport, trajectory);
+    let cameras_with_r = canned_trajectory(&bbox, warmup + timed, viewport, trajectory, flip_up);
 
     // Warm up the GPU pipeline + driver caches. RenderTimings isn't must_use,
     // so we just discard the return value.
@@ -310,10 +318,10 @@ fn bench_scene(
     })
 }
 
-fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir: &Path) {
+fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir: &Path, flip_up: bool) {
     let (gaussians, transform) = read_scene_with_transform(scene);
     let bbox = Bbox::from_positions_robust(&gaussians.positions);
-    let camera = canned_orbit(&bbox, 1, viewport).pop().unwrap();
+    let camera = canned_orbit(&bbox, 1, viewport, flip_up).pop().unwrap();
     let pixels = renderer.render_splats(
         &gaussians,
         transform.inverse(),
@@ -493,7 +501,7 @@ enum Trajectory {
 }
 
 impl Trajectory {
-    fn camera_at(self, bbox: &Bbox, t: f32, viewport: (u32, u32)) -> (Camera, f32) {
+    fn camera_at(self, bbox: &Bbox, t: f32, viewport: (u32, u32), flip_up: bool) -> (Camera, f32) {
         // `t` in [0, 1) is the trajectory parameter. Returns the camera and
         // the orbit `radius` so a caller can compute adaptive foveated.
         let aspect = viewport.0 as f32 / viewport.1 as f32;
@@ -522,7 +530,10 @@ impl Trajectory {
         );
         let eye = target + dir * radius;
         let side = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
-        let up = dir.cross(side);
+        let mut up = dir.cross(side);
+        if flip_up {
+            up = -up;
+        }
         (
             Camera::look_at(eye, target, up, fov_y, aspect, near, far),
             radius,
@@ -535,19 +546,20 @@ fn canned_trajectory(
     n: usize,
     viewport: (u32, u32),
     kind: Trajectory,
+    flip_up: bool,
 ) -> Vec<(Camera, f32)> {
     (0..n)
         .map(|i| {
             let t = (i as f32) / (n.max(1) as f32);
-            kind.camera_at(bbox, t, viewport)
+            kind.camera_at(bbox, t, viewport, flip_up)
         })
         .collect()
 }
 
 /// Backward-compat helper for the lock_golden + compare_golden paths, which
 /// only ever use a single frame from the orbit trajectory.
-fn canned_orbit(bbox: &Bbox, n: usize, viewport: (u32, u32)) -> Vec<Camera> {
-    canned_trajectory(bbox, n, viewport, Trajectory::Orbit)
+fn canned_orbit(bbox: &Bbox, n: usize, viewport: (u32, u32), flip_up: bool) -> Vec<Camera> {
+    canned_trajectory(bbox, n, viewport, Trajectory::Orbit, flip_up)
         .into_iter()
         .map(|(c, _r)| c)
         .collect()
