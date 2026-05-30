@@ -91,15 +91,28 @@ pub async fn start() -> Result<(), JsValue> {
     ));
 
     let scene_url = scene_url_from_query(&win).unwrap_or_else(|| "scene.ply".to_string());
-    log(&format!("gsplat-web: fetching {scene_url}"));
     let start = Instant::now();
 
-    // Fetch the file. For `.spz` (NGSP v4) we *stream-decode* — feed
-    // chunks into [`StreamingDecoder`] as they arrive, emit per-stream
-    // timing logs so the load-time profile shows when each ZSTD
-    // payload completed. For other formats (`.ply`, `.splat`, `.gspz`
-    // — all of which need the whole file before they decode) we fall
-    // back to a single `array_buffer()` read.
+    // Fetch the sidecar first — it's a few hundred bytes, and the
+    // transform + `init_scale` it carries are needed before we can
+    // launch the viewer.
+    let sidecar_url = format!("{scene_url}.transform.txt");
+    let (transform, init_scale) = match fetch_sidecar(&win, &sidecar_url).await {
+        Some(pose) => {
+            log(&format!(
+                "gsplat-web: io.sidecar={sidecar_url} transform={}, init_scale={:?}",
+                if pose.transform == glam::Mat4::IDENTITY { "identity" } else { "non-identity" },
+                pose.init_scale,
+            ));
+            (pose.transform, pose.init_scale.unwrap_or(1.0))
+        }
+        None => {
+            log(&format!("gsplat-web: io.sidecar={sidecar_url} (missing or unparseable)"));
+            (glam::Mat4::IDENTITY, 1.0)
+        }
+    };
+
+    log(&format!("gsplat-web: fetching {scene_url}"));
     let fetch_start = Instant::now();
     let resp_value = JsFuture::from(win.fetch_with_str(&scene_url)).await?;
     let resp: Response = resp_value.dyn_into()?;
@@ -115,59 +128,218 @@ pub async fn start() -> Result<(), JsValue> {
         .map(|(_, e)| e.eq_ignore_ascii_case("spz"))
         .unwrap_or(false);
 
-    let (mut gaussians, bytes_len, fetch_ms, parse_ms) = if streaming {
-        let (g, len, fetch_ms, parse_ms) = stream_decode_ngsp(&resp, fetch_start).await?;
-        (g, len, fetch_ms, parse_ms)
+    let bench = bench_from_query(&win);
+    if let Some(spec) = bench {
+        log(&format!(
+            "gsplat-web: bench.requested warmup={} timed={}",
+            spec.warmup, spec.timed
+        ));
+    }
+
+    if streaming {
+        launch_streaming(resp, transform, init_scale, bench, fetch_start, start).await?;
     } else {
-        let array_buffer = JsFuture::from(resp.array_buffer()?).await?;
-        let bytes = Uint8Array::new(&array_buffer).to_vec();
+        launch_eager(&resp, &scene_url, transform, init_scale, bench, fetch_start, start).await?;
+    }
+    Ok(())
+}
+
+/// Stream an NGSP v4 `.spz` end-to-end:
+///
+/// 1. Drain network chunks into [`StreamingDecoder`] until the
+///    `StreamReady` event for stream 4 (rotations) fires. At that
+///    point positions+alphas+colors+scales+rotations have all
+///    decoded — enough to render the scene at SH-0 quality.
+/// 2. Snapshot the partial scene, apply the sidecar transform, and
+///    launch the viewer with the partial `Gaussians` + a
+///    [`SceneUpdate`] producer the viewer will drain each frame.
+/// 3. Spawn a continuation that keeps reading the same reader,
+///    feeding the same decoder until the SH-rest stream lands. On
+///    `Done`, snapshot the full scene, apply the transform, and
+///    push it through the update channel — the viewer's next
+///    `redraw` rebuilds its GPU resources and the user sees the
+///    view-dependent shading pop in.
+///
+/// On a 50 Mbit/s home link to sutro the first-renderable moment
+/// fires ~3.5 s ahead of the full download (~7.6 s); the SH-rest
+/// swap lands at the original full-download moment. The user sees
+/// the scene long before the bytes finish arriving.
+async fn launch_streaming(
+    resp: Response,
+    transform: glam::Mat4,
+    init_scale: f32,
+    bench: Option<gsplat_viewer::BenchSpec>,
+    fetch_start: Instant,
+    start: Instant,
+) -> Result<(), JsValue> {
+    let body = resp
+        .body()
+        .ok_or_else(|| JsValue::from_str("response has no body"))?;
+    let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into()?;
+
+    let mut decoder = StreamingDecoder::new();
+    let mut bytes_received: u64 = 0;
+    let mut first_renderable_ms: Option<f64> = None;
+
+    // Phase 1: drain until SH-0 fields are all in.
+    while first_renderable_ms.is_none() {
+        let result = JsFuture::from(reader.read()).await?;
+        let result_obj = js_sys::Object::from(result);
+        let done = js_sys::Reflect::get(&result_obj, &"done".into())?
+            .as_bool()
+            .unwrap_or(false);
+        if done {
+            return Err(JsValue::from_str(
+                "stream ended before first-renderable threshold",
+            ));
+        }
+        let value = js_sys::Reflect::get(&result_obj, &"value".into())?;
+        let chunk = Uint8Array::new(&value).to_vec();
+        bytes_received += chunk.len() as u64;
+        for ev in decoder.extend(&chunk) {
+            log_event(ev, fetch_start);
+            if let DecodeEvent::StreamReady {
+                renderable_now: true,
+                ..
+            } = ev
+            {
+                first_renderable_ms = Some(fetch_start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
+
+    // Snapshot the SH-0 partial. Clone of the per-splat vectors —
+    // ~25 MB for sutro — paid once, well-amortised against the
+    // download time the streaming pipeline saved.
+    let parse_start = Instant::now();
+    let partial = decoder
+        .partial()
+        .expect("first_renderable but no partial state");
+    assert!(
+        partial.fields_present.contains(FieldMask::SH0),
+        "first_renderable fired but fields_present = {:?}",
+        partial.fields_present
+    );
+    let mut partial_g = partial.snapshot();
+    if transform != glam::Mat4::IDENTITY {
+        gsplat_io::apply_transform(&mut partial_g, &transform);
+    }
+    let parse_ms = parse_start.elapsed().as_secs_f64() * 1e3;
+
+    let bytes_so_far = bytes_received;
+    let mut io = IoTimings::new();
+    io.scene_file_bytes = Some(bytes_so_far);
+    io.fetch_ms = first_renderable_ms;
+    io.parse_ms = Some(parse_ms);
+    log(&format!(
+        "gsplat-web: io.first_renderable_ms={:.1} bytes_so_far={bytes_so_far} pre_viewer_ms={:.1}",
+        first_renderable_ms.unwrap_or(0.0),
+        start.elapsed().as_secs_f64() * 1e3,
+    ));
+    log(&format!(
+        "gsplat-web: parsed {} gaussians (SH-0 partial), sh_degree={}",
+        partial_g.count(),
+        partial_g.sh_degree.get(),
+    ));
+
+    // Hand off the producer-side of the channel to the spawned task;
+    // the viewer keeps the consumer-side and drains it per frame.
+    let pending = gsplat_viewer::SceneUpdate::new();
+    let pending_for_task = pending.clone();
+
+    // Phase 2: keep reading until the SH-rest stream lands, then push
+    // the full scene through to the viewer.
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut bytes_received = bytes_so_far;
+        while !decoder.is_done() {
+            let result = match JsFuture::from(reader.read()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    log(&format!("gsplat-web: stream tail read error: {e:?}"));
+                    return;
+                }
+            };
+            let result_obj = js_sys::Object::from(result);
+            let done = js_sys::Reflect::get(&result_obj, &"done".into())
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if done {
+                log("gsplat-web: stream ended before all 6 NGSP streams decoded");
+                return;
+            }
+            let value = match js_sys::Reflect::get(&result_obj, &"value".into()) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let chunk = Uint8Array::new(&value).to_vec();
+            bytes_received += chunk.len() as u64;
+            for ev in decoder.extend(&chunk) {
+                log_event(ev, fetch_start);
+            }
+        }
         let fetch_ns = fetch_start.elapsed().as_nanos() as u64;
         let fetch_ms = fetch_ns as f64 / 1e6;
-        vantage::record_io(fetch_ns, bytes.len() as u64);
-        let parse_start = Instant::now();
-        let g = gsplat_io::read_scene_bytes(&scene_url, &bytes);
-        let parse_ms = parse_start.elapsed().as_secs_f64() * 1e3;
-        (g, bytes.len() as u64, fetch_ms, parse_ms)
-    };
-    let bytes_len_usize = bytes_len as usize;
-
-    // Try fetching the matching `<scene>.transform.txt` sidecar. It carries
-    // the rigid orientation transform applied to positions/rotations and an
-    // optional `init_scale:` orbit-radius multiplier. Missing sidecar → no
-    // transform, init_scale = 1.0 (the same as identity).
-    let sidecar_url = format!("{scene_url}.transform.txt");
-    let (transform, init_scale) = match fetch_sidecar(&win, &sidecar_url).await {
-        Some(pose) => {
-            log(&format!(
-                "gsplat-web: io.sidecar={sidecar_url} transform={}, init_scale={:?}",
-                if pose.transform == glam::Mat4::IDENTITY { "identity" } else { "non-identity" },
-                pose.init_scale,
-            ));
-            if pose.transform != glam::Mat4::IDENTITY {
-                gsplat_io::apply_transform(&mut gaussians, &pose.transform);
-            }
-            (pose.transform, pose.init_scale.unwrap_or(1.0))
+        vantage::record_io(fetch_ns, bytes_received);
+        let mut full_g = decoder
+            .partial()
+            .expect("stream done but partial missing")
+            .snapshot();
+        if transform != glam::Mat4::IDENTITY {
+            gsplat_io::apply_transform(&mut full_g, &transform);
         }
-        None => {
-            log(&format!("gsplat-web: io.sidecar={sidecar_url} (missing or unparseable)"));
-            (glam::Mat4::IDENTITY, 1.0)
-        }
-    };
+        log(&format!(
+            "gsplat-web: io.fetch_ms={fetch_ms:.1} io.scene_file_mb={:.2} (full-quality scene queued for viewer)",
+            bytes_received as f64 / (1024.0 * 1024.0)
+        ));
+        pending_for_task.push(full_g);
+    });
 
-    let scene_file_bytes = bytes_len;
-    let _ = bytes_len_usize;
+    // Hand the partial to the viewer NOW. `gsplat-viewer` is
+    // fire-and-forget on wasm — control returns to `start()` (which
+    // ends) and the spawned task above keeps draining the network in
+    // the background.
+    gsplat_viewer::run_app_with_options(
+        partial_g,
+        transform.inverse(),
+        io,
+        bench,
+        init_scale,
+        Some(pending),
+    );
+    Ok(())
+}
+
+async fn launch_eager(
+    resp: &Response,
+    scene_url: &str,
+    transform: glam::Mat4,
+    init_scale: f32,
+    bench: Option<gsplat_viewer::BenchSpec>,
+    fetch_start: Instant,
+    start: Instant,
+) -> Result<(), JsValue> {
+    let array_buffer = JsFuture::from(resp.array_buffer()?).await?;
+    let bytes = Uint8Array::new(&array_buffer).to_vec();
+    let fetch_ns = fetch_start.elapsed().as_nanos() as u64;
+    let fetch_ms = fetch_ns as f64 / 1e6;
+    vantage::record_io(fetch_ns, bytes.len() as u64);
+    let parse_start = Instant::now();
+    let mut gaussians = gsplat_io::read_scene_bytes(scene_url, &bytes);
+    let parse_ms = parse_start.elapsed().as_secs_f64() * 1e3;
+
+    if transform != glam::Mat4::IDENTITY {
+        gsplat_io::apply_transform(&mut gaussians, &transform);
+    }
+
     let mut io = IoTimings::new();
-    io.scene_file_bytes = Some(scene_file_bytes);
+    io.scene_file_bytes = Some(bytes.len() as u64);
     io.fetch_ms = Some(fetch_ms);
     io.parse_ms = Some(parse_ms);
-
-    // Console output is what a browser tester or perf bot has to work with —
-    // log each measured stat on its own line in `io.<key>=<value>` form so
-    // `grep` from a Playwright/console-capture script picks it up cleanly.
     let mbps = io.fetch_mb_per_s().unwrap_or(0.0);
     log(&format!(
         "gsplat-web: io.scene_file_mb={:.2}",
-        scene_file_bytes as f64 / (1024.0 * 1024.0)
+        bytes.len() as f64 / (1024.0 * 1024.0)
     ));
     log(&format!(
         "gsplat-web: io.fetch_ms={fetch_ms:.1} io.fetch_mb_per_s={mbps:.1}"
@@ -180,135 +352,43 @@ pub async fn start() -> Result<(), JsValue> {
         start.elapsed().as_secs_f64() * 1e3,
     ));
 
-    // Forward the per-frame fetch/parse timings to the viewer's IO tab,
-    // and the bench spec (if any) so `?bench=1` triggers the headless
-    // fixed-orbit benchmark.
-    let bench = bench_from_query(&win);
-    if let Some(spec) = bench {
-        log(&format!(
-            "gsplat-web: bench.requested warmup={} timed={}",
-            spec.warmup, spec.timed
-        ));
-    }
-    gsplat_viewer::run_app_with_options(gaussians, transform.inverse(), io, bench, init_scale);
+    gsplat_viewer::run_app_with_options(
+        gaussians,
+        transform.inverse(),
+        io,
+        bench,
+        init_scale,
+        None,
+    );
     Ok(())
 }
 
-/// Drain an NGSP v4 `.spz` from the response body via the
-/// `ReadableStream` reader, feeding each chunk into
-/// [`StreamingDecoder`]. Logs per-stream timestamps so the load-time
-/// profile shows when each ZSTD payload completes — in particular,
-/// `io.first_renderable_ms` is the wall-clock at which the partial
-/// scene first reached SH-0 quality (positions+alphas+colors+
-/// scales+rotations all in). On a 50 Mbit/s link to sutro this fires
-/// at ~30 % of file bytes / ~3.5 s, well ahead of the ~7.6 s full
-/// download.
-///
-/// Returns `(gaussians, total_bytes, fetch_ms, parse_ms)`. We launch
-/// the viewer with the *final* `Gaussians` for now — wiring a
-/// mid-flight resource swap into the viewer is the next step, and is
-/// tracked separately. The infrastructure here is what makes that
-/// swap implementable.
-async fn stream_decode_ngsp(
-    resp: &Response,
-    fetch_start: Instant,
-) -> Result<(gsplat_types::Gaussians, u64, f64, f64), JsValue> {
-    let body = resp
-        .body()
-        .ok_or_else(|| JsValue::from_str("response has no body"))?;
-    let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into()?;
-
-    let mut decoder = StreamingDecoder::new();
-    let mut bytes_received: u64 = 0;
-    let mut first_renderable_ms: Option<f64> = None;
-    let mut stream_completed_at_ms: [f64; 6] = [0.0; 6];
-
-    loop {
-        let result = JsFuture::from(reader.read()).await?;
-        let result_obj = js_sys::Object::from(result);
-        let done = js_sys::Reflect::get(&result_obj, &"done".into())?
-            .as_bool()
-            .unwrap_or(false);
-        if done {
-            break;
+fn log_event(ev: DecodeEvent, fetch_start: Instant) {
+    let t = fetch_start.elapsed().as_secs_f64() * 1e3;
+    match ev {
+        DecodeEvent::Header {
+            num_points,
+            sh_degree,
+        } => log(&format!(
+            "gsplat-web: stream.header num_points={num_points} sh_degree={} at {t:.1} ms",
+            sh_degree.get()
+        )),
+        DecodeEvent::Toc { total_bytes } => log(&format!(
+            "gsplat-web: stream.toc total_bytes={total_bytes} at {t:.1} ms"
+        )),
+        DecodeEvent::StreamReady {
+            idx,
+            fields_present,
+            renderable_now,
+        } => {
+            let tag = if renderable_now { " (FIRST RENDERABLE)" } else { "" };
+            log(&format!(
+                "gsplat-web: stream.{idx} fields=0x{:02x} at {t:.1} ms{tag}",
+                fields_present.bits()
+            ));
         }
-        let value = js_sys::Reflect::get(&result_obj, &"value".into())?;
-        let chunk = Uint8Array::new(&value).to_vec();
-        bytes_received += chunk.len() as u64;
-        let events = decoder.extend(&chunk);
-        for ev in events {
-            match ev {
-                DecodeEvent::Header { num_points, sh_degree } => {
-                    log(&format!(
-                        "gsplat-web: stream.header num_points={num_points} sh_degree={} at {:.1} ms",
-                        sh_degree.get(),
-                        fetch_start.elapsed().as_secs_f64() * 1e3,
-                    ));
-                }
-                DecodeEvent::Toc { total_bytes } => {
-                    log(&format!(
-                        "gsplat-web: stream.toc total_bytes={total_bytes} at {:.1} ms",
-                        fetch_start.elapsed().as_secs_f64() * 1e3,
-                    ));
-                }
-                DecodeEvent::StreamReady {
-                    idx,
-                    fields_present,
-                    renderable_now,
-                } => {
-                    let t = fetch_start.elapsed().as_secs_f64() * 1e3;
-                    stream_completed_at_ms[idx] = t;
-                    log(&format!(
-                        "gsplat-web: stream.{idx} fields=0x{:02x} at {t:.1} ms",
-                        fields_present.bits()
-                    ));
-                    if renderable_now {
-                        first_renderable_ms = Some(t);
-                        log(&format!(
-                            "gsplat-web: io.first_renderable_ms={t:.1} (SH-0 quality, {} streams left)",
-                            6 - idx - 1
-                        ));
-                    }
-                }
-                DecodeEvent::Done => {
-                    log(&format!(
-                        "gsplat-web: stream.done at {:.1} ms",
-                        fetch_start.elapsed().as_secs_f64() * 1e3,
-                    ));
-                }
-            }
-        }
+        DecodeEvent::Done => log(&format!("gsplat-web: stream.done at {t:.1} ms")),
     }
-    assert!(decoder.is_done(), "stream ended before all 6 NGSP streams decoded");
-
-    let fetch_ns = fetch_start.elapsed().as_nanos() as u64;
-    let fetch_ms = fetch_ns as f64 / 1e6;
-    vantage::record_io(fetch_ns, bytes_received);
-
-    // For the wire-up moment, snapshot the final partial state into a
-    // full `Gaussians`. This clones the per-splat vectors once at the
-    // end — same cost as the previous eager path.
-    let parse_start = Instant::now();
-    let partial = decoder
-        .partial()
-        .expect("stream done but partial state missing");
-    assert!(
-        partial.fields_present.contains(FieldMask::ALL),
-        "stream done but fields_present = {:?}",
-        partial.fields_present
-    );
-    let g = partial.snapshot();
-    let parse_ms = parse_start.elapsed().as_secs_f64() * 1e3;
-
-    if let Some(first) = first_renderable_ms {
-        let final_ms = fetch_ms;
-        log(&format!(
-            "gsplat-web: streaming saved {:.1} ms on first-frame (first_renderable={first:.1}, final={final_ms:.1})",
-            final_ms - first
-        ));
-    }
-
-    Ok((g, bytes_received, fetch_ms, parse_ms))
 }
 
 /// Fetch and parse the sidecar at `url`. Returns `None` on any failure

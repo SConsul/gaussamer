@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use web_time::Instant;
 
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
@@ -20,6 +20,39 @@ use winit::window::{Window, WindowAttributes, WindowId};
 pub use crate::io_timings::IoTimings;
 
 mod io_timings;
+
+/// Shared slot the launcher writes to and the viewer's per-frame
+/// redraw drains. The streaming `gsplat-web` path uses this to push a
+/// full-quality `Gaussians` once SH-rest finishes decoding, while the
+/// viewer is already rendering an SH-0 partial scene. `None` from
+/// callers that don't stream — they pass the full scene up-front and
+/// the slot stays empty.
+///
+/// On wasm the producer and consumer share one thread (the
+/// `wasm_bindgen_futures::spawn_local` task and the `winit` event
+/// loop), but the type is still `Send` so the same shape works on
+/// native if a future caller decides to stream there too.
+#[derive(Clone, Default)]
+pub struct SceneUpdate {
+    inner: Arc<Mutex<Option<Gaussians>>>,
+}
+
+impl SceneUpdate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace any pending scene with `g`. The next call to `take`
+    /// returns it; if a previous push was never drained it gets
+    /// discarded (the latest snapshot is always the right one).
+    pub fn push(&self, g: Gaussians) {
+        *self.inner.lock().unwrap() = Some(g);
+    }
+
+    pub fn take(&self) -> Option<Gaussians> {
+        self.inner.lock().unwrap().take()
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Orbit {
@@ -332,6 +365,15 @@ struct State {
     last_left_press: Option<Instant>,
     last_mouse: Option<(f64, f64)>,
     orbit: Orbit,
+    /// Streaming launchers push a fresh `Gaussians` here when SH-rest
+    /// (or any other update) finishes decoding. [`redraw`] drains the
+    /// slot once per frame and rebuilds [`Self::resources`] from the
+    /// new scene. `None` for the eager (non-streaming) load path.
+    pending_scene: Option<SceneUpdate>,
+    /// Inverse of the scene transform applied at load time. Cached so
+    /// the renderer's `sh_rot_inv` can be re-set when [`pending_scene`]
+    /// swaps in a new `Gaussians`.
+    sh_rot_inv: Mat4,
     renderer: Renderer,
     resources: SplatsResources,
     selected_tab: ProfilerTab,
@@ -355,6 +397,10 @@ pub struct App {
     /// Multiplier on the orbit's default radius — sourced from the
     /// scene's `init_scale:` sidecar key (or 1.0 if absent).
     init_scale: f32,
+    /// Optional shared slot for streaming updates. The launcher hands
+    /// the producer-side back to its own spawned task; the viewer
+    /// drains it every frame.
+    pending_scene: Option<SceneUpdate>,
 }
 
 impl App {
@@ -364,6 +410,7 @@ impl App {
         io_seed: IoTimings,
         bench: Option<BenchSpec>,
         init_scale: f32,
+        pending_scene: Option<SceneUpdate>,
     ) -> Self {
         Self {
             gaussians: Some(gaussians),
@@ -373,6 +420,7 @@ impl App {
             io_seed,
             bench,
             init_scale,
+            pending_scene,
         }
     }
 
@@ -398,26 +446,28 @@ impl App {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
-    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, 1.0);
+    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, 1.0, None);
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
-    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, 1.0);
+    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, 1.0, None);
 }
 
-/// Back-compat shim: same as [`run_app_with_options`] with `bench = None`
-/// and default `init_scale = 1.0`.
+/// Back-compat shim: same as [`run_app_with_options`] with `bench = None`,
+/// `init_scale = 1.0`, no streaming update channel.
 pub fn run_app_with_io(gaussians: Gaussians, sh_rot_inv: Mat4, io_seed: IoTimings) {
-    run_app_with_options(gaussians, sh_rot_inv, io_seed, None, 1.0);
+    run_app_with_options(gaussians, sh_rot_inv, io_seed, None, 1.0, None);
 }
 
 /// Launch the viewer with a pre-populated [`IoTimings`] from the caller
 /// (e.g. gsplat-web fills in `fetch_ms` + `parse_ms` before launching),
-/// an optional [`BenchSpec`] that drives a headless fixed-orbit bench, and
-/// `init_scale` (per-scene multiplier on the default orbit radius —
-/// `1.0` keeps the historical default; the scene's sidecar value pulls
-/// the camera inward when the bbox is dominated by background splats).
+/// an optional [`BenchSpec`] that drives a headless fixed-orbit bench,
+/// `init_scale` (per-scene multiplier on the default orbit radius), and
+/// an optional [`SceneUpdate`] producer the streaming load path uses to
+/// push the full-quality scene once SH-rest finishes decoding (the
+/// viewer launches with a partial SH-0 snapshot and the redraw loop
+/// swaps in the new resources when the slot fills).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_app_with_options(
     gaussians: Gaussians,
@@ -425,9 +475,10 @@ pub fn run_app_with_options(
     io_seed: IoTimings,
     bench: Option<BenchSpec>,
     init_scale: f32,
+    pending_scene: Option<SceneUpdate>,
 ) {
     let event_loop = EventLoop::new().unwrap();
-    let mut app = App::new(gaussians, sh_rot_inv, io_seed, bench, init_scale);
+    let mut app = App::new(gaussians, sh_rot_inv, io_seed, bench, init_scale, pending_scene);
     event_loop.run_app(&mut app).unwrap();
 }
 
@@ -438,10 +489,11 @@ pub fn run_app_with_options(
     io_seed: IoTimings,
     bench: Option<BenchSpec>,
     init_scale: f32,
+    pending_scene: Option<SceneUpdate>,
 ) {
     use winit::platform::web::EventLoopExtWebSys;
     let event_loop = EventLoop::new().unwrap();
-    let app = App::new(gaussians, sh_rot_inv, io_seed, bench, init_scale);
+    let app = App::new(gaussians, sh_rot_inv, io_seed, bench, init_scale, pending_scene);
     event_loop.spawn_app(app);
 }
 
@@ -464,6 +516,7 @@ async fn build_state(
     io_seed: IoTimings,
     bench: Option<BenchSpec>,
     init_scale: f32,
+    pending_scene: Option<SceneUpdate>,
 ) -> State {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY | wgpu::Backends::BROWSER_WEBGPU,
@@ -625,6 +678,8 @@ async fn build_state(
         last_left_press: None,
         last_mouse: None,
         orbit,
+        pending_scene,
+        sh_rot_inv,
         renderer,
         resources,
         selected_tab: ProfilerTab::Performance,
@@ -662,11 +717,18 @@ impl ApplicationHandler for App {
         let io_seed = self.io_seed.clone();
         let bench = self.bench;
         let init_scale = self.init_scale;
+        let pending_scene = self.pending_scene.clone();
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             let state = pollster::block_on(build_state(
-                window, gaussians, sh_rot_inv, io_seed, bench, init_scale,
+                window,
+                gaussians,
+                sh_rot_inv,
+                io_seed,
+                bench,
+                init_scale,
+                pending_scene,
             ));
             self.state = Some(state);
         }
@@ -675,8 +737,16 @@ impl ApplicationHandler for App {
             let slot = self.pending.clone();
             let win_for_redraw = window.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let state =
-                    build_state(window, gaussians, sh_rot_inv, io_seed, bench, init_scale).await;
+                let state = build_state(
+                    window,
+                    gaussians,
+                    sh_rot_inv,
+                    io_seed,
+                    bench,
+                    init_scale,
+                    pending_scene,
+                )
+                .await;
                 *slot.borrow_mut() = Some(state);
                 win_for_redraw.request_redraw();
             });
@@ -844,6 +914,26 @@ fn redraw(state: &mut State) {
         state.frame_stats.record_ns(dt_ns);
     }
     state.last_frame_at = frame_start;
+
+    // Streaming load: drain any scene the launcher pushed since the
+    // last frame, rebuild the GPU resources from it, and swap. One
+    // mutex acquire per frame when the slot is empty (cheap); the
+    // expensive `build_splats_resources` only runs on the frame the
+    // streaming path completes.
+    if let Some(channel) = state.pending_scene.as_ref()
+        && let Some(new_gaussians) = channel.take()
+    {
+        let t = Instant::now();
+        let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
+        new_resources.set_sh_rot_inv(state.sh_rot_inv);
+        new_resources.set_foveated_strength(state.foveated_strength);
+        state.resources = new_resources;
+        state.gaussians = new_gaussians;
+        boot_log(&format!(
+            "scene_swap_ms={:.1}",
+            t.elapsed().as_secs_f64() * 1e3
+        ));
+    }
 
     // Bench mode: drive `orbit.yaw` deterministically before camera is
     // sampled, so the timed frames render a known trajectory. Yaw sweeps
