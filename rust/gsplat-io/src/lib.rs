@@ -3,6 +3,7 @@ use std::path::Path;
 
 use glam::{Mat4, Quat, Vec3};
 use gsplat_types::Gaussians;
+use web_time::Instant;
 
 pub mod ply;
 pub mod splat;
@@ -50,11 +51,14 @@ pub fn read_scene_with_transform(path: &Path) -> (Gaussians, Mat4) {
 /// [`gsplat_render::SplatsResources::set_sh_rot_inv`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_scene_with_pose(path: &Path) -> (Gaussians, ScenePose) {
+    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let t = Instant::now();
     let mut g = read_scene_raw(path);
     let pose = load_pose_sidecar(path).unwrap_or(ScenePose::IDENTITY);
     if pose.transform != Mat4::IDENTITY {
         apply_transform(&mut g, &pose.transform);
     }
+    vor::record_io(t.elapsed().as_nanos() as u64, file_bytes);
     (g, pose)
 }
 
@@ -70,14 +74,17 @@ fn read_scene_raw(path: &Path) -> Gaussians {
 }
 
 pub fn read_scene_bytes(name: &str, bytes: &[u8]) -> Gaussians {
+    let t = Instant::now();
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    match ext.as_deref() {
+    let g = match ext.as_deref() {
         Some("ply") => ply::read_ply_bytes(bytes),
         Some("splat") => splat::read_splat_bytes(bytes),
         Some("spz") => spz::read_spz_bytes(bytes),
         Some(other) => panic!("unsupported scene extension: {other}"),
         None => panic!("scene name has no extension: {name}"),
-    }
+    };
+    vor::record_io(t.elapsed().as_nanos() as u64, bytes.len() as u64);
+    g
 }
 
 /// Look for `<scene>.transform.txt` next to the scene file. The file

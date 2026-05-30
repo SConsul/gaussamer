@@ -1,6 +1,6 @@
 #![cfg(target_arch = "wasm32")]
 
-use gsplat_profiler::IoTimings;
+use gsplat_viewer::IoTimings;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -105,7 +105,9 @@ pub async fn start() -> Result<(), JsValue> {
     }
     let array_buffer = JsFuture::from(resp.array_buffer()?).await?;
     let bytes = js_sys::Uint8Array::new(&array_buffer).to_vec();
-    let fetch_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
+    let fetch_ns = fetch_start.elapsed().as_nanos() as u64;
+    let fetch_ms = fetch_ns as f64 / 1e6;
+    vor::record_io(fetch_ns, bytes.len() as u64);
 
     // Parse PLY/splat bytes into a `Gaussians`. Now parallelized over the
     // rayon thread pool we just initialized.
