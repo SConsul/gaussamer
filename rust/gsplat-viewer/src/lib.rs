@@ -333,7 +333,6 @@ struct State {
     last_left_press: Option<Instant>,
     last_mouse: Option<(f64, f64)>,
     orbit: Orbit,
-    paused: bool,
     renderer: Renderer,
     resources: SplatsResources,
     selected_tab: ProfilerTab,
@@ -627,7 +626,6 @@ async fn build_state(
         last_left_press: None,
         last_mouse: None,
         orbit,
-        paused: false,
         renderer,
         resources,
         selected_tab: ProfilerTab::Performance,
@@ -716,7 +714,7 @@ impl ApplicationHandler for App {
                 KeyCode::ArrowRight if state.expanded && !is_repeat => {
                     state.selected_tab = state.selected_tab.cycle(1);
                 }
-                KeyCode::KeyP if state.expanded && !is_repeat => state.paused = !state.paused,
+                KeyCode::KeyP if state.expanded && !is_repeat => state.flame.toggle_pause(),
                 // Camera-relative fly controls (viser-style): forward/back via
                 // W/S/↑/↓, strafe via A/D/←/→, vertical (world-axis) via Q/E.
                 // Honors key repeat so holding the key keeps moving at the OS
@@ -902,7 +900,7 @@ fn redraw(state: &mut State) {
         .render_splats_to_view(&view, &state.resources, &camera, (w, h));
     let render_total_ns = render_start.elapsed().as_nanos() as u64;
 
-    if !state.paused {
+    if !state.flame.is_paused() {
         state.flame.tick();
         let record = FrameRecord {
             encode_ms: timings.encode_ns as f64 / 1e6,
