@@ -107,9 +107,9 @@ impl PartialGaussians {
     }
 
     /// Snapshot the partial state into a renderer-shaped
-    /// [`Gaussians`]. Cheap-ish — clones the per-splat vectors. Cost
-    /// scales linearly with `num_points`; for sutro (~2 M) that's
-    /// ~20 MB of memory and a few ms.
+    /// [`Gaussians`]. Clones the per-splat vectors. Cost scales
+    /// linearly with `num_points`; for sutro (~2 M splats, SH-3)
+    /// that's ~470 MB of memory and tens of ms.
     pub fn snapshot(&self) -> Gaussians {
         Gaussians::new(
             self.opacity.clone(),
@@ -119,6 +119,25 @@ impl PartialGaussians {
             self.sh_dc.clone(),
             self.sh_degree,
             self.sh_rest.clone(),
+        )
+    }
+
+    /// Cheaper variant for the "we just hit FIRST RENDERABLE, want to
+    /// launch the viewer" path. Returns a [`Gaussians`] whose
+    /// `sh_rest` is set to `sh_degree = 0` so no SH-rest array is
+    /// allocated — the renderer reads zero coefficients (DC-only
+    /// colour) until the streaming load swaps in the full
+    /// `Gaussians` with the real `sh_rest`. Saves the 360 MB
+    /// zero-buffer clone on a sutro-class SH-3 scene.
+    pub fn snapshot_sh0_only(&self) -> Gaussians {
+        Gaussians::new(
+            self.opacity.clone(),
+            self.positions.clone(),
+            self.rotation.clone(),
+            self.scale.clone(),
+            self.sh_dc.clone(),
+            ShDegree::new(0),
+            Vec::new(),
         )
     }
 }
@@ -220,6 +239,33 @@ impl StreamingDecoder {
 
     pub const fn is_done(&self) -> bool {
         matches!(self.state, DecoderState::Done { .. })
+    }
+
+    /// Consume a finished decoder and move its decoded field arrays
+    /// into a [`Gaussians`] without cloning. Saves the ~470 MB
+    /// vector-clone the eager `partial().snapshot()` path would do
+    /// on a sutro-class SH-3 scene. Panics if called before
+    /// [`DecodeEvent::Done`] fires.
+    pub fn into_gaussians(self) -> Gaussians {
+        match self.state {
+            DecoderState::Done { partial } => {
+                assert!(
+                    partial.fields_present.contains(FieldMask::ALL),
+                    "into_gaussians called with fields_present = {:?}",
+                    partial.fields_present
+                );
+                Gaussians::new(
+                    partial.opacity,
+                    partial.positions,
+                    partial.rotation,
+                    partial.scale,
+                    partial.sh_dc,
+                    partial.sh_degree,
+                    partial.sh_rest,
+                )
+            }
+            _ => panic!("into_gaussians called before stream completed"),
+        }
     }
 
     /// Total file bytes the decoder still expects to consume (header +

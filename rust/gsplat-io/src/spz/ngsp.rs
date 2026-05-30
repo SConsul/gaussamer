@@ -198,14 +198,15 @@ pub(super) fn read_bytes(bytes: &[u8]) -> Gaussians {
 }
 
 pub(super) fn decode_positions(bytes: &[u8], count: usize, fixed_scale: f32) -> Vec<Vec3> {
+    use rayon::prelude::*;
     assert_eq!(bytes.len(), count * 9);
-    (0..count)
-        .map(|i| {
-            let base = i * 9;
+    bytes
+        .par_chunks_exact(9)
+        .map(|c| {
             Vec3::new(
-                decode_i24(&bytes[base..base + 3]) as f32 * fixed_scale,
-                decode_i24(&bytes[base + 3..base + 6]) as f32 * fixed_scale,
-                decode_i24(&bytes[base + 6..base + 9]) as f32 * fixed_scale,
+                decode_i24(&c[0..3]) as f32 * fixed_scale,
+                decode_i24(&c[3..6]) as f32 * fixed_scale,
+                decode_i24(&c[6..9]) as f32 * fixed_scale,
             )
         })
         .collect()
@@ -221,9 +222,10 @@ fn decode_i24(b: &[u8]) -> i32 {
 }
 
 pub(super) fn decode_alphas(bytes: &[u8], count: usize) -> Vec<f32> {
+    use rayon::prelude::*;
     assert_eq!(bytes.len(), count);
     bytes
-        .iter()
+        .par_iter()
         .map(|b| inv_sigmoid(*b as f32 / 255.0))
         .collect()
 }
@@ -234,9 +236,10 @@ fn inv_sigmoid(x: f32) -> f32 {
 }
 
 pub(super) fn decode_colors(bytes: &[u8], count: usize) -> Vec<Vec3> {
+    use rayon::prelude::*;
     assert_eq!(bytes.len(), count * 3);
     bytes
-        .chunks_exact(3)
+        .par_chunks_exact(3)
         .map(|c| {
             Vec3::new(
                 (c[0] as f32 / 255.0 - 0.5) / COLOR_SCALE,
@@ -248,9 +251,10 @@ pub(super) fn decode_colors(bytes: &[u8], count: usize) -> Vec<Vec3> {
 }
 
 pub(super) fn decode_scales(bytes: &[u8], count: usize) -> Vec<Vec3> {
+    use rayon::prelude::*;
     assert_eq!(bytes.len(), count * 3);
     bytes
-        .chunks_exact(3)
+        .par_chunks_exact(3)
         .map(|c| {
             Vec3::new(
                 c[0] as f32 / 16.0 - 10.0,
@@ -262,8 +266,12 @@ pub(super) fn decode_scales(bytes: &[u8], count: usize) -> Vec<Vec3> {
 }
 
 pub(super) fn decode_rotations(bytes: &[u8], count: usize) -> Vec<[f32; 4]> {
+    use rayon::prelude::*;
     assert_eq!(bytes.len(), count * 4);
-    bytes.chunks_exact(4).map(decode_smallest_three).collect()
+    bytes
+        .par_chunks_exact(4)
+        .map(decode_smallest_three)
+        .collect()
 }
 
 /// Unpack `[2-bit largest_idx | three 10-bit signed magnitudes]` from a
@@ -305,8 +313,12 @@ fn decode_smallest_three(b: &[u8]) -> [f32; 4] {
 }
 
 pub(super) fn decode_sh(bytes: &[u8], count: usize, rest_per: usize) -> Vec<f32> {
+    use rayon::prelude::*;
     assert_eq!(bytes.len(), count * rest_per);
-    bytes.iter().map(|b| (*b as f32 - 128.0) / 128.0).collect()
+    bytes
+        .par_iter()
+        .map(|b| (*b as f32 - 128.0) / 128.0)
+        .collect()
 }
 
 /// Native-only — zstd encoder requires zstd-sys's C bindings which
