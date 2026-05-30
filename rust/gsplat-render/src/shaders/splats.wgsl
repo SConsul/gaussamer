@@ -248,9 +248,13 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let sh_base = g_idx * 45u;
     // 4-tier LOD: tiny → SH-0 only, small → SH-1, medium → SH-2, big → full.
     let far = clip_center.w > 30.0;
+    // SH-0 tier loosened from `radius_px < 2.5` to `< 0.5` — only truly
+    // sub-pixel splats lose view-dependent shading. Distant lattices /
+    // antennae now keep at least SH-1 (DC + linear term) for direction
+    // info. Preserves the SH-1/SH-2 perf wins on garden / train_30k.
     let sh_cap_med = select(camera.sh_degree, min(camera.sh_degree, 2u), radius_px < 12.0);
     let sh_cap_small = select(sh_cap_med, min(sh_cap_med, 1u), radius_px < 6.0 || far);
-    let sh_degree_lod = select(sh_cap_small, 0u, radius_px < 2.5);
+    let sh_degree_lod = select(sh_cap_small, 0u, radius_px < 0.5);
     // view_dir is only needed for SH-1+ basis evaluation. The SH coefficients
     // live in the scene's *pre-transform* frame, so rotate view_dir back into
     // that frame via sh_rot_inv (identity when no sidecar transform).
