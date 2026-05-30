@@ -1,7 +1,15 @@
-//! `.spz` scene-file dispatcher. Both the in-house [`gspz`] (`GSPZ`
-//! magic, gzip body) and the Niantic SPZ standard [`ngsp`] (`NGSP`
-//! magic, multi-stream ZSTD) live under the same extension; the reader
-//! detects which by peeking at the first four bytes.
+//! SPZ-family scene-file dispatcher.
+//!
+//! Two wire formats live under sibling modules:
+//! * [`gspz`] — in-house format, magic `GSPZ`, gzip body. Conventional
+//!   extension: `.gspz`.
+//! * [`ngsp`] — Niantic SPZ v4, magic `NGSP`, 32 B header + TOC +
+//!   six independent ZSTD streams. Conventional extension: `.spz`.
+//!
+//! The reader peeks the first four bytes regardless of extension, so a
+//! mis-named file still decodes correctly; the extension routing in
+//! [`crate::read_scene`] is just a fast-path filter that catches
+//! "really not a splat file" before mmap/IO.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -14,13 +22,15 @@ mod ngsp;
 /// Wire format detected from a `.spz` byte stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpzFormat {
-    /// In-house format (`b"GSPZ"`, 16 B header, gzip body). Backward
-    /// compatible with already-encoded `.spz` files this crate has
-    /// written; new encoders should prefer [`SpzFormat::NgspV4`].
+    /// In-house format (`b"GSPZ"`, 16 B header, gzip body). Conventional
+    /// extension: `.gspz`. Kept for backward compat with already-encoded
+    /// files this crate has written; new encoders should prefer
+    /// [`SpzFormat::NgspV4`] for smaller wire size + streamability.
     Gspz,
     /// Niantic SPZ v4 (`b"NGSP"`, 32 B header, TOC + 6 ZSTD streams).
-    /// Smaller wire size, parallel-decodable, on the Khronos
-    /// `KHR_gaussian_splatting` standardisation track.
+    /// Conventional extension: `.spz`. Smaller wire size,
+    /// parallel-decodable, on the Khronos `KHR_gaussian_splatting`
+    /// standardisation track.
     NgspV4,
 }
 
@@ -43,7 +53,7 @@ pub enum SpzEncoder {
 pub fn detect_format(bytes: &[u8]) -> SpzFormat {
     assert!(
         bytes.len() >= 4,
-        ".spz file truncated (got {} bytes)",
+        "spz file truncated (got {} bytes)",
         bytes.len()
     );
     let magic: [u8; 4] = bytes[0..4].try_into().unwrap();
@@ -52,7 +62,7 @@ pub fn detect_format(bytes: &[u8]) -> SpzFormat {
     } else if magic == ngsp::MAGIC {
         SpzFormat::NgspV4
     } else {
-        panic!(".spz magic mismatch: got {magic:?}");
+        panic!("spz/gspz magic mismatch: got {magic:?}");
     }
 }
 

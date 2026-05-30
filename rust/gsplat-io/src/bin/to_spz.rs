@@ -7,15 +7,17 @@ use gsplat_io::{
 };
 
 #[derive(Parser)]
-#[command(about = "Convert a .ply, .splat, or .spz scene to a different .spz format")]
+#[command(about = "Convert a .ply / .splat / .spz / .gspz scene to a compact .spz or .gspz")]
 struct Cli {
-    /// Input scene (.ply, .splat, or .spz).
+    /// Input scene (.ply, .splat, .spz, or .gspz).
     input: PathBuf,
-    /// Output .spz path. Defaults to the input with the extension replaced.
+    /// Output path. Defaults to the input with the extension replaced
+    /// by `.gspz` (--format gspz) or `.spz` (--format ngsp).
     output: Option<PathBuf>,
-    /// Wire format. `gspz` is the legacy in-house format kept for
-    /// backward compat; `ngsp` is the standardised Niantic SPZ v4
-    /// (smaller, multi-stream ZSTD).
+    /// Wire format. `gspz` (default, ext = .gspz) is the legacy
+    /// in-house format kept for backward compat. `ngsp` (ext = .spz)
+    /// is the Niantic SPZ v4 standard — smaller files, multi-stream
+    /// ZSTD, on the Khronos `KHR_gaussian_splatting` track.
     #[arg(long, value_enum, default_value_t = Encoder::Gspz)]
     format: Encoder,
 }
@@ -37,16 +39,23 @@ impl From<Encoder> for SpzEncoder {
 
 fn main() {
     let cli = Cli::parse();
-    let output = cli.output.unwrap_or_else(|| cli.input.with_extension("spz"));
-    // Read raw — no sidecar transform applied. The output `.spz` lives
-    // in the source frame and pairs with the same sidecar as the input
-    // (just like the existing on-disk SPZ files). Applying the sidecar
-    // here would bake an extra rotation into the bytes that the viewer
-    // would then double-apply at load time.
+    // Default extension matches the chosen format: `.gspz` for the
+    // in-house gzip format, `.spz` for Niantic SPZ v4.
+    let output = cli.output.unwrap_or_else(|| {
+        let ext = match cli.format {
+            Encoder::Gspz => "gspz",
+            Encoder::Ngsp => "spz",
+        };
+        cli.input.with_extension(ext)
+    });
+    // Read raw — no sidecar transform applied. The output lives in the
+    // source frame and pairs with the same sidecar as the input.
+    // Applying the sidecar here would bake an extra rotation into the
+    // bytes that the viewer would then double-apply at load time.
     let gaussians = match cli.input.extension().and_then(|s| s.to_str()) {
         Some("ply") => ply::read_ply_file(&cli.input),
         Some("splat") => splat::read_splat_file(&cli.input),
-        Some("spz") => spz::read_spz_file(&cli.input),
+        Some("spz" | "gspz") => spz::read_spz_file(&cli.input),
         Some(ext) => panic!("unsupported scene extension: {ext}"),
         None => panic!("scene path has no extension: {}", cli.input.display()),
     };

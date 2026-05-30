@@ -1,8 +1,9 @@
-//! GSPZ — gsplat_rs' in-house SPZ-flavoured format. Predates the
+//! GSPZ — gsplat_rs' in-house gzip-bodied compact format. Predates the
 //! Niantic SPZ standard (see the sibling [`super::ngsp`] module) and
-//! remains for backward compat with `.spz` files this crate has already
-//! emitted. New encoders should prefer [`super::ngsp`] — same `.spz`
-//! extension, smaller file size, multi-stream ZSTD for parallel decode.
+//! remains for backward compat with `.gspz` files this crate has
+//! already emitted. New encoders should prefer [`super::ngsp`] — smaller
+//! wire size, multi-stream ZSTD for parallel decode, on the Khronos
+//! `KHR_gaussian_splatting` standardisation track.
 //!
 //! Layout (little-endian):
 //! - Header (16 B, uncompressed): `[b"GSPZ", version: u32, count: u32, sh_degree: u32]`.
