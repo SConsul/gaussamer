@@ -26,6 +26,7 @@ new_without_default = "allow"
 
 [workspace.dependencies]
 anyhow = "1"
+bitflags = "2"
 bytemuck = { version = "1.18", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 egui = "0.34"
@@ -65,6 +66,7 @@ web-time = "1"
 wgpu = "29"
 winit = "0.30"
 zstd = { version = "0.13", default-features = false }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 
 [profile.release]
 codegen-units = 1
