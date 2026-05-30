@@ -32,14 +32,20 @@ struct Orbit {
 }
 
 impl Orbit {
-    fn from_bbox(bbox: &Bbox) -> Self {
+    fn from_bbox(bbox: &Bbox, init_scale: f32) -> Self {
         let diag = bbox.diag();
+        // `init_scale` is the per-scene multiplier on the historical
+        // default radius (`diag * 1.5`). Sidecars use it to pull the
+        // start camera inward when the bbox is dominated by background
+        // splats and the foreground subject lives near the centre — e.g.
+        // sutro_tower's surrounding city panorama drowns the tower at
+        // the bbox-diag default radius. 1.0 = unchanged.
         Self {
             far: diag * 100.0,
             fov_y: 60_f32.to_radians(),
             near: diag * 0.01,
             pitch: 0.0,
-            radius: diag * 1.5,
+            radius: diag * 1.5 * init_scale,
             roll: 0.0,
             target: bbox.center(),
             yaw: 0.0,
@@ -331,6 +337,9 @@ pub struct App {
     io_seed: IoTimings,
     /// `Some` when the launcher requested headless bench mode.
     bench: Option<BenchSpec>,
+    /// Multiplier on the orbit's default radius — sourced from the
+    /// scene's `init_scale:` sidecar key (or 1.0 if absent).
+    init_scale: f32,
 }
 
 impl App {
@@ -339,6 +348,7 @@ impl App {
         sh_rot_inv: Mat4,
         io_seed: IoTimings,
         bench: Option<BenchSpec>,
+        init_scale: f32,
     ) -> Self {
         Self {
             gaussians: Some(gaussians),
@@ -347,6 +357,7 @@ impl App {
             state: None,
             io_seed,
             bench,
+            init_scale,
         }
     }
 
@@ -372,32 +383,36 @@ impl App {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
-    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None);
+    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, 1.0);
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
-    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None);
+    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, 1.0);
 }
 
-/// Back-compat shim: same as [`run_app_with_options`] with `bench = None`.
+/// Back-compat shim: same as [`run_app_with_options`] with `bench = None`
+/// and default `init_scale = 1.0`.
 pub fn run_app_with_io(gaussians: Gaussians, sh_rot_inv: Mat4, io_seed: IoTimings) {
-    run_app_with_options(gaussians, sh_rot_inv, io_seed, None);
+    run_app_with_options(gaussians, sh_rot_inv, io_seed, None, 1.0);
 }
 
 /// Launch the viewer with a pre-populated [`IoTimings`] from the caller
-/// (e.g. gsplat-web fills in `fetch_ms` + `parse_ms` before launching) and
-/// an optional [`BenchSpec`] that drives a headless fixed-orbit bench and
-/// `console.log`s `bench.*` stats once the timed range completes.
+/// (e.g. gsplat-web fills in `fetch_ms` + `parse_ms` before launching),
+/// an optional [`BenchSpec`] that drives a headless fixed-orbit bench, and
+/// `init_scale` (per-scene multiplier on the default orbit radius —
+/// `1.0` keeps the historical default; the scene's sidecar value pulls
+/// the camera inward when the bbox is dominated by background splats).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_app_with_options(
     gaussians: Gaussians,
     sh_rot_inv: Mat4,
     io_seed: IoTimings,
     bench: Option<BenchSpec>,
+    init_scale: f32,
 ) {
     let event_loop = EventLoop::new().unwrap();
-    let mut app = App::new(gaussians, sh_rot_inv, io_seed, bench);
+    let mut app = App::new(gaussians, sh_rot_inv, io_seed, bench, init_scale);
     event_loop.run_app(&mut app).unwrap();
 }
 
@@ -407,10 +422,11 @@ pub fn run_app_with_options(
     sh_rot_inv: Mat4,
     io_seed: IoTimings,
     bench: Option<BenchSpec>,
+    init_scale: f32,
 ) {
     use winit::platform::web::EventLoopExtWebSys;
     let event_loop = EventLoop::new().unwrap();
-    let app = App::new(gaussians, sh_rot_inv, io_seed, bench);
+    let app = App::new(gaussians, sh_rot_inv, io_seed, bench, init_scale);
     event_loop.spawn_app(app);
 }
 
@@ -432,6 +448,7 @@ async fn build_state(
     sh_rot_inv: Mat4,
     io_seed: IoTimings,
     bench: Option<BenchSpec>,
+    init_scale: f32,
 ) -> State {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY | wgpu::Backends::BROWSER_WEBGPU,
@@ -544,7 +561,7 @@ async fn build_state(
     // the camera where the interesting geometry actually is.
     let bbox = Bbox::from_positions_robust(&gaussians.positions);
     let bbox_diag = bbox.diag();
-    let orbit = Orbit::from_bbox(&bbox);
+    let orbit = Orbit::from_bbox(&bbox, init_scale);
     let initial_orbit = orbit;
     // If a transform sidecar was applied, feed its inverse to the renderer
     // so SH view-direction rotates back into the pre-transform frame.
@@ -630,11 +647,12 @@ impl ApplicationHandler for App {
         let sh_rot_inv = self.sh_rot_inv;
         let io_seed = self.io_seed.clone();
         let bench = self.bench;
+        let init_scale = self.init_scale;
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             let state = pollster::block_on(build_state(
-                window, gaussians, sh_rot_inv, io_seed, bench,
+                window, gaussians, sh_rot_inv, io_seed, bench, init_scale,
             ));
             self.state = Some(state);
         }
@@ -644,7 +662,7 @@ impl ApplicationHandler for App {
             let win_for_redraw = window.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let state =
-                    build_state(window, gaussians, sh_rot_inv, io_seed, bench).await;
+                    build_state(window, gaussians, sh_rot_inv, io_seed, bench, init_scale).await;
                 *slot.borrow_mut() = Some(state);
                 win_for_redraw.request_redraw();
             });

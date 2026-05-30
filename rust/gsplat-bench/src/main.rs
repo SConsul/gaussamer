@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use glam::Vec3;
-use gsplat_io::read_scene_with_transform;
+use gsplat_io::read_scene_with_pose;
 use gsplat_render::{Bbox, Camera, Renderer};
 use gsplat_types::Gaussians;
 use image::RgbaImage;
@@ -193,13 +193,13 @@ fn bench_scene(
     let file_bytes = std::fs::metadata(scene).map(|m| m.len()).unwrap_or(0);
     let mem_before = memory_stats::memory_stats().map(|s| s.physical_mem).unwrap_or(0);
     let load_start = Instant::now();
-    let (gaussians, transform) = read_scene_with_transform(scene);
+    let (gaussians, pose) = read_scene_with_pose(scene);
     let read_scene_ms = load_start.elapsed().as_secs_f64() * 1e3;
     let gaussian_count = gaussians.count();
     let sh_degree = gaussians.sh_degree.get();
     let build_start = Instant::now();
     let mut resources = renderer.build_splats_resources(&gaussians);
-    resources.set_sh_rot_inv(transform.inverse());
+    resources.set_sh_rot_inv(pose.transform.inverse());
     // Drop the parsed Gaussians (sh_rest, rotation, scale, opacity, sh_dc) —
     // resources already holds the GPU buffers + the positions clone needed
     // for per-frame depth sort.
@@ -210,11 +210,12 @@ fn bench_scene(
     let load_resident_mb = (mem_after.saturating_sub(mem_before)) as f64 / (1024.0 * 1024.0);
     let bbox = Bbox::from_positions_robust(resources.positions());
     let bbox_diag = bbox.diag();
+    let init_scale = pose.init_scale.unwrap_or(1.0);
 
     let texture = renderer.make_output_texture(viewport.0, viewport.1);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let cameras_with_r = canned_trajectory(&bbox, warmup + timed, viewport, trajectory);
+    let cameras_with_r = canned_trajectory(&bbox, warmup + timed, viewport, trajectory, init_scale);
 
     // Warm up the GPU pipeline + driver caches. RenderTimings isn't must_use,
     // so we just discard the return value.
@@ -311,12 +312,13 @@ fn bench_scene(
 }
 
 fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir: &Path) {
-    let (gaussians, transform) = read_scene_with_transform(scene);
+    let (gaussians, pose) = read_scene_with_pose(scene);
     let bbox = Bbox::from_positions_robust(&gaussians.positions);
-    let camera = canned_orbit(&bbox, 1, viewport).pop().unwrap();
+    let init_scale = pose.init_scale.unwrap_or(1.0);
+    let camera = canned_orbit(&bbox, 1, viewport, init_scale).pop().unwrap();
     let pixels = renderer.render_splats(
         &gaussians,
-        transform.inverse(),
+        pose.transform.inverse(),
         &camera,
         viewport.0,
         viewport.1,
@@ -359,8 +361,8 @@ fn progressive_load(
     }
 
     let t0 = Instant::now();
-    let (gaussians, transform) = read_scene_with_transform(scene);
-    let inv = transform.inverse();
+    let (gaussians, pose) = read_scene_with_pose(scene);
+    let inv = pose.transform.inverse();
     let sorted = importance_sort(gaussians);
     let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
     let total = sorted.count();
@@ -444,10 +446,10 @@ fn compare_golden(
     if !golden_path.exists() {
         return None;
     }
-    let (gaussians, transform) = read_scene_with_transform(scene);
+    let (gaussians, pose) = read_scene_with_pose(scene);
     let pixels = renderer.render_splats(
         &gaussians,
-        transform.inverse(),
+        pose.transform.inverse(),
         camera,
         viewport.0,
         viewport.1,
@@ -493,9 +495,12 @@ enum Trajectory {
 }
 
 impl Trajectory {
-    fn camera_at(self, bbox: &Bbox, t: f32, viewport: (u32, u32)) -> (Camera, f32) {
+    fn camera_at(self, bbox: &Bbox, t: f32, viewport: (u32, u32), init_scale: f32) -> (Camera, f32) {
         // `t` in [0, 1) is the trajectory parameter. Returns the camera and
         // the orbit `radius` so a caller can compute adaptive foveated.
+        // `init_scale` multiplies the radius (sourced from the scene's
+        // sidecar `init_scale:`) so per-scene starting distance carries
+        // through to the bench-locked goldens.
         let aspect = viewport.0 as f32 / viewport.1 as f32;
         let target = bbox.center();
         let diag = bbox.diag();
@@ -504,14 +509,14 @@ impl Trajectory {
         let far = diag * 100.0;
         let pitch = 0.2_f32;
         let (yaw, radius) = match self {
-            Self::Orbit => (t * std::f32::consts::TAU, diag * 1.5),
+            Self::Orbit => (t * std::f32::consts::TAU, diag * 1.5 * init_scale),
             // Smooth zoom: radius_t = lerp(1.5, 0.3, t)
-            Self::ZoomIn => (0.0, diag * (1.5 + (0.3 - 1.5) * t)),
+            Self::ZoomIn => (0.0, diag * (1.5 + (0.3 - 1.5) * t) * init_scale),
             // Orbit yaw + zoom: yaw makes one full revolution while
             // radius cycles 1.5 → 0.5 → 1.5 once.
             Self::ZoomOrbit => {
                 let yaw = t * std::f32::consts::TAU;
-                let r = diag * (1.0 + 0.5 * (yaw).cos());
+                let r = diag * (1.0 + 0.5 * (yaw).cos()) * init_scale;
                 (yaw, r)
             }
         };
@@ -535,19 +540,20 @@ fn canned_trajectory(
     n: usize,
     viewport: (u32, u32),
     kind: Trajectory,
+    init_scale: f32,
 ) -> Vec<(Camera, f32)> {
     (0..n)
         .map(|i| {
             let t = (i as f32) / (n.max(1) as f32);
-            kind.camera_at(bbox, t, viewport)
+            kind.camera_at(bbox, t, viewport, init_scale)
         })
         .collect()
 }
 
 /// Backward-compat helper for the lock_golden + compare_golden paths, which
 /// only ever use a single frame from the orbit trajectory.
-fn canned_orbit(bbox: &Bbox, n: usize, viewport: (u32, u32)) -> Vec<Camera> {
-    canned_trajectory(bbox, n, viewport, Trajectory::Orbit)
+fn canned_orbit(bbox: &Bbox, n: usize, viewport: (u32, u32), init_scale: f32) -> Vec<Camera> {
+    canned_trajectory(bbox, n, viewport, Trajectory::Orbit, init_scale)
         .into_iter()
         .map(|(c, _r)| c)
         .collect()

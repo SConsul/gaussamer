@@ -110,8 +110,31 @@ pub async fn start() -> Result<(), JsValue> {
     // Parse PLY/splat bytes into a `Gaussians`. Now parallelized over the
     // rayon thread pool we just initialized.
     let parse_start = Instant::now();
-    let gaussians = gsplat_io::read_scene_bytes(&scene_url, &bytes);
+    let mut gaussians = gsplat_io::read_scene_bytes(&scene_url, &bytes);
     let parse_ms = parse_start.elapsed().as_secs_f64() * 1e3;
+
+    // Try fetching the matching `<scene>.transform.txt` sidecar. It carries
+    // the rigid orientation transform applied to positions/rotations and an
+    // optional `init_scale:` orbit-radius multiplier. Missing sidecar → no
+    // transform, init_scale = 1.0 (the same as identity).
+    let sidecar_url = format!("{scene_url}.transform.txt");
+    let (transform, init_scale) = match fetch_sidecar(&win, &sidecar_url).await {
+        Some(pose) => {
+            log(&format!(
+                "gsplat-web: io.sidecar={sidecar_url} transform={}, init_scale={:?}",
+                if pose.transform == glam::Mat4::IDENTITY { "identity" } else { "non-identity" },
+                pose.init_scale,
+            ));
+            if pose.transform != glam::Mat4::IDENTITY {
+                gsplat_io::apply_transform(&mut gaussians, &pose.transform);
+            }
+            (pose.transform, pose.init_scale.unwrap_or(1.0))
+        }
+        None => {
+            log(&format!("gsplat-web: io.sidecar={sidecar_url} (missing or unparseable)"));
+            (glam::Mat4::IDENTITY, 1.0)
+        }
+    };
 
     let scene_file_bytes = bytes.len() as u64;
     let mut io = IoTimings::new();
@@ -138,11 +161,9 @@ pub async fn start() -> Result<(), JsValue> {
         start.elapsed().as_secs_f64() * 1e3,
     ));
 
-    // Web path doesn't fetch a sidecar transform; pass identity. (A future
-    // change could HTTP-GET `<scene>.transform.txt` and apply it.) Pass
-    // the fetch/parse timings through so the viewer's IO tab shows them,
-    // and forward the bench spec (if any) so `?bench=1` triggers the
-    // headless fixed-orbit benchmark.
+    // Forward the per-frame fetch/parse timings to the viewer's IO tab,
+    // and the bench spec (if any) so `?bench=1` triggers the headless
+    // fixed-orbit benchmark.
     let bench = bench_from_query(&win);
     if let Some(spec) = bench {
         log(&format!(
@@ -150,8 +171,23 @@ pub async fn start() -> Result<(), JsValue> {
             spec.warmup, spec.timed
         ));
     }
-    gsplat_viewer::run_app_with_options(gaussians, glam::Mat4::IDENTITY, io, bench);
+    gsplat_viewer::run_app_with_options(gaussians, transform.inverse(), io, bench, init_scale);
     Ok(())
+}
+
+/// Fetch and parse the sidecar at `url`. Returns `None` on any failure
+/// (404, network error, parse failure) — callers fall through to the
+/// identity transform + default `init_scale = 1.0`.
+async fn fetch_sidecar(win: &web_sys::Window, url: &str) -> Option<gsplat_io::ScenePose> {
+    let resp_value = JsFuture::from(win.fetch_with_str(url)).await.ok()?;
+    let resp: Response = resp_value.dyn_into().ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let array_buffer = JsFuture::from(resp.array_buffer().ok()?).await.ok()?;
+    let bytes = js_sys::Uint8Array::new(&array_buffer).to_vec();
+    let text = std::str::from_utf8(&bytes).ok()?;
+    gsplat_io::parse_pose_text(text)
 }
 
 fn scene_url_from_query(win: &web_sys::Window) -> Option<String> {
