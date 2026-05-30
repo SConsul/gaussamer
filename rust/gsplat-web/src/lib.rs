@@ -1,6 +1,6 @@
 #![cfg(target_arch = "wasm32")]
 
-use gsplat_profiler::IoTimings;
+use gsplat_viewer::IoTimings;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;

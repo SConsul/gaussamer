@@ -7,15 +7,19 @@ use web_time::Instant;
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use glam::{Mat4, Vec3};
-use gsplat_profiler::{FrameStats, IoTimings};
 use gsplat_render::{Bbox, Camera, Renderer, SplatsResources};
 use gsplat_types::Gaussians;
+use vantage::FrameStats;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
+
+pub use crate::io_timings::IoTimings;
+
+mod io_timings;
 
 #[derive(Clone, Copy)]
 struct Orbit {
@@ -1173,7 +1177,7 @@ fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
         ui.add_space(4.0);
 
         ui.label(egui::RichText::new("Memory").strong());
-        if let Some(rss) = gsplat_profiler::current_rss_bytes() {
+        if let Some(rss) = vantage::current_memory_bytes() {
             ui.label(format!("process RSS:    {:7.1} MB", rss as f64 / 1e6));
         }
         let gauss_bytes = state.gaussians.count() as f64 * 64.0;

@@ -3,7 +3,7 @@ fn main() {
     use std::env;
     use std::path::PathBuf;
 
-    use gsplat_profiler::IoTimings;
+    use gsplat_viewer::IoTimings;
 
     let scene_path: PathBuf = env::args().nth(1).unwrap().into();
     let (gaussians, pose) = gsplat_io::read_scene_with_pose(&scene_path);

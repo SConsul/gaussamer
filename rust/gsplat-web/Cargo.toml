@@ -29,7 +29,6 @@ lod = ["gsplat-render/lod", "gsplat-viewer/lod"]
 console_error_panic_hook.workspace = true
 glam.workspace = true
 gsplat-io.workspace = true
-gsplat-profiler.workspace = true
 # gsplat-render listed as a direct dep (in addition to its transitive
 # pull-in via gsplat-viewer) so that the `[features]` passthrough below
 # can target it — Cargo features can only forward to direct dependencies.

@@ -1050,18 +1050,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gsplat-profiler"
-version = "0.1.0"
-dependencies = [
- "hdrhistogram",
- "memory-stats",
- "tracing",
- "tracing-chrome",
- "tracing-subscriber",
- "web-time",
-]
-
-[[package]]
 name = "gsplat-py"
 version = "0.1.0"
 dependencies = [
@@ -1116,10 +1104,10 @@ dependencies = [
  "egui-winit",
  "glam",
  "gsplat-io",
- "gsplat-profiler",
  "gsplat-render",
  "gsplat-types",
  "pollster",
+ "vantage",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1135,7 +1123,6 @@ dependencies = [
  "console_error_panic_hook",
  "glam",
  "gsplat-io",
- "gsplat-profiler",
  "gsplat-render",
  "gsplat-viewer",
  "js-sys",
@@ -1371,6 +1358,15 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "itertools"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "itoa"
@@ -2294,6 +2290,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "puffin"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84b514d95a258be801fde8a1ff1c974f4a4841d9750f5d1d6690fc07a5ad4049"
+dependencies = [
+ "anyhow",
+ "byteorder",
+ "cfg-if",
+ "itertools",
+ "parking_lot",
+]
+
+[[package]]
 name = "pulldown-cmark"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3042,6 +3051,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-wasm"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4575c663a174420fa2d78f4108ff68f65bf2fbb7dd89f33749b6e826b3626e07"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3127,6 +3147,32 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vantage"
+version = "0.1.0"
+dependencies = [
+ "hdrhistogram",
+ "js-sys",
+ "memory-stats",
+ "puffin",
+ "tracing",
+ "tracing-chrome",
+ "tracing-subscriber",
+ "tracing-wasm",
+ "vantage-macros",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
+name = "vantage-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
 
 [[package]]
 name = "vello_common"

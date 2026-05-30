@@ -32,7 +32,6 @@ egui-wgpu.workspace = true
 egui-winit.workspace = true
 glam.workspace = true
 gsplat-io.workspace = true
-gsplat-profiler.workspace = true
 gsplat-render.workspace = true
 gsplat-types.workspace = true
 web-time.workspace = true
@@ -41,8 +40,10 @@ winit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster.workspace = true
+vantage = { workspace = true, features = ["mac"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+vantage = { workspace = true, features = ["web"] }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = [
