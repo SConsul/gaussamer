@@ -216,7 +216,9 @@ fn bench_scene(
     let load_resident_mb = (mem_after.saturating_sub(mem_before)) as f64 / (1024.0 * 1024.0);
     let bbox = Bbox::from_positions_robust(resources.positions());
     let bbox_diag = bbox.diag();
-    let init_scale = pose.init_scale.unwrap_or(1.0);
+    // Sidecar may pin the close-up radius explicitly; bench uses that
+    // when present and falls back to `diag · 1.5` otherwise.
+    let radius_scale = camera_radius_scale(pose.camera, bbox_diag);
 
     let texture = renderer.make_output_texture(viewport.0, viewport.1);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -226,8 +228,8 @@ fn bench_scene(
     // window (otherwise e.g. Flythrough's `hold_close` quarter would
     // shrink to a handful of frames). Warmup just hammers the first
     // frame; timed spans t ∈ [0, 1) evenly across `timed` samples.
-    let warmup_cameras = canned_trajectory(&bbox, warmup.max(1), viewport, trajectory, init_scale);
-    let cameras_with_r = canned_trajectory(&bbox, timed, viewport, trajectory, init_scale);
+    let warmup_cameras = canned_trajectory(&bbox, warmup.max(1), viewport, trajectory, radius_scale);
+    let cameras_with_r = canned_trajectory(&bbox, timed, viewport, trajectory, radius_scale);
 
     // Warm up the GPU pipeline + driver caches. RenderTimings isn't must_use,
     // so we just discard the return value.
@@ -351,8 +353,8 @@ fn bench_scene(
 fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir: &Path) {
     let (gaussians, pose) = read_scene_with_pose(scene);
     let bbox = Bbox::from_positions_robust(&gaussians.positions);
-    let init_scale = pose.init_scale.unwrap_or(1.0);
-    let camera = canned_orbit(&bbox, 1, viewport, init_scale).pop().unwrap();
+    let radius_scale = camera_radius_scale(pose.camera, bbox.diag());
+    let camera = canned_orbit(&bbox, 1, viewport, radius_scale).pop().unwrap();
     let pixels = renderer.render_splats(
         &gaussians,
         pose.transform.inverse(),
@@ -553,7 +555,7 @@ fn flythrough_phase(t: f32) -> Phase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 enum Trajectory {
     /// Constant-distance horizontal orbit (the historical bench camera).
-    /// `radius = 1.5 · bbox_diag · init_scale`. Same camera that locks the
+    /// `radius = 1.5 · bbox_diag · radius_scale`. Same camera that locks the
     /// goldens.
     Orbit,
     /// Static yaw; radius shrinks from 1.5 · diag down to 0.3 · diag over
@@ -565,7 +567,7 @@ enum Trajectory {
     /// frames are at default zoom, half at zoomed-in levels.
     ZoomOrbit,
     /// Four-phase flythrough that exercises both regimes a user actually
-    /// hits: hold close (`init_scale · 1.5 · diag`), fly out to the bbox-edge
+    /// hits: hold close (`radius_scale · 1.5 · diag`), fly out to the bbox-edge
     /// view (`1.5 · diag`), hold far, fly back in. Yaw sweeps one full
     /// revolution across the whole trajectory. Each phase gets one quarter
     /// of the timed frames; per-phase p50/p95 are reported separately so
@@ -574,11 +576,11 @@ enum Trajectory {
 }
 
 impl Trajectory {
-    fn camera_at(self, bbox: &Bbox, t: f32, viewport: (u32, u32), init_scale: f32) -> (Camera, f32) {
+    fn camera_at(self, bbox: &Bbox, t: f32, viewport: (u32, u32), radius_scale: f32) -> (Camera, f32) {
         // `t` in [0, 1) is the trajectory parameter. Returns the camera and
         // the orbit `radius` so a caller can compute adaptive foveated.
-        // `init_scale` multiplies the radius (sourced from the scene's
-        // sidecar `init_scale:`) so per-scene starting distance carries
+        // `radius_scale` multiplies the radius (sourced from the scene's
+        // sidecar `radius_scale:`) so per-scene starting distance carries
         // through to the bench-locked goldens.
         let aspect = viewport.0 as f32 / viewport.1 as f32;
         let target = bbox.center();
@@ -588,14 +590,14 @@ impl Trajectory {
         let far = diag * 100.0;
         let pitch = 0.2_f32;
         let (yaw, radius) = match self {
-            Self::Orbit => (t * std::f32::consts::TAU, diag * 1.5 * init_scale),
+            Self::Orbit => (t * std::f32::consts::TAU, diag * 1.5 * radius_scale),
             // Smooth zoom: radius_t = lerp(1.5, 0.3, t)
-            Self::ZoomIn => (0.0, diag * (1.5 + (0.3 - 1.5) * t) * init_scale),
+            Self::ZoomIn => (0.0, diag * (1.5 + (0.3 - 1.5) * t) * radius_scale),
             // Orbit yaw + zoom: yaw makes one full revolution while
             // radius cycles 1.5 → 0.5 → 1.5 once.
             Self::ZoomOrbit => {
                 let yaw = t * std::f32::consts::TAU;
-                let r = diag * (1.0 + 0.5 * (yaw).cos()) * init_scale;
+                let r = diag * (1.0 + 0.5 * (yaw).cos()) * radius_scale;
                 (yaw, r)
             }
             // Four-phase flythrough. Yaw is linear across the whole [0, 1]
@@ -608,7 +610,7 @@ impl Trajectory {
             //   phase 3  [0.75, 1.00) — fly in  (smoothstep far → close)
             Self::Flythrough => {
                 let yaw = t * std::f32::consts::TAU;
-                let close = diag * 1.5 * init_scale;
+                let close = diag * 1.5 * radius_scale;
                 let far = diag * 1.5;
                 let r = match flythrough_phase(t) {
                     Phase::HoldClose => close,
@@ -647,23 +649,35 @@ fn canned_trajectory(
     n: usize,
     viewport: (u32, u32),
     kind: Trajectory,
-    init_scale: f32,
+    radius_scale: f32,
 ) -> Vec<(Camera, f32)> {
     (0..n)
         .map(|i| {
             let t = (i as f32) / (n.max(1) as f32);
-            kind.camera_at(bbox, t, viewport, init_scale)
+            kind.camera_at(bbox, t, viewport, radius_scale)
         })
         .collect()
 }
 
 /// Backward-compat helper for the lock_golden + compare_golden paths, which
 /// only ever use a single frame from the orbit trajectory.
-fn canned_orbit(bbox: &Bbox, n: usize, viewport: (u32, u32), init_scale: f32) -> Vec<Camera> {
-    canned_trajectory(bbox, n, viewport, Trajectory::Orbit, init_scale)
+fn canned_orbit(bbox: &Bbox, n: usize, viewport: (u32, u32), radius_scale: f32) -> Vec<Camera> {
+    canned_trajectory(bbox, n, viewport, Trajectory::Orbit, radius_scale)
         .into_iter()
         .map(|(c, _r)| c)
         .collect()
+}
+
+/// Convert the optional sidecar [`gsplat_io::CameraPose`] to a bench
+/// "radius scale" — `radius / (diag · 1.5)`, i.e. a multiplier on the
+/// historical bench default radius. `None` → 1.0. Lets the existing
+/// trajectory math keep its scalar-multiplier shape while still
+/// honouring the explicit-radius authoring path.
+fn camera_radius_scale(camera: Option<gsplat_io::CameraPose>, bbox_diag: f32) -> f32 {
+    match camera.and_then(|c| c.radius) {
+        Some(r) if bbox_diag > 0.0 => r / (bbox_diag * 1.5),
+        _ => 1.0,
+    }
 }
 
 /// Same adaptive-foveated policy the viewer uses: 0 at default load distance,

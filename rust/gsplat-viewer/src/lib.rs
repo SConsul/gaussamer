@@ -69,23 +69,29 @@ struct Orbit {
 }
 
 impl Orbit {
-    fn from_bbox(bbox: &Bbox, init_scale: f32) -> Self {
+    /// Build the load-time orbit. `camera` is the optional sidecar
+    /// override: any of its `Option` fields supplied → that value
+    /// wins. Anything left as `None` → bbox-derived default (radius =
+    /// `diag · 1.5`, yaw/pitch/roll = 0, target = `bbox.center()`).
+    /// Authors typically only fill `radius` to tighten the framing
+    /// on scenes where `bbox_diag` is inflated by outlier splats.
+    fn from_bbox(bbox: &Bbox, camera: Option<gsplat_io::CameraPose>) -> Self {
         let diag = bbox.diag();
-        // `init_scale` is the per-scene multiplier on the historical
-        // default radius (`diag * 1.5`). Sidecars use it to pull the
-        // start camera inward when the bbox is dominated by background
-        // splats and the foreground subject lives near the centre — e.g.
-        // sutro_tower's surrounding city panorama drowns the tower at
-        // the bbox-diag default radius. 1.0 = unchanged.
+        let cam = camera.unwrap_or_default();
+        let radius = cam.radius.unwrap_or(diag * 1.5);
+        let yaw = cam.yaw_deg.unwrap_or(0.0).to_radians();
+        let pitch = cam.pitch_deg.unwrap_or(0.0).to_radians();
+        let roll = cam.roll_deg.unwrap_or(0.0).to_radians();
+        let target = bbox.center() + cam.target_offset;
         Self {
             far: diag * 100.0,
             fov_y: 60_f32.to_radians(),
             near: diag * 0.01,
-            pitch: 0.0,
-            radius: diag * 1.5 * init_scale,
-            roll: 0.0,
-            target: bbox.center(),
-            yaw: 0.0,
+            pitch,
+            radius,
+            roll,
+            target,
+            yaw,
         }
     }
 
@@ -394,9 +400,11 @@ pub struct App {
     io_seed: IoTimings,
     /// `Some` when the launcher requested headless bench mode.
     bench: Option<BenchSpec>,
-    /// Multiplier on the orbit's default radius — sourced from the
-    /// scene's `init_scale:` sidecar key (or 1.0 if absent).
-    init_scale: f32,
+    /// Optional explicit load-time camera sourced from the scene's
+    /// `<scene>.transform.txt` sidecar (`camera_radius` etc.).
+    /// `None` → use the bbox-derived defaults in
+    /// [`Orbit::from_bbox`].
+    camera_pose: Option<gsplat_io::CameraPose>,
     /// Optional shared slot for streaming updates. The launcher hands
     /// the producer-side back to its own spawned task; the viewer
     /// drains it every frame.
@@ -409,7 +417,7 @@ impl App {
         sh_rot_inv: Mat4,
         io_seed: IoTimings,
         bench: Option<BenchSpec>,
-        init_scale: f32,
+        camera_pose: Option<gsplat_io::CameraPose>,
         pending_scene: Option<SceneUpdate>,
     ) -> Self {
         Self {
@@ -419,7 +427,7 @@ impl App {
             state: None,
             io_seed,
             bench,
-            init_scale,
+            camera_pose,
             pending_scene,
         }
     }
@@ -446,25 +454,26 @@ impl App {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
-    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, 1.0, None);
+    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, None, None);
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
-    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, 1.0, None);
+    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, None, None);
 }
 
 /// Back-compat shim: same as [`run_app_with_options`] with `bench = None`,
-/// `init_scale = 1.0`, no streaming update channel.
+/// no sidecar camera pose, no streaming update channel.
 pub fn run_app_with_io(gaussians: Gaussians, sh_rot_inv: Mat4, io_seed: IoTimings) {
-    run_app_with_options(gaussians, sh_rot_inv, io_seed, None, 1.0, None);
+    run_app_with_options(gaussians, sh_rot_inv, io_seed, None, None, None);
 }
 
 /// Launch the viewer with a pre-populated [`IoTimings`] from the caller
 /// (e.g. gsplat-web fills in `fetch_ms` + `parse_ms` before launching),
 /// an optional [`BenchSpec`] that drives a headless fixed-orbit bench,
-/// `init_scale` (per-scene multiplier on the default orbit radius), and
-/// an optional [`SceneUpdate`] producer the streaming load path uses to
+/// an optional [`gsplat_io::CameraPose`] sourced from the scene's
+/// sidecar (any subset of yaw/pitch/roll/radius/target-offset), and an
+/// optional [`SceneUpdate`] producer the streaming load path uses to
 /// push the full-quality scene once SH-rest finishes decoding (the
 /// viewer launches with a partial SH-0 snapshot and the redraw loop
 /// swaps in the new resources when the slot fills).
@@ -474,11 +483,11 @@ pub fn run_app_with_options(
     sh_rot_inv: Mat4,
     io_seed: IoTimings,
     bench: Option<BenchSpec>,
-    init_scale: f32,
+    camera_pose: Option<gsplat_io::CameraPose>,
     pending_scene: Option<SceneUpdate>,
 ) {
     let event_loop = EventLoop::new().unwrap();
-    let mut app = App::new(gaussians, sh_rot_inv, io_seed, bench, init_scale, pending_scene);
+    let mut app = App::new(gaussians, sh_rot_inv, io_seed, bench, camera_pose, pending_scene);
     event_loop.run_app(&mut app).unwrap();
 }
 
@@ -488,12 +497,12 @@ pub fn run_app_with_options(
     sh_rot_inv: Mat4,
     io_seed: IoTimings,
     bench: Option<BenchSpec>,
-    init_scale: f32,
+    camera_pose: Option<gsplat_io::CameraPose>,
     pending_scene: Option<SceneUpdate>,
 ) {
     use winit::platform::web::EventLoopExtWebSys;
     let event_loop = EventLoop::new().unwrap();
-    let app = App::new(gaussians, sh_rot_inv, io_seed, bench, init_scale, pending_scene);
+    let app = App::new(gaussians, sh_rot_inv, io_seed, bench, camera_pose, pending_scene);
     event_loop.spawn_app(app);
 }
 
@@ -515,7 +524,7 @@ async fn build_state(
     sh_rot_inv: Mat4,
     io_seed: IoTimings,
     bench: Option<BenchSpec>,
-    init_scale: f32,
+    camera_pose: Option<gsplat_io::CameraPose>,
     pending_scene: Option<SceneUpdate>,
 ) -> State {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -629,7 +638,7 @@ async fn build_state(
     // the camera where the interesting geometry actually is.
     let bbox = Bbox::from_positions_robust(&gaussians.positions);
     let bbox_diag = bbox.diag();
-    let orbit = Orbit::from_bbox(&bbox, init_scale);
+    let orbit = Orbit::from_bbox(&bbox, camera_pose);
     let initial_orbit = orbit;
     // If a transform sidecar was applied, feed its inverse to the renderer
     // so SH view-direction rotates back into the pre-transform frame.
@@ -716,7 +725,7 @@ impl ApplicationHandler for App {
         let sh_rot_inv = self.sh_rot_inv;
         let io_seed = self.io_seed.clone();
         let bench = self.bench;
-        let init_scale = self.init_scale;
+        let camera_pose = self.camera_pose;
         let pending_scene = self.pending_scene.clone();
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -727,7 +736,7 @@ impl ApplicationHandler for App {
                 sh_rot_inv,
                 io_seed,
                 bench,
-                init_scale,
+                camera_pose,
                 pending_scene,
             ));
             self.state = Some(state);
@@ -743,7 +752,7 @@ impl ApplicationHandler for App {
                     sh_rot_inv,
                     io_seed,
                     bench,
-                    init_scale,
+                    camera_pose,
                     pending_scene,
                 )
                 .await;
