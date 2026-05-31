@@ -340,6 +340,11 @@ const fn sh_degree_of(r: &FrameRecord) -> f64 {
 }
 
 struct State {
+    /// Robust-bbox center captured at scene load. Reference for the
+    /// "save camera" hotkey: `camera_target_offset = orbit.target -
+    /// bbox_center`. Authors drag the camera, press `C`, and paste the
+    /// printed pose into the sidecar.
+    bbox_center: Vec3,
     /// Robust-bbox diagonal captured at scene load; reference for the
     /// adaptive foveated-strength ramp (engage as user zooms inside the
     /// scene).
@@ -671,6 +676,7 @@ async fn build_state(
     let now = Instant::now();
     vantage::enable();
     State {
+        bbox_center: bbox.center(),
         bbox_diag,
         drag: false,
         egui_ctx,
@@ -830,6 +836,15 @@ impl ApplicationHandler for App {
                 KeyCode::KeyL if !state.expanded => state.orbit.yaw -= ROT_STEP_RAD,
                 KeyCode::KeyU if !state.expanded => state.orbit.roll -= ROT_STEP_RAD,
                 KeyCode::KeyO if !state.expanded => state.orbit.roll += ROT_STEP_RAD,
+                // "C" for Camera — print the current orbit as a
+                // `<scene>.transform.txt` sidecar block. Authors
+                // position the view interactively, press C, and paste
+                // the output into the sidecar to bake the load-time
+                // camera. Fires on initial press only — repeats just
+                // spam stdout.
+                KeyCode::KeyC if !state.expanded && !is_repeat => {
+                    print_camera_sidecar(state);
+                }
                 _other => handled = false,
             }
             if handled {
@@ -930,6 +945,45 @@ impl ApplicationHandler for App {
             _unhandled => {}
         }
     }
+}
+
+/// Format the current orbit as a [`gsplat_io::CameraPose`] sidecar
+/// block + log it. Native: `eprintln!` so it ends up on the terminal
+/// where users grep it. Wasm: `console.log` so it's copy-pasteable
+/// from the browser devtools. Either way the text is ready to drop
+/// into `<scene>.transform.txt` underneath the 4×4 matrix block.
+fn print_camera_sidecar(state: &State) {
+    let o = state.orbit;
+    let target_offset = o.target - state.bbox_center;
+    // `target_offset` is the user-meaningful "how far has the look-at
+    // moved from bbox center?". Round small components to zero so a
+    // clean drag-and-press gives `0 0 0` instead of float noise.
+    let snap = |v: f32| if v.abs() < 1e-3 { 0.0 } else { v };
+    let yaw_deg = o.yaw.to_degrees();
+    let pitch_deg = o.pitch.to_degrees();
+    let roll_deg = o.roll.to_degrees();
+    let radius = o.radius;
+    let block = format!(
+        "# Paste into <scene>.transform.txt under the 4x4 block.\n\
+         camera_target_offset: {:.3} {:.3} {:.3}\n\
+         camera_yaw_deg: {:.3}\n\
+         camera_pitch_deg: {:.3}\n\
+         camera_roll_deg: {:.3}\n\
+         camera_radius: {:.3}",
+        snap(target_offset.x),
+        snap(target_offset.y),
+        snap(target_offset.z),
+        snap(yaw_deg),
+        snap(pitch_deg),
+        snap(roll_deg),
+        radius,
+    );
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(
+        "gsplat-viewer: camera sidecar dump\n{block}"
+    )));
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("gsplat-viewer: camera sidecar dump\n{block}");
 }
 
 fn redraw(state: &mut State) {
