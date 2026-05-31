@@ -538,6 +538,58 @@ impl Renderer {
         }
     }
 
+    /// Streaming-load fast path: replace just the `sh_rest_buf` (and
+    /// rebuild the primary bind group, which references it) on an
+    /// existing [`SplatsResources`]. Used by the streaming web flow
+    /// to finalise SH-3 colour after a partial SH-0 launch — avoids
+    /// re-uploading the ~192 MB `gbuf` (positions/rotations/scale/
+    /// opacity/sh_dc), which is identical between the partial and
+    /// the full scene.
+    ///
+    /// Native-only (no `lod_stuff` / `tile_raster_stuff` rewiring
+    /// here — those bind groups also reference `sh_rest_buf`). The
+    /// streaming web path is the only consumer today; tile-raster /
+    /// LOD are opt-in and aren't used in streaming.
+    pub fn swap_sh_rest(
+        &self,
+        resources: &mut SplatsResources,
+        sh_rest: &[f32],
+        sh_degree: gsplat_types::ShDegree,
+    ) {
+        let count = resources.count as usize;
+        let padded = pad_sh_rest_to_deg3(sh_rest, count, sh_degree);
+        resources.sh_rest_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splats.sh_rest"),
+                contents: bytemuck::cast_slice(&padded),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        resources.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("splats.bind_group"),
+            layout: &self.splats_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: resources.ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: resources.gbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: resources.sort_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: resources.sh_rest_buf.as_entire_binding(),
+                },
+            ],
+        });
+        resources.sh_degree = sh_degree.get();
+    }
+
     /// Build GPU buffers + the CPU-side state needed for per-frame sort/cull.
     /// `positions` is cloned into [`SplatsResources`] so the caller can drop
     /// the rest of [`Gaussians`] right after — sh_rest / rotation / scale /
@@ -2590,16 +2642,23 @@ const fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
     }
 }
 
-fn pad_sh_rest_to_deg3(sh_rest: &[f32], count: usize, degree: gsplat_types::ShDegree) -> Vec<f32> {
+fn pad_sh_rest_to_deg3<'a>(
+    sh_rest: &'a [f32],
+    count: usize,
+    degree: gsplat_types::ShDegree,
+) -> std::borrow::Cow<'a, [f32]> {
     let rest_per = degree.rest_floats_per_gaussian();
     if rest_per == 0 {
         // VS never reads sh_rest at sh_degree=0, but the binding still needs a
         // backing buffer with some size — return the smallest possible stub.
-        return vec![0.0_f32; 4];
+        return std::borrow::Cow::Owned(vec![0.0_f32; 4]);
     }
     assert_eq!(sh_rest.len(), count * rest_per);
     if rest_per == 45 {
-        return sh_rest.to_vec();
+        // The "padding" is identity at SH-3 — just borrow. Avoids a
+        // ~360 MB memcpy of the caller's `sh_rest` on sutro-class
+        // scenes, which used to dominate `build_resources_ms`.
+        return std::borrow::Cow::Borrowed(sh_rest);
     }
     panic!(
         "sh_degree {} pad-to-45 not implemented; seed corpus only has 0 and 3",
