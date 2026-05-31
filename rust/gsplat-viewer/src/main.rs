@@ -7,13 +7,12 @@ fn main() {
 
     let scene_path: PathBuf = env::args().nth(1).unwrap().into();
     let (gaussians, pose) = gsplat_io::read_scene_with_pose(&scene_path);
-    let init_scale = pose.init_scale.unwrap_or(1.0);
     gsplat_viewer::run_app_with_options(
         gaussians,
         pose.transform.inverse(),
         IoTimings::default(),
         None,
-        init_scale,
+        pose.camera,
         None,
     );
 }

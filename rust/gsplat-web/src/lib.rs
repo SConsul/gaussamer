@@ -94,27 +94,27 @@ pub async fn start() -> Result<(), JsValue> {
     let start = Instant::now();
 
     // Fetch the sidecar first — it's a few hundred bytes, and the
-    // transform + `init_scale` it carries are needed before we can
+    // transform + camera pose it carries are needed before we can
     // launch the viewer.
     let sidecar_url = format!("{scene_url}.transform.txt");
-    let (transform, init_scale) = match fetch_sidecar(&win, &sidecar_url).await {
+    let (transform, camera_pose) = match fetch_sidecar(&win, &sidecar_url).await {
         Some(pose) => {
             log(&format!(
-                "gsplat-web: io.sidecar={sidecar_url} transform={}, init_scale={:?}",
+                "gsplat-web: io.sidecar={sidecar_url} transform={}, camera={:?}",
                 if pose.transform == glam::Mat4::IDENTITY {
                     "identity"
                 } else {
                     "non-identity"
                 },
-                pose.init_scale,
+                pose.camera,
             ));
-            (pose.transform, pose.init_scale.unwrap_or(1.0))
+            (pose.transform, pose.camera)
         }
         None => {
             log(&format!(
                 "gsplat-web: io.sidecar={sidecar_url} (missing or unparseable)"
             ));
-            (glam::Mat4::IDENTITY, 1.0)
+            (glam::Mat4::IDENTITY, None)
         }
     };
 
@@ -143,13 +143,13 @@ pub async fn start() -> Result<(), JsValue> {
     }
 
     if streaming {
-        launch_streaming(resp, transform, init_scale, bench, fetch_start, start).await?;
+        launch_streaming(resp, transform, camera_pose, bench, fetch_start, start).await?;
     } else {
         launch_eager(
             &resp,
             &scene_url,
             transform,
-            init_scale,
+            camera_pose,
             bench,
             fetch_start,
             start,
@@ -182,7 +182,7 @@ pub async fn start() -> Result<(), JsValue> {
 async fn launch_streaming(
     resp: Response,
     transform: glam::Mat4,
-    init_scale: f32,
+    camera_pose: Option<gsplat_io::CameraPose>,
     bench: Option<gsplat_viewer::BenchSpec>,
     fetch_start: Instant,
     start: Instant,
@@ -330,7 +330,7 @@ async fn launch_streaming(
         transform.inverse(),
         io,
         bench,
-        init_scale,
+        camera_pose,
         Some(pending),
     );
     Ok(())
@@ -340,7 +340,7 @@ async fn launch_eager(
     resp: &Response,
     scene_url: &str,
     transform: glam::Mat4,
-    init_scale: f32,
+    camera_pose: Option<gsplat_io::CameraPose>,
     bench: Option<gsplat_viewer::BenchSpec>,
     fetch_start: Instant,
     start: Instant,
@@ -383,7 +383,7 @@ async fn launch_eager(
         transform.inverse(),
         io,
         bench,
-        init_scale,
+        camera_pose,
         None,
     );
     Ok(())
@@ -423,7 +423,7 @@ fn log_event(ev: DecodeEvent, fetch_start: Instant) {
 
 /// Fetch and parse the sidecar at `url`. Returns `None` on any failure
 /// (404, network error, parse failure) — callers fall through to the
-/// identity transform + default `init_scale = 1.0`.
+/// identity transform + default camera pose.
 async fn fetch_sidecar(win: &web_sys::Window, url: &str) -> Option<gsplat_io::ScenePose> {
     let resp_value = JsFuture::from(win.fetch_with_str(url)).await.ok()?;
     let resp: Response = resp_value.dyn_into().ok()?;

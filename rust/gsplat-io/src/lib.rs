@@ -18,22 +18,44 @@ pub fn read_scene(path: &Path) -> Gaussians {
 ///
 /// * `transform` — rigid 4×4 applied to positions + rotations at load
 ///   time. Identity if no sidecar.
-/// * `init_scale` — multiplier on the viewer/bench's default orbit
-///   radius (`bbox_diag * 1.5`). `1.0` keeps the historical default;
-///   `< 1` pulls the camera inward (useful when bbox is dominated by
-///   background splats and the foreground subject lives near the
-///   center). `None` = sidecar omitted the key; caller picks default.
+/// * `camera` — optional explicit initial-view spec (yaw / pitch /
+///   roll / radius / target offset). When `Some`, the viewer's
+///   `Orbit::from_bbox` uses those values directly instead of the
+///   bbox-derived defaults. Authors use this to ship a "good
+///   load-time view" of the scene — the radius/target combo that
+///   bbox heuristics can't infer (e.g. sutro_tower's surrounding
+///   skyline inflates `bbox_diag` so the default `1.5 · diag`
+///   radius lands outside the populated splats; an explicit
+///   `radius = 251` puts the camera inside the city instead).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScenePose {
-    pub init_scale: Option<f32>,
+    pub camera: Option<CameraPose>,
     pub transform: Mat4,
 }
 
 impl ScenePose {
     pub const IDENTITY: Self = Self {
-        init_scale: None,
+        camera: None,
         transform: Mat4::IDENTITY,
     };
+}
+
+/// Optional initial camera authored in `<scene>.transform.txt`.
+/// Every field is independently optional — a sidecar can override
+/// only `radius` (typical case) or only `yaw_deg` + `pitch_deg`
+/// without committing to a full pose. Missing fields fall back to
+/// the viewer's bbox-derived defaults.
+///
+/// `target_offset` is added to `bbox.center()` so authors don't
+/// have to know the absolute world coordinate of the centre — just
+/// the offset that frames the subject.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraPose {
+    pub target_offset: Vec3,
+    pub yaw_deg: Option<f32>,
+    pub pitch_deg: Option<f32>,
+    pub roll_deg: Option<f32>,
+    pub radius: Option<f32>,
 }
 
 /// Back-compat alias for callers that only need the transform matrix —
@@ -96,8 +118,14 @@ pub fn read_scene_bytes(name: &str, bytes: &[u8]) -> Gaussians {
 /// holds:
 /// * 16 whitespace-separated floats in row-major order (the rigid 4×4
 ///   applied to positions + rotations), plus
-/// * optional `key: value` lines for orbit-pose metadata
-///   (`init_scale`, more in the future).
+/// * any subset of these `key: value` lines for the optional
+///   load-time camera pose:
+///     - `camera_target_offset: x y z` — three floats, world-units
+///       offset added to `bbox.center()` (default 0 0 0).
+///     - `camera_yaw_deg: f32`
+///     - `camera_pitch_deg: f32`
+///     - `camera_roll_deg: f32`
+///     - `camera_radius: f32` — distance from target, world units.
 ///
 /// Returns `None` if the sidecar is missing or the matrix block can't
 /// be parsed; the caller falls back to identity + default pose.
@@ -132,10 +160,10 @@ pub fn parse_pose_text(text: &str) -> Option<ScenePose> {
     // Two interleaved formats coexist: bare floats (the 4×4) and
     // `key: value` lines. Lines are line-comment-stripped first; bare
     // floats accumulate into the matrix; `key: value` lines route to
-    // the metadata fields. Order is free — `init_scale` may appear
-    // before or after the matrix.
+    // the metadata fields. Order is free.
     let mut nums: Vec<f32> = Vec::new();
-    let mut init_scale: Option<f32> = None;
+    let mut camera = CameraPose::default();
+    let mut any_camera = false;
     for line in text.lines() {
         let payload = line.split('#').next().unwrap_or("").trim();
         if payload.is_empty() {
@@ -145,7 +173,33 @@ pub fn parse_pose_text(text: &str) -> Option<ScenePose> {
             let key = k.trim();
             let val = v.trim();
             match key {
-                "init_scale" => init_scale = Some(val.parse::<f32>().ok()?),
+                "camera_target_offset" => {
+                    let parts: Vec<f32> = val
+                        .split_ascii_whitespace()
+                        .map(|t| t.parse::<f32>().ok())
+                        .collect::<Option<_>>()?;
+                    if parts.len() != 3 {
+                        return None;
+                    }
+                    camera.target_offset = Vec3::new(parts[0], parts[1], parts[2]);
+                    any_camera = true;
+                }
+                "camera_yaw_deg" => {
+                    camera.yaw_deg = Some(val.parse::<f32>().ok()?);
+                    any_camera = true;
+                }
+                "camera_pitch_deg" => {
+                    camera.pitch_deg = Some(val.parse::<f32>().ok()?);
+                    any_camera = true;
+                }
+                "camera_roll_deg" => {
+                    camera.roll_deg = Some(val.parse::<f32>().ok()?);
+                    any_camera = true;
+                }
+                "camera_radius" => {
+                    camera.radius = Some(val.parse::<f32>().ok()?);
+                    any_camera = true;
+                }
                 _ => return None,
             }
             continue;
@@ -162,7 +216,7 @@ pub fn parse_pose_text(text: &str) -> Option<ScenePose> {
         nums[10], nums[14], nums[3], nums[7], nums[11], nums[15],
     ]);
     Some(ScenePose {
-        init_scale,
+        camera: any_camera.then_some(camera),
         transform,
     })
 }
@@ -219,7 +273,7 @@ mod pose_tests {
         let text = "# top comment\n1 0 0 0\n0 1 0 0  # mid\n0 0 1 0\n0 0 0 1\n";
         let pose = parse_pose_text(text).unwrap();
         assert_eq!(pose.transform, Mat4::IDENTITY);
-        assert_eq!(pose.init_scale, None);
+        assert_eq!(pose.camera, None);
     }
 
     #[test]
@@ -231,11 +285,35 @@ mod pose_tests {
     }
 
     #[test]
-    fn parses_init_scale_with_matrix() {
-        let text = "init_scale: 0.25\n1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1\n";
+    fn parses_camera_radius_only() {
+        let text = "camera_radius: 251\n1 0 0 0\n0 1 0 0\n0 0 1 0\n0 0 0 1\n";
         let pose = parse_pose_text(text).unwrap();
-        assert_eq!(pose.transform, Mat4::IDENTITY);
-        assert_eq!(pose.init_scale, Some(0.25));
+        let cam = pose.camera.unwrap();
+        assert_eq!(cam.radius, Some(251.0));
+        assert_eq!(cam.yaw_deg, None);
+        assert_eq!(cam.target_offset, Vec3::ZERO);
+    }
+
+    #[test]
+    fn parses_full_camera_pose() {
+        let text = "\
+camera_target_offset: 1.5 -2.5 0
+camera_yaw_deg: 45
+camera_pitch_deg: -10
+camera_roll_deg: 0
+camera_radius: 100
+1 0 0 0
+0 1 0 0
+0 0 1 0
+0 0 0 1
+";
+        let pose = parse_pose_text(text).unwrap();
+        let cam = pose.camera.unwrap();
+        assert_eq!(cam.target_offset, Vec3::new(1.5, -2.5, 0.0));
+        assert_eq!(cam.yaw_deg, Some(45.0));
+        assert_eq!(cam.pitch_deg, Some(-10.0));
+        assert_eq!(cam.roll_deg, Some(0.0));
+        assert_eq!(cam.radius, Some(100.0));
     }
 
     #[test]
