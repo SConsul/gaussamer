@@ -936,22 +936,35 @@ fn redraw(state: &mut State) {
     let frame_start = Instant::now();
 
     // Streaming load: drain any scene the launcher pushed since the
-    // last frame, rebuild the GPU resources from it, and swap. One
-    // mutex acquire per frame when the slot is empty (cheap); the
-    // expensive `build_splats_resources` only runs on the frame the
-    // streaming path completes.
+    // last frame. If the new scene differs from the current only in
+    // SH-rest (positions/rotations/etc are identical — true for the
+    // SH-0-partial → SH-3-full streaming swap), take the fast path
+    // and replace just `sh_rest_buf` + the bind group. Saves a
+    // ~192 MB re-upload of `gbuf` versus the full rebuild.
     if let Some(channel) = state.pending_scene.as_ref()
         && let Some(new_gaussians) = channel.take()
     {
         let t = Instant::now();
-        let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
-        new_resources.set_sh_rot_inv(state.sh_rot_inv);
-        new_resources.set_foveated_strength(state.foveated_strength);
-        state.resources = new_resources;
+        let sh_rest_only = state.gaussians.positions.len() == new_gaussians.positions.len()
+            && state.gaussians.sh_degree.get() < new_gaussians.sh_degree.get()
+            && !new_gaussians.sh_rest.is_empty();
+        if sh_rest_only {
+            state.renderer.swap_sh_rest(
+                &mut state.resources,
+                &new_gaussians.sh_rest,
+                new_gaussians.sh_degree,
+            );
+        } else {
+            let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
+            new_resources.set_sh_rot_inv(state.sh_rot_inv);
+            new_resources.set_foveated_strength(state.foveated_strength);
+            state.resources = new_resources;
+        }
         state.gaussians = new_gaussians;
         boot_log(&format!(
-            "scene_swap_ms={:.1}",
-            t.elapsed().as_secs_f64() * 1e3
+            "scene_swap_ms={:.1} path={}",
+            t.elapsed().as_secs_f64() * 1e3,
+            if sh_rest_only { "sh_rest_only" } else { "full" },
         ));
     }
 
