@@ -180,6 +180,11 @@ async fn launch_streaming(
     let mut decoder = StreamingDecoder::new();
     let mut bytes_received: u64 = 0;
     let mut first_renderable_ms: Option<f64> = None;
+    // Reusable scratch buffer for the JS Uint8Array → wasm linear-memory
+    // copy. Avoids a `Vec::with_capacity + grow` cycle per chunk; the
+    // browser hands us ~16-64 KB chunks at a time and we'd otherwise
+    // hit the allocator hundreds of times for a sutro-class file.
+    let mut scratch: Vec<u8> = Vec::with_capacity(1 << 16);
 
     // Phase 1: drain until SH-0 fields are all in.
     while first_renderable_ms.is_none() {
@@ -194,9 +199,9 @@ async fn launch_streaming(
             ));
         }
         let value = js_sys::Reflect::get(&result_obj, &"value".into())?;
-        let chunk = Uint8Array::new(&value).to_vec();
+        let chunk = copy_uint8_array_into(&value, &mut scratch);
         bytes_received += chunk.len() as u64;
-        for ev in decoder.extend(&chunk) {
+        for ev in decoder.extend(chunk) {
             log_event(ev, fetch_start);
             if let DecodeEvent::StreamReady {
                 renderable_now: true,
@@ -257,6 +262,9 @@ async fn launch_streaming(
     // the full scene through to the viewer.
     wasm_bindgen_futures::spawn_local(async move {
         let mut bytes_received = bytes_so_far;
+        // Hand the phase-1 scratch buffer off to the continuation — it
+        // already has the capacity needed for typical chunks.
+        let mut scratch = scratch;
         while !decoder.is_done() {
             let result = match JsFuture::from(reader.read()).await {
                 Ok(v) => v,
@@ -278,9 +286,9 @@ async fn launch_streaming(
                 Ok(v) => v,
                 Err(_) => return,
             };
-            let chunk = Uint8Array::new(&value).to_vec();
+            let chunk = copy_uint8_array_into(&value, &mut scratch);
             bytes_received += chunk.len() as u64;
-            for ev in decoder.extend(&chunk) {
+            for ev in decoder.extend(chunk) {
                 log_event(ev, fetch_start);
             }
         }
@@ -372,6 +380,29 @@ async fn launch_eager(
         None,
     );
     Ok(())
+}
+
+/// Copy a `Uint8Array` (JS-side) into the caller-provided scratch
+/// `Vec` (wasm linear memory), reusing the existing allocation when
+/// possible. Returns a slice borrowed from `scratch` covering exactly
+/// the chunk's bytes. The browser hands us many small chunks during a
+/// streaming fetch; recycling one `Vec` avoids hundreds of allocations
+/// per file.
+fn copy_uint8_array_into<'a>(value: &JsValue, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    let arr = Uint8Array::new(value);
+    let len = arr.length() as usize;
+    if scratch.capacity() < len {
+        scratch.reserve(len - scratch.len());
+    }
+    // SAFETY: u8 has no Drop and we're about to overwrite every byte
+    // via `copy_to`. Resize via `set_len` skips the bzero that
+    // `Vec::resize` does, which is the whole point of the scratch
+    // buffer.
+    unsafe {
+        scratch.set_len(len);
+    }
+    arr.copy_to(&mut scratch[..]);
+    scratch.as_slice()
 }
 
 fn log_event(ev: DecodeEvent, fetch_start: Instant) {
