@@ -258,14 +258,33 @@ async fn launch_streaming(
     let pending = gsplat_viewer::SceneUpdate::new();
     let pending_for_task = pending.clone();
 
-    // Phase 2: keep reading until the SH-rest stream lands, then push
-    // the full scene through to the viewer.
+    // Move the SH-0 fields out of the decoder *now*, before phase 2
+    // starts collecting stream 5. We'll feed them back into a new
+    // `Gaussians` once SH-rest is decoded. Saves the
+    // `into_gaussians`-equivalent move at phase 2's end and lets the
+    // worker thread own everything it needs without further locking.
+    let (sh_rest_compressed_size, sh_rest_uncompressed_size) = decoder
+        .sh_rest_stream_size()
+        .expect("decoder past header/toc but no SH-rest TOC entry");
+    let (partial, sh_rest_prefix) = decoder
+        .take_partial()
+        .expect("decoder past FIRST RENDERABLE but no partial");
+    let (num_points, sh_degree_full) = (partial.num_points, gsplat_types::ShDegree::new(3));
+
+    // Phase 2: keep reading until we have all `sh_rest_compressed_size`
+    // bytes of stream 5, then hand off to a rayon worker for decode +
+    // transform + push. Main thread doesn't block on the heavy work.
     wasm_bindgen_futures::spawn_local(async move {
         let mut bytes_received = bytes_so_far;
+        let mut sh_rest_compressed: Vec<u8> = Vec::with_capacity(sh_rest_compressed_size);
+        // Phase 1's final chunk may have spilled the start of stream 5
+        // into the decoder's stream_buf; `take_partial` returned it
+        // to us. Prepend it before continuing the read loop.
+        sh_rest_compressed.extend_from_slice(&sh_rest_prefix);
         // Hand the phase-1 scratch buffer off to the continuation — it
         // already has the capacity needed for typical chunks.
         let mut scratch = scratch;
-        while !decoder.is_done() {
+        while sh_rest_compressed.len() < sh_rest_compressed_size {
             let result = match JsFuture::from(reader.read()).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -279,8 +298,14 @@ async fn launch_streaming(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if done {
-                log("gsplat-web: stream ended before all 6 NGSP streams decoded");
-                return;
+                if sh_rest_compressed.len() < sh_rest_compressed_size {
+                    log(&format!(
+                        "gsplat-web: stream ended early: got {} of {sh_rest_compressed_size} SH-rest bytes",
+                        sh_rest_compressed.len()
+                    ));
+                    return;
+                }
+                break;
             }
             let value = match js_sys::Reflect::get(&result_obj, &"value".into()) {
                 Ok(v) => v,
@@ -288,27 +313,53 @@ async fn launch_streaming(
             };
             let chunk = copy_uint8_array_into(&value, &mut scratch);
             bytes_received += chunk.len() as u64;
-            for ev in decoder.extend(chunk) {
-                log_event(ev, fetch_start);
-            }
+            let want = sh_rest_compressed_size - sh_rest_compressed.len();
+            let take = chunk.len().min(want);
+            sh_rest_compressed.extend_from_slice(&chunk[..take]);
         }
+        let stream_end_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
         let fetch_ns = fetch_start.elapsed().as_nanos() as u64;
         let fetch_ms = fetch_ns as f64 / 1e6;
         vantage::record_io(fetch_ns, bytes_received);
-        // Move (don't clone) the decoded field arrays out of the
-        // decoder — saves ~470 MB of memcpy on a sutro-class SH-3
-        // scene. The decoder is consumed; nothing else needs it now
-        // that all six streams have decoded.
-        let move_start = Instant::now();
-        let mut full_g = decoder.into_gaussians();
-        let move_ms = move_start.elapsed().as_secs_f64() * 1e3;
-        let transform_start = Instant::now();
-        if transform != glam::Mat4::IDENTITY {
-            gsplat_io::apply_transform(&mut full_g, &transform);
-        }
-        let transform_ms = transform_start.elapsed().as_secs_f64() * 1e3;
         log(&format!(
-            "gsplat-web: io.fetch_ms={fetch_ms:.1} io.scene_file_mb={:.2} phase2.move_ms={move_ms:.1} phase2.transform_ms={transform_ms:.1} (full scene queued)",
+            "gsplat-web: stream.5 received at {stream_end_ms:.1} ms (compressed {} B) — dispatching decode to worker",
+            sh_rest_compressed.len()
+        ));
+
+        // Heavy work goes to a wasm-bindgen-rayon worker. Main thread
+        // returns to its event loop and keeps rendering the SH-0
+        // partial without missing frames. When the worker finishes,
+        // the JS-side wakes us back up and we push to the viewer.
+        let worker_start = Instant::now();
+        let (tx, rx) = futures_channel::oneshot::channel::<gsplat_types::Gaussians>();
+        rayon::spawn(move || {
+            let sh_rest = gsplat_io::spz::decode_sh_rest(
+                &sh_rest_compressed,
+                sh_rest_uncompressed_size,
+                num_points,
+                sh_degree_full,
+            );
+            let mut full_g = gsplat_types::Gaussians::new(
+                partial.opacity,
+                partial.positions,
+                partial.rotation,
+                partial.scale,
+                partial.sh_dc,
+                sh_degree_full,
+                sh_rest,
+            );
+            if transform != glam::Mat4::IDENTITY {
+                gsplat_io::apply_transform(&mut full_g, &transform);
+            }
+            let _ = tx.send(full_g);
+        });
+        let Ok(full_g) = rx.await else {
+            log("gsplat-web: phase 2 worker channel dropped");
+            return;
+        };
+        let worker_ms = worker_start.elapsed().as_secs_f64() * 1e3;
+        log(&format!(
+            "gsplat-web: io.fetch_ms={fetch_ms:.1} io.scene_file_mb={:.2} phase2.worker_ms={worker_ms:.1} (full scene queued)",
             bytes_received as f64 / (1024.0 * 1024.0)
         ));
         pending_for_task.push(full_g);
