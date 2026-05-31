@@ -71,6 +71,11 @@ cargo run -p gsplat-serve -r -- ../data/luigi.ply --port 9000
 
 - LMB drag — orbit yaw/pitch
 - Scroll — zoom
+- WASD + QE — fly the orbit target around (camera-relative)
+- I/K, J/L, U/O — pitch / yaw / roll the camera by `ROT_STEP_RAD`
+- C — dump the current camera as a `CameraPose` sidecar block to the
+  browser console (or the native viewer's terminal). Paste into
+  `<scene>.transform.txt` under the 4×4 to bake the load-time view.
 - TAB — toggle the slide-up profiler panel
 - ←/→ — switch profiler tabs
 - P — pause/resume the frame-history capture
