@@ -370,6 +370,10 @@ struct State {
     /// the double-click window reset the orbit to `initial_orbit`.
     last_left_press: Option<Instant>,
     last_mouse: Option<(f64, f64)>,
+    /// Window fully hidden (minimized / other space / covered). While
+    /// set, the continuous redraw loop is parked so a backgrounded
+    /// window neither burns CPU nor records bogus frame timings.
+    occluded: bool,
     orbit: Orbit,
     /// Streaming launchers push a fresh `Gaussians` here when SH-rest
     /// (or any other update) finishes decoding. [`redraw`] drains the
@@ -686,6 +690,7 @@ async fn build_state(
         last_frame_at: now,
         last_left_press: None,
         last_mouse: None,
+        occluded: false,
         orbit,
         pending_scene,
         sh_rot_inv,
@@ -905,7 +910,20 @@ impl ApplicationHandler for App {
                 state.orbit.radius *= (-scroll * 0.1).exp();
                 state.window.request_redraw();
             }
+            // Park the continuous redraw loop while the window is fully
+            // hidden; resume it the moment it's shown again. Under the
+            // default `ControlFlow::Wait` not re-arming a redraw lets the
+            // event loop sleep instead of spinning.
+            WindowEvent::Occluded(occluded) => {
+                state.occluded = occluded;
+                if !occluded {
+                    state.window.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => {
+                if state.occluded {
+                    return;
+                }
                 redraw(state);
                 state.window.request_redraw();
             }
@@ -916,13 +934,6 @@ impl ApplicationHandler for App {
 
 fn redraw(state: &mut State) {
     let frame_start = Instant::now();
-    let dt_ns = frame_start
-        .saturating_duration_since(state.last_frame_at)
-        .as_nanos() as u64;
-    if dt_ns > 0 {
-        state.frame_stats.record_ns(dt_ns);
-    }
-    state.last_frame_at = frame_start;
 
     // Streaming load: drain any scene the launcher pushed since the
     // last frame, rebuild the GPU resources from it, and swap. One
@@ -980,6 +991,20 @@ fn redraw(state: &mut State) {
         }
         wgpu::CurrentSurfaceTexture::Validation => panic!("surface validation"),
     };
+
+    // Record frame cadence only for frames we actually present. The
+    // early-return arms above (Occluded / Timeout / Outdated / Lost)
+    // skip present(), so recording before them would log microsecond
+    // non-frames whenever the loop free-runs unthrottled and blow up
+    // the FPS readout.
+    let dt_ns = frame_start
+        .saturating_duration_since(state.last_frame_at)
+        .as_nanos() as u64;
+    if dt_ns > 0 {
+        state.frame_stats.record_ns(dt_ns);
+    }
+    state.last_frame_at = frame_start;
+
     let view = frame
         .texture
         .create_view(&wgpu::TextureViewDescriptor::default());
