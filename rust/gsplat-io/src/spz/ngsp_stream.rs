@@ -241,6 +241,48 @@ impl StreamingDecoder {
         matches!(self.state, DecoderState::Done { .. })
     }
 
+    /// Take the partial state + any in-flight compressed bytes for the
+    /// next stream out of an SH-0-renderable decoder, destroying it.
+    /// The returned `pending_stream_buf` is the chunks-so-far for the
+    /// stream the decoder was mid-way through (typically the SH-rest
+    /// stream right after FIRST RENDERABLE fires) — callers append
+    /// further network bytes to it before decoding.
+    ///
+    /// Used by the streaming web flow to hand both the already-decoded
+    /// SH-0 arrays AND the start-of-SH-rest bytes the last phase-1
+    /// chunk spilled into a worker thread.
+    pub fn take_partial(&mut self) -> Option<(PartialGaussians, Vec<u8>)> {
+        let state = std::mem::replace(
+            &mut self.state,
+            DecoderState::NeedHeader { buf: Vec::new() },
+        );
+        match state {
+            DecoderState::Streaming {
+                partial,
+                stream_buf,
+                ..
+            } => Some((partial, stream_buf)),
+            DecoderState::Done { partial } => Some((partial, Vec::new())),
+            other => {
+                self.state = other;
+                None
+            }
+        }
+    }
+
+    /// Compressed-byte budget for the SH-rest stream, derived from the
+    /// TOC parsed at header time. Phase-2 callers use this to know how
+    /// many bytes to accumulate before dispatching the heavy decode.
+    pub const fn sh_rest_stream_size(&self) -> Option<(usize, usize)> {
+        match &self.state {
+            DecoderState::Streaming { toc, .. } => {
+                let e = toc[STREAM_IDX_SH];
+                Some((e.compressed_size, e.uncompressed_size))
+            }
+            _ => None,
+        }
+    }
+
     /// Consume a finished decoder and move its decoded field arrays
     /// into a [`Gaussians`] without cloning. Saves the ~470 MB
     /// vector-clone the eager `partial().snapshot()` path would do
@@ -399,6 +441,25 @@ impl Default for StreamingDecoder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Helper for the streaming web flow's phase 2: take the compressed
+/// SH-rest stream, decompress + dequantize, return the dequantized
+/// `Vec<f32>` ready to live on a [`Gaussians.sh_rest`].
+///
+/// Called from a `rayon::spawn` so the heavy ZSTD decode + u8→f32
+/// conversion runs on a worker thread instead of the main thread —
+/// the viewer's redraw loop keeps rendering uninterrupted during the
+/// ~600-1000 ms it takes to land the SH-rest stream over the wire.
+pub fn decode_sh_rest(
+    compressed: &[u8],
+    uncompressed_size: usize,
+    count: usize,
+    sh_degree: ShDegree,
+) -> Vec<f32> {
+    let raw = ngsp::decompress(compressed, uncompressed_size);
+    let rest_per = sh_degree.rest_floats_per_gaussian();
+    ngsp::decode_sh(&raw, count, rest_per)
 }
 
 /// Decode one decompressed stream into the matching field of `partial`.
