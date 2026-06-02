@@ -557,12 +557,12 @@ impl Renderer {
         sh_degree: gsplat_types::ShDegree,
     ) {
         let count = resources.count as usize;
-        let padded = pad_sh_rest_to_deg3(sh_rest, count, sh_degree);
+        let packed = pack_sh_rest_f16(sh_rest, count, sh_degree);
         resources.sh_rest_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("splats.sh_rest"),
-                contents: bytemuck::cast_slice(&padded),
+                contents: bytemuck::cast_slice(&packed),
                 usage: wgpu::BufferUsages::STORAGE,
             });
         resources.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -605,12 +605,12 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&gpu_data),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-        let sh_rest_padded = pad_sh_rest_to_deg3(&gaussians.sh_rest, count, gaussians.sh_degree);
+        let sh_rest_packed = pack_sh_rest_f16(&gaussians.sh_rest, count, gaussians.sh_degree);
         let sh_rest_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("splats.sh_rest"),
-                contents: bytemuck::cast_slice(&sh_rest_padded),
+                contents: bytemuck::cast_slice(&sh_rest_packed),
                 usage: wgpu::BufferUsages::STORAGE,
             });
         let sort_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2642,28 +2642,42 @@ const fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
     }
 }
 
-fn pad_sh_rest_to_deg3<'a>(
-    sh_rest: &'a [f32],
-    count: usize,
-    degree: gsplat_types::ShDegree,
-) -> std::borrow::Cow<'a, [f32]> {
+/// Number of `u32` words a single splat's SH-3 rest occupies once packed as
+/// f16 pairs: 45 coefficients → 23 words (the 46th f16 slot is unused).
+pub(crate) const SH_REST_PAIRS_PER_SPLAT: usize = 23;
+
+/// Pack the SH-rest coefficients as half-precision pairs, two f16 per `u32`.
+///
+/// The renderer is GPU-bandwidth-bound on the SH-3 scenes (the per-frame VS
+/// read of `sh_rest` dominates), so storing the coefficients at half the
+/// width directly halves that read. SH coefficients live in a small range
+/// (≈[-1, 1]); f16's ~3 significant digits are well inside the existing
+/// 8-bit-on-the-wire quantisation, so this is visually lossless.
+///
+/// At SH-0 the VS never reads `sh_rest`, but the binding still needs a
+/// non-empty backing buffer — return a one-word stub.
+fn pack_sh_rest_f16(sh_rest: &[f32], count: usize, degree: gsplat_types::ShDegree) -> Vec<u32> {
+    use rayon::prelude::*;
     let rest_per = degree.rest_floats_per_gaussian();
     if rest_per == 0 {
-        // VS never reads sh_rest at sh_degree=0, but the binding still needs a
-        // backing buffer with some size — return the smallest possible stub.
-        return std::borrow::Cow::Owned(vec![0.0_f32; 4]);
+        return vec![0u32];
     }
+    assert_eq!(rest_per, 45, "only SH-0 and SH-3 corpora are supported");
     assert_eq!(sh_rest.len(), count * rest_per);
-    if rest_per == 45 {
-        // The "padding" is identity at SH-3 — just borrow. Avoids a
-        // ~360 MB memcpy of the caller's `sh_rest` on sutro-class
-        // scenes, which used to dominate `build_resources_ms`.
-        return std::borrow::Cow::Borrowed(sh_rest);
-    }
-    panic!(
-        "sh_degree {} pad-to-45 not implemented; seed corpus only has 0 and 3",
-        degree.get(),
-    );
+    sh_rest
+        .par_chunks_exact(rest_per)
+        .flat_map_iter(|coeffs| {
+            (0..SH_REST_PAIRS_PER_SPLAT).map(move |w| {
+                let lo = half::f16::from_f32(coeffs[2 * w]).to_bits() as u32;
+                // The final word's high half (coefficient 45) has no source;
+                // pad it with zero.
+                let hi = coeffs
+                    .get(2 * w + 1)
+                    .map_or(0, |&c| half::f16::from_f32(c).to_bits() as u32);
+                lo | (hi << 16)
+            })
+        })
+        .collect()
 }
 
 const _: fn() = || {

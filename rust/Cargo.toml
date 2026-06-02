@@ -42,6 +42,7 @@ gsplat-io = { path = "gsplat-io", version = "0.1.0" }
 gsplat-render = { path = "gsplat-render", version = "0.1.0" }
 gsplat-types = { path = "gsplat-types", version = "0.1.0" }
 gsplat-viewer = { path = "gsplat-viewer", version = "0.1.0" }
+half = "2"
 hdrhistogram = "7"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
