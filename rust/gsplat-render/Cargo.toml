@@ -44,10 +44,10 @@ wgpu.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gsplat-gpu-sort.workspace = true
-vantage = { workspace = true, features = ["mac"] }
+vor = { workspace = true, features = ["mac"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-vantage = { workspace = true, features = ["web"] }
+vor = { workspace = true, features = ["web"] }
 
 [dev-dependencies]
 gsplat-io.workspace = true

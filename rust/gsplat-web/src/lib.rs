@@ -320,7 +320,7 @@ async fn launch_streaming(
         let stream_end_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
         let fetch_ns = fetch_start.elapsed().as_nanos() as u64;
         let fetch_ms = fetch_ns as f64 / 1e6;
-        vantage::record_io(fetch_ns, bytes_received);
+        vor::record_io(fetch_ns, bytes_received);
         log(&format!(
             "gsplat-web: stream.5 received at {stream_end_ms:.1} ms (compressed {} B) — dispatching decode to worker",
             sh_rest_compressed.len()
@@ -393,7 +393,7 @@ async fn launch_eager(
     let bytes = Uint8Array::new(&array_buffer).to_vec();
     let fetch_ns = fetch_start.elapsed().as_nanos() as u64;
     let fetch_ms = fetch_ns as f64 / 1e6;
-    vantage::record_io(fetch_ns, bytes.len() as u64);
+    vor::record_io(fetch_ns, bytes.len() as u64);
     let parse_start = Instant::now();
     let mut gaussians = gsplat_io::read_scene_bytes(scene_url, &bytes);
     let parse_ms = parse_start.elapsed().as_secs_f64() * 1e3;

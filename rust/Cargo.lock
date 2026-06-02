@@ -1058,7 +1058,7 @@ dependencies = [
  "ply-rs",
  "rayon",
  "ruzstd",
- "vantage",
+ "vor",
  "web-time",
  "zstd",
 ]
@@ -1088,7 +1088,7 @@ dependencies = [
  "log",
  "pollster",
  "rayon",
- "vantage",
+ "vor",
  "web-time",
  "wgpu",
 ]
@@ -1122,7 +1122,7 @@ dependencies = [
  "gsplat-render",
  "gsplat-types",
  "pollster",
- "vantage",
+ "vor",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1144,7 +1144,7 @@ dependencies = [
  "gsplat-viewer",
  "js-sys",
  "rayon",
- "vantage",
+ "vor",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-rayon",
@@ -3194,36 +3194,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
-name = "vantage"
-version = "0.1.0"
-dependencies = [
- "core-foundation 0.10.1",
- "egui",
- "hdrhistogram",
- "io-kit-sys",
- "js-sys",
- "libc",
- "memory-stats",
- "puffin",
- "tracing",
- "tracing-chrome",
- "tracing-subscriber",
- "tracing-wasm",
- "vantage-macros",
- "web-sys",
- "web-time",
-]
-
-[[package]]
-name = "vantage-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "vello_common"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3254,6 +3224,40 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e1148a42657fbc5280b5092d6ddd8b2ba62062c94992f9affef50d56294da4f"
+dependencies = [
+ "core-foundation 0.10.1",
+ "egui",
+ "hdrhistogram",
+ "io-kit-sys",
+ "js-sys",
+ "libc",
+ "memory-stats",
+ "puffin",
+ "tracing",
+ "tracing-chrome",
+ "tracing-subscriber",
+ "tracing-wasm",
+ "vor-macros",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
+name = "vor-macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2ea2b1a4e65efcdd4ed79853156e6d86faa63b30ea4bf7b9a5fbaf2697c726d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
 
 [[package]]
 name = "walkdir"

@@ -80,7 +80,7 @@ pub fn read_scene_with_pose(path: &Path) -> (Gaussians, ScenePose) {
     if pose.transform != Mat4::IDENTITY {
         apply_transform(&mut g, &pose.transform);
     }
-    vantage::record_io(t.elapsed().as_nanos() as u64, file_bytes);
+    vor::record_io(t.elapsed().as_nanos() as u64, file_bytes);
     (g, pose)
 }
 
@@ -110,7 +110,7 @@ pub fn read_scene_bytes(name: &str, bytes: &[u8]) -> Gaussians {
         Some(other) => panic!("unsupported scene extension: {other}"),
         None => panic!("scene name has no extension: {name}"),
     };
-    vantage::record_io(t.elapsed().as_nanos() as u64, bytes.len() as u64);
+    vor::record_io(t.elapsed().as_nanos() as u64, bytes.len() as u64);
     g
 }
 

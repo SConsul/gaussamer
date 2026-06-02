@@ -9,7 +9,7 @@ use egui_winit::State as EguiState;
 use glam::{Mat4, Vec3};
 use gsplat_render::{Bbox, Camera, Renderer, SplatsResources};
 use gsplat_types::Gaussians;
-use vantage::FrameStats;
+use vor::FrameStats;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -301,9 +301,9 @@ fn foveated_strength_for_zoom(radius: f32, bbox_diag: f32) -> f32 {
 }
 
 /// Per-frame workload signals — gsplat-app-specific metrics that go
-/// alongside vantage's automatic system row (frame_ms / memory_mb /
+/// alongside vor's automatic system row (frame_ms / memory_mb /
 /// io_*). The `frame_ms` field stays for the existing perf_tab; the
-/// Flame tab reads frame timing from vantage instead.
+/// Flame tab reads frame timing from vor instead.
 #[derive(Clone, Copy)]
 struct FrameRecord {
     encode_ms: f64,
@@ -315,12 +315,12 @@ struct FrameRecord {
 
 const FRAME_HISTORY_LEN: usize = 256;
 
-const METRICS: &[vantage::viz::Metric<FrameRecord>] = &[
-    vantage::viz::Metric::new("sort_ms", sort_ms_of, "ms"),
-    vantage::viz::Metric::new("encode_ms", encode_ms_of, "ms"),
-    vantage::viz::Metric::new("submit_ms", submit_ms_of, "ms"),
-    vantage::viz::Metric::new("visible", visible_of, "splats").as_integer(),
-    vantage::viz::Metric::new("sh_degree", sh_degree_of, "").as_integer(),
+const METRICS: &[vor::viz::Metric<FrameRecord>] = &[
+    vor::viz::Metric::new("sort_ms", sort_ms_of, "ms"),
+    vor::viz::Metric::new("encode_ms", encode_ms_of, "ms"),
+    vor::viz::Metric::new("submit_ms", submit_ms_of, "ms"),
+    vor::viz::Metric::new("visible", visible_of, "splats").as_integer(),
+    vor::viz::Metric::new("sh_degree", sh_degree_of, "").as_integer(),
 ];
 
 const fn sort_ms_of(r: &FrameRecord) -> f64 {
@@ -366,7 +366,7 @@ struct State {
     /// Headless bench driver. `Some` from scene-load until the timed
     /// frames finish + we emit the `bench.*` console log; then `None`.
     bench: Option<BenchState>,
-    flame: vantage::viz::PanelState,
+    flame: vor::viz::PanelState,
     /// Initial orbit at scene load — restored on double-click.
     initial_orbit: Orbit,
     last_anim_at: Instant,
@@ -674,7 +674,7 @@ async fn build_state(
     );
 
     let now = Instant::now();
-    vantage::enable();
+    vor::enable();
     State {
         bbox_center: bbox.center(),
         bbox_diag,
@@ -684,7 +684,7 @@ async fn build_state(
         egui_state,
         expanded: false,
         expansion_t: 0.0,
-        flame: vantage::viz::PanelState::new(vantage::viz::PanelConfig::FRAME_MS),
+        flame: vor::viz::PanelState::new(vor::viz::PanelConfig::FRAME_MS),
         foveated_strength: 0.0,
         frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
         frame_stats: FrameStats::new(),
@@ -1286,7 +1286,7 @@ fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
                 }
             });
         });
-        vantage::viz::show(ui, &mut state.flame, &state.frame_history, METRICS);
+        vor::viz::show(ui, &mut state.flame, &state.frame_history, METRICS);
         ui.separator();
         load_timings_block(ui, &state.io_timings);
         ui.separator();

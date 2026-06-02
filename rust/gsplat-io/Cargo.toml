@@ -27,12 +27,12 @@ web-time.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2.workspace = true
-vantage = { workspace = true, features = ["mac"] }
+vor = { workspace = true, features = ["mac"] }
 # Native: C-bindgen zstd — fast encode + decode.
 zstd.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-vantage = { workspace = true, features = ["web"] }
+vor = { workspace = true, features = ["web"] }
 # Wasm: pure-Rust zstd. Decode-only — encoding (`to_spz` CLI) runs
 # natively. zstd-sys's C bindings can't cross-compile to wasm32.
 ruzstd.workspace = true
