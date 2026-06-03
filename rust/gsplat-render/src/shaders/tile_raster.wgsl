@@ -24,12 +24,32 @@ struct Camera {
     foveated_strength: f32,
 };
 
+// 36 B/splat: pos full-f32, the rest f16 pairs unpacked via unpack2x16float.
 struct GaussianGpu {
-    pos: vec4<f32>,
-    rot: vec4<f32>,
-    sh_dc: vec4<f32>,
-    scale_opacity: vec4<f32>,
+    px: f32, py: f32, pz: f32,
+    rot_wx: u32,     // (quat.w, quat.x)
+    rot_yz: u32,     // (quat.y, quat.z)
+    scale_xy: u32,   // (scale.x, scale.y), already exp'd
+    scale_z_op: u32, // (scale.z, opacity), opacity already sigmoid'd
+    sh_dc_rg: u32,   // (sh_dc.r, sh_dc.g)
+    sh_dc_b: u32,    // (sh_dc.b, _)
 };
+
+fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
+fn g_quat(g: GaussianGpu) -> vec4<f32> {
+    let wx = unpack2x16float(g.rot_wx);
+    let yz = unpack2x16float(g.rot_yz);
+    return vec4<f32>(wx.x, wx.y, yz.x, yz.y);
+}
+fn g_scale(g: GaussianGpu) -> vec3<f32> {
+    let xy = unpack2x16float(g.scale_xy);
+    return vec3<f32>(xy.x, xy.y, unpack2x16float(g.scale_z_op).x);
+}
+fn g_opacity(g: GaussianGpu) -> f32 { return unpack2x16float(g.scale_z_op).y; }
+fn g_sh_dc(g: GaussianGpu) -> vec3<f32> {
+    let rg = unpack2x16float(g.sh_dc_rg);
+    return vec3<f32>(rg.x, rg.y, unpack2x16float(g.sh_dc_b).x);
+}
 
 // `cull` output: visible-count + sort dispatch args. Re-read here to drive
 // tile_assign and the tile-sort finalize.
@@ -193,7 +213,7 @@ fn tile_assign(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let g_idx = sorted_splat_indices[i];
     let g = gaussians[g_idx];
-    let world_pos = g.pos.xyz;
+    let world_pos = g_pos(g);
 
     // Clip-space center.
     let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
@@ -208,8 +228,8 @@ fn tile_assign(@builtin(global_invocation_id) gid: vec3<u32>) {
         -clip_center.w,
     );
 
-    let scale = exp(g.scale_opacity.xyz);
-    let rotation = quat_to_mat3(g.rot);
+    let scale = g_scale(g);
+    let rotation = quat_to_mat3(g_quat(g));
     let m = mat3x3<f32>(rotation[0] * scale.x, rotation[1] * scale.y, rotation[2] * scale.z);
     let cov3d = m * transpose(m);
 
@@ -404,7 +424,7 @@ fn tile_render(
             let s = batch_start + lidx;
             let g_idx = tile_entry_values[s];
             let g = gaussians[g_idx];
-            let world_pos = g.pos.xyz;
+            let world_pos = g_pos(g);
             let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
             // clip.w > 0.01 is guaranteed by tile_assign (which discarded
             // any splat that didn't pass that check).
@@ -413,8 +433,8 @@ fn tile_render(
                 clip_center.y * camera.screen_to_view.y,
                 -clip_center.w,
             );
-            let scale = exp(g.scale_opacity.xyz);
-            let rotation = quat_to_mat3(g.rot);
+            let scale = g_scale(g);
+            let rotation = quat_to_mat3(g_quat(g));
             let m = mat3x3<f32>(rotation[0] * scale.x, rotation[1] * scale.y, rotation[2] * scale.z);
             let cov3d = m * transpose(m);
             let z = view_pos.z;
@@ -446,8 +466,7 @@ fn tile_render(
                 (ndc_xy.x * 0.5 + 0.5) * camera.viewport.x,
                 (1.0 - (ndc_xy.y * 0.5 + 0.5)) * camera.viewport.y,
             );
-            let opacity_logit = g.scale_opacity.w;
-            let opacity = 1.0 / (1.0 + exp(-opacity_logit));
+            let opacity = g_opacity(g);
             // Per-splat SH LOD (same 4-tier as splats.wgsl) so the tile path
             // matches the locked goldens.
             let mid = 0.5 * (a + c);
@@ -465,7 +484,7 @@ fn tile_render(
                 sh_dir = (camera.sh_rot_inv * vec4<f32>(view_dir, 0.0)).xyz;
             }
             let sh_base = g_idx * 23u;
-            let col = eval_sh(sh_dir, g.sh_dc.xyz, sh_base, sh_degree_lod);
+            let col = eval_sh(sh_dir, g_sh_dc(g), sh_base, sh_degree_lod);
             let bad = det <= 0.0;
             batch_center_px[lidx] = splat_center_px;
             batch_conic[lidx] = conic;

@@ -18,12 +18,32 @@ struct Camera {
     foveated_strength: f32,
 };
 
+// 36 B/splat: pos full-f32, the rest f16 pairs unpacked via unpack2x16float.
 struct GaussianGpu {
-    pos: vec4<f32>,
-    rot: vec4<f32>,
-    sh_dc: vec4<f32>,
-    scale_opacity: vec4<f32>,
+    px: f32, py: f32, pz: f32,
+    rot_wx: u32,     // (quat.w, quat.x)
+    rot_yz: u32,     // (quat.y, quat.z)
+    scale_xy: u32,   // (scale.x, scale.y), already exp'd
+    scale_z_op: u32, // (scale.z, opacity), opacity already sigmoid'd
+    sh_dc_rg: u32,   // (sh_dc.r, sh_dc.g)
+    sh_dc_b: u32,    // (sh_dc.b, _)
 };
+
+fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
+fn g_quat(g: GaussianGpu) -> vec4<f32> {
+    let wx = unpack2x16float(g.rot_wx);
+    let yz = unpack2x16float(g.rot_yz);
+    return vec4<f32>(wx.x, wx.y, yz.x, yz.y);
+}
+fn g_scale(g: GaussianGpu) -> vec3<f32> {
+    let xy = unpack2x16float(g.scale_xy);
+    return vec3<f32>(xy.x, xy.y, unpack2x16float(g.scale_z_op).x);
+}
+fn g_opacity(g: GaussianGpu) -> f32 { return unpack2x16float(g.scale_z_op).y; }
+fn g_sh_dc(g: GaussianGpu) -> vec3<f32> {
+    let rg = unpack2x16float(g.sh_dc_rg);
+    return vec3<f32>(rg.x, rg.y, unpack2x16float(g.sh_dc_b).x);
+}
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> gaussians: array<GaussianGpu>;
@@ -163,7 +183,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     } else {
         g = gaussians[g_idx];
     }
-    let world_pos = g.pos.xyz;
+    let world_pos = g_pos(g);
 
     let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
     if clip_center.w <= 0.01 {
@@ -176,7 +196,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     }
 
     // scale_opacity.{xyz, w} pre-exp'd / pre-sigmoid'd at scene load.
-    let opacity = g.scale_opacity.w;
+    let opacity = g_opacity(g);
     if opacity < 0.01 {
         return degenerate();
     }
@@ -187,8 +207,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         -clip_center.w,
     );
 
-    let scale = g.scale_opacity.xyz;
-    let rotation = quat_to_mat3(g.rot);
+    let scale = g_scale(g);
+    let rotation = quat_to_mat3(g_quat(g));
     let m = mat3x3<f32>(rotation[0] * scale.x, rotation[1] * scale.y, rotation[2] * scale.z);
     let cov3d = m * transpose(m);
 
@@ -261,7 +281,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     );
     out.screen_offset = qv * radius_px;
     out.conic = conic;
-    out.color = eval_sh(view_dir, g.sh_dc.xyz, sh_base, sh_degree_lod);
+    out.color = eval_sh(view_dir, g_sh_dc(g), sh_base, sh_degree_lod);
     out.opacity = opacity;
     return out;
 }

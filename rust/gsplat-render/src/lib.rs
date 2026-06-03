@@ -1632,13 +1632,35 @@ impl From<&Camera> for CameraUniform {
     }
 }
 
+/// Per-splat data read by the VS for *every* visible splat — so its byte
+/// width is the dominant per-frame bandwidth cost (the prior precompute_cov3d
+/// experiment proved the renderer is bandwidth-bound: +32 B/splat of reads
+/// regressed even though it saved VS math).
+///
+/// Packed to 36 B (was 64 B as four `vec4<f32>`). `pos` stays full f32 — it's
+/// quality-critical and large scenes (sutro) span a wide extent — but the rest
+/// is half-precision: rotation (unit quaternion, components in [-1,1]), scale
+/// (already `exp`'d), opacity (already sigmoid'd, in [0,1]) and the SH-DC
+/// colour all sit in ranges f16 represents to ≥3 significant digits, well
+/// inside the 8-bit-on-the-wire source quantisation. The VS unpacks each pair
+/// with `unpack2x16float`. Scalar `pos` floats (not a `vec3`) keep the WGSL
+/// struct 4-byte-aligned so its 36 B stride matches this Rust layout.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GaussianGpu {
-    pos: [f32; 4],
-    rot: [f32; 4],
-    sh_dc: [f32; 4],
-    scale_opacity: [f32; 4],
+    pos: [f32; 3],
+    rot_wx: u32,
+    rot_yz: u32,
+    scale_xy: u32,
+    scale_z_op: u32,
+    sh_dc_rg: u32,
+    sh_dc_b: u32,
+}
+
+/// Pack two f32 as an f16 pair into one `u32`, matching WGSL's
+/// `unpack2x16float` (low half = `a`, high half = `b`).
+fn f16x2(a: f32, b: f32) -> u32 {
+    (half::f16::from_f32(a).to_bits() as u32) | ((half::f16::from_f32(b).to_bits() as u32) << 16)
 }
 
 #[repr(C)]
@@ -2553,11 +2575,15 @@ fn build_gpu_row(gaussians: &Gaussians, i: usize) -> GaussianGpu {
     let s = gaussians.scale[i];
     let scale = glam::Vec3::new(s.x.exp(), s.y.exp(), s.z.exp());
     let opacity = 1.0 / (1.0 + (-gaussians.opacity[i]).exp());
+    let dc = gaussians.sh_dc[i];
     GaussianGpu {
-        pos: gaussians.positions[i].extend(0.0).into(),
-        rot: [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv],
-        sh_dc: gaussians.sh_dc[i].extend(0.0).into(),
-        scale_opacity: scale.extend(opacity).into(),
+        pos: gaussians.positions[i].into(),
+        rot_wx: f16x2(q[0] * inv, q[1] * inv),
+        rot_yz: f16x2(q[2] * inv, q[3] * inv),
+        scale_xy: f16x2(scale.x, scale.y),
+        scale_z_op: f16x2(scale.z, opacity),
+        sh_dc_rg: f16x2(dc.x, dc.y),
+        sh_dc_b: f16x2(dc.z, 0.0),
     }
 }
 
