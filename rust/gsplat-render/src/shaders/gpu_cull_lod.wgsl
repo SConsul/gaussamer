@@ -24,12 +24,23 @@ struct Camera {
     foveated_strength: f32,
 };
 
+// 36 B/splat: pos full-f32, the rest f16 pairs (only pos is read here).
 struct GaussianGpu {
-    pos: vec4<f32>,
-    rot: vec4<f32>,
-    sh_dc: vec4<f32>,
-    scale_opacity: vec4<f32>,
+    px: f32, py: f32, pz: f32,
+    rot_wx: u32,
+    rot_yz: u32,
+    scale_xy: u32,
+    scale_z_op: u32,
+    sh_dc_rg: u32,
+    sh_dc_b: u32,
 };
+
+fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
+fn g_scale(g: GaussianGpu) -> vec3<f32> {
+    let xy = unpack2x16float(g.scale_xy);
+    return vec3<f32>(xy.x, xy.y, unpack2x16float(g.scale_z_op).x);
+}
+fn g_opacity(g: GaussianGpu) -> f32 { return unpack2x16float(g.scale_z_op).y; }
 
 struct IndirectArgs {
     vertex_count: atomic<u32>,
@@ -104,7 +115,7 @@ fn cull_lod(
     // Thread 0 makes the summary-vs-members decision.
     if t == 0u {
         let s = summaries[c];
-        let world_pos = s.pos.xyz;
+        let world_pos = g_pos(s);
         let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
         let z = view_pos.z;
         if z >= -0.01 {
@@ -114,11 +125,11 @@ fn cull_lod(
             use_summary = 2u;
         } else {
             // Reproduce the per-splat proxy: world_radius = 3 * max(scale).
-            // scale_opacity is pre-exp'd / pre-sigmoid'd at scene load.
-            // Summary scale is isotropic; scale_opacity.x is the radius.
-            let world_radius = 3.0 * s.scale_opacity.x;
+            // Scale is pre-exp'd / opacity pre-sigmoid'd at scene load.
+            // Summary scale is isotropic; scale.x is the radius.
+            let world_radius = 3.0 * g_scale(s).x;
             let screen_radius = world_radius * camera.focal.x * (1.0 / -z) * OFF_AXIS_SAFETY;
-            let opacity = s.scale_opacity.w;
+            let opacity = g_opacity(s);
             // Importance test: if the summary itself is below the importance
             // floor, neither summary nor members would render. Skip the
             // workgroup.
@@ -160,7 +171,7 @@ fn cull_lod(
         let splat_idx = member_table[table_idx];
         if splat_idx != 0xFFFFFFFFu {
             // Replicate the per-splat cull from gpu_cull.wgsl::cull.
-            let world_pos = gaussians[splat_idx].pos.xyz;
+            let world_pos = g_pos(gaussians[splat_idx]);
             let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
             let z = view_pos.z;
             if z < -0.01 {

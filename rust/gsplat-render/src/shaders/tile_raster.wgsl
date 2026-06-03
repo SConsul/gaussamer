@@ -24,12 +24,32 @@ struct Camera {
     foveated_strength: f32,
 };
 
+// 36 B/splat: pos full-f32, the rest f16 pairs unpacked via unpack2x16float.
 struct GaussianGpu {
-    pos: vec4<f32>,
-    rot: vec4<f32>,
-    sh_dc: vec4<f32>,
-    scale_opacity: vec4<f32>,
+    px: f32, py: f32, pz: f32,
+    rot_wx: u32,     // (quat.w, quat.x)
+    rot_yz: u32,     // (quat.y, quat.z)
+    scale_xy: u32,   // (scale.x, scale.y), already exp'd
+    scale_z_op: u32, // (scale.z, opacity), opacity already sigmoid'd
+    sh_dc_rg: u32,   // (sh_dc.r, sh_dc.g)
+    sh_dc_b: u32,    // (sh_dc.b, _)
 };
+
+fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
+fn g_quat(g: GaussianGpu) -> vec4<f32> {
+    let wx = unpack2x16float(g.rot_wx);
+    let yz = unpack2x16float(g.rot_yz);
+    return vec4<f32>(wx.x, wx.y, yz.x, yz.y);
+}
+fn g_scale(g: GaussianGpu) -> vec3<f32> {
+    let xy = unpack2x16float(g.scale_xy);
+    return vec3<f32>(xy.x, xy.y, unpack2x16float(g.scale_z_op).x);
+}
+fn g_opacity(g: GaussianGpu) -> f32 { return unpack2x16float(g.scale_z_op).y; }
+fn g_sh_dc(g: GaussianGpu) -> vec3<f32> {
+    let rg = unpack2x16float(g.sh_dc_rg);
+    return vec3<f32>(rg.x, rg.y, unpack2x16float(g.sh_dc_b).x);
+}
 
 // `cull` output: visible-count + sort dispatch args. Re-read here to drive
 // tile_assign and the tile-sort finalize.
@@ -123,7 +143,15 @@ fn quat_to_mat3(q: vec4<f32>) -> mat3x3<f32> {
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> gaussians: array<GaussianGpu>;
-@group(0) @binding(2) var<storage, read> sh_rest: array<f32>;
+// SH-rest coefficients, packed as f16 pairs (two per u32) to halve the
+// per-frame bandwidth. `base` is in u32-pair units (23 words/splat); `shc`
+// unpacks coefficient `k` of a splat.
+@group(0) @binding(2) var<storage, read> sh_rest: array<u32>;
+
+fn shc(base: u32, k: u32) -> f32 {
+    let pair = unpack2x16float(sh_rest[base + (k >> 1u)]);
+    return select(pair.x, pair.y, (k & 1u) == 1u);
+}
 // Sort-stage output of the *visible-splat* sort. After the cull+sort, these
 // hold the visible splat indices in front-to-back order. tile_assign reads
 // `sorted_splat_indices[0..visible]` to find which splats to process.
@@ -185,7 +213,7 @@ fn tile_assign(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let g_idx = sorted_splat_indices[i];
     let g = gaussians[g_idx];
-    let world_pos = g.pos.xyz;
+    let world_pos = g_pos(g);
 
     // Clip-space center.
     let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
@@ -200,8 +228,8 @@ fn tile_assign(@builtin(global_invocation_id) gid: vec3<u32>) {
         -clip_center.w,
     );
 
-    let scale = exp(g.scale_opacity.xyz);
-    let rotation = quat_to_mat3(g.rot);
+    let scale = g_scale(g);
+    let rotation = quat_to_mat3(g_quat(g));
     let m = mat3x3<f32>(rotation[0] * scale.x, rotation[1] * scale.y, rotation[2] * scale.z);
     let cov3d = m * transpose(m);
 
@@ -396,7 +424,7 @@ fn tile_render(
             let s = batch_start + lidx;
             let g_idx = tile_entry_values[s];
             let g = gaussians[g_idx];
-            let world_pos = g.pos.xyz;
+            let world_pos = g_pos(g);
             let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
             // clip.w > 0.01 is guaranteed by tile_assign (which discarded
             // any splat that didn't pass that check).
@@ -405,8 +433,8 @@ fn tile_render(
                 clip_center.y * camera.screen_to_view.y,
                 -clip_center.w,
             );
-            let scale = exp(g.scale_opacity.xyz);
-            let rotation = quat_to_mat3(g.rot);
+            let scale = g_scale(g);
+            let rotation = quat_to_mat3(g_quat(g));
             let m = mat3x3<f32>(rotation[0] * scale.x, rotation[1] * scale.y, rotation[2] * scale.z);
             let cov3d = m * transpose(m);
             let z = view_pos.z;
@@ -438,8 +466,7 @@ fn tile_render(
                 (ndc_xy.x * 0.5 + 0.5) * camera.viewport.x,
                 (1.0 - (ndc_xy.y * 0.5 + 0.5)) * camera.viewport.y,
             );
-            let opacity_logit = g.scale_opacity.w;
-            let opacity = 1.0 / (1.0 + exp(-opacity_logit));
+            let opacity = g_opacity(g);
             // Per-splat SH LOD (same 4-tier as splats.wgsl) so the tile path
             // matches the locked goldens.
             let mid = 0.5 * (a + c);
@@ -456,8 +483,8 @@ fn tile_render(
                 let view_dir = normalize(world_pos - camera.eye.xyz);
                 sh_dir = (camera.sh_rot_inv * vec4<f32>(view_dir, 0.0)).xyz;
             }
-            let sh_base = g_idx * 45u;
-            let col = eval_sh(sh_dir, g.sh_dc.xyz, sh_base, sh_degree_lod);
+            let sh_base = g_idx * 23u;
+            let col = eval_sh(sh_dir, g_sh_dc(g), sh_base, sh_degree_lod);
             let bad = det <= 0.0;
             batch_center_px[lidx] = splat_center_px;
             batch_conic[lidx] = conic;
@@ -523,9 +550,9 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32, degree: u32) -> vec3<f32> {
     let x = dir.x; let y = dir.y; let z = dir.z;
     var color = SH_C0 * dc;
     if degree >= 1u {
-        let r1 = vec3<f32>(sh_rest[base +  0u], sh_rest[base +  1u], sh_rest[base +  2u]);
-        let g1 = vec3<f32>(sh_rest[base + 15u], sh_rest[base + 16u], sh_rest[base + 17u]);
-        let b1 = vec3<f32>(sh_rest[base + 30u], sh_rest[base + 31u], sh_rest[base + 32u]);
+        let r1 = vec3<f32>(shc(base, 0u), shc(base, 1u), shc(base, 2u));
+        let g1 = vec3<f32>(shc(base, 15u), shc(base, 16u), shc(base, 17u));
+        let b1 = vec3<f32>(shc(base, 30u), shc(base, 31u), shc(base, 32u));
         let basis = vec3<f32>(-y, z, -x) * SH_C1;
         color.r += dot(basis, r1);
         color.g += dot(basis, g1);
@@ -542,9 +569,9 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32, degree: u32) -> vec3<f32> {
             SH_C2_4 * (xx - yy),
         );
         for (var i = 0u; i < 5u; i = i + 1u) {
-            color.r += basis2[i] * sh_rest[base +  3u + i];
-            color.g += basis2[i] * sh_rest[base + 18u + i];
-            color.b += basis2[i] * sh_rest[base + 33u + i];
+            color.r += basis2[i] * shc(base, 3u + i);
+            color.g += basis2[i] * shc(base, 18u + i);
+            color.b += basis2[i] * shc(base, 33u + i);
         }
     }
     if degree >= 3u {
@@ -559,9 +586,9 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32, degree: u32) -> vec3<f32> {
             SH_C3_6 * x * (xx - 3.0 * yy),
         );
         for (var i = 0u; i < 7u; i = i + 1u) {
-            color.r += basis3[i] * sh_rest[base +  8u + i];
-            color.g += basis3[i] * sh_rest[base + 23u + i];
-            color.b += basis3[i] * sh_rest[base + 38u + i];
+            color.r += basis3[i] * shc(base, 8u + i);
+            color.g += basis3[i] * shc(base, 23u + i);
+            color.b += basis3[i] * shc(base, 38u + i);
         }
     }
     return max(color + vec3<f32>(0.5), vec3<f32>(0.0));

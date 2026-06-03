@@ -16,7 +16,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use gsplat_types::Gaussians;
 
-use crate::{Bbox, GaussianGpu};
+use crate::{Bbox, GaussianGpu, f16x2};
 
 /// High bit of a 32-bit value-array entry. Set by the LOD cull when the
 /// entry refers to a summary splat (read from `summary_gbuf`); cleared when
@@ -228,11 +228,14 @@ fn summarize_cluster(gaussians: &Gaussians, members: &[(u32, u32)]) -> GaussianG
     let opacity = (1.0 - keep).clamp(1e-4, 1.0 - 1e-4);
 
     GaussianGpu {
-        pos: pos.extend(0.0).into(),
-        // Identity quaternion (real, x, y, z) = (1, 0, 0, 0).
-        rot: [1.0, 0.0, 0.0, 0.0],
-        sh_dc: sh_dc.extend(0.0).into(),
-        scale_opacity: [scale_iso, scale_iso, scale_iso, opacity],
+        pos: pos.into(),
+        // Identity quaternion (w, x, y, z) = (1, 0, 0, 0).
+        rot_wx: f16x2(1.0, 0.0),
+        rot_yz: f16x2(0.0, 0.0),
+        scale_xy: f16x2(scale_iso, scale_iso),
+        scale_z_op: f16x2(scale_iso, opacity),
+        sh_dc_rg: f16x2(sh_dc.x, sh_dc.y),
+        sh_dc_b: f16x2(sh_dc.z, 0.0),
     }
 }
 

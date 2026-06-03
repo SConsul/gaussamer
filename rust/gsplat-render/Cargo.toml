@@ -34,6 +34,7 @@ lod = ["gpu-cull"]
 bytemuck.workspace = true
 glam.workspace = true
 gsplat-types.workspace = true
+half.workspace = true
 log.workspace = true
 pollster.workspace = true
 # rayon used both natively and on wasm (single-thread fallback unless

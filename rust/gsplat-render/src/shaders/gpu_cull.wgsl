@@ -30,12 +30,18 @@ struct Camera {
     foveated_strength: f32,
 };
 
+// 36 B/splat: pos full-f32, the rest f16 pairs (only pos is read here).
 struct GaussianGpu {
-    pos: vec4<f32>,
-    rot: vec4<f32>,
-    sh_dc: vec4<f32>,
-    scale_opacity: vec4<f32>,
+    px: f32, py: f32, pz: f32,
+    rot_wx: u32,
+    rot_yz: u32,
+    scale_xy: u32,
+    scale_z_op: u32,
+    sh_dc_rg: u32,
+    sh_dc_b: u32,
 };
+
+fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
 
 // IndirectArgs layout matches wgpu::DrawIndirectArgs:
 //   [vertex_count, instance_count, first_vertex, first_instance].
@@ -121,7 +127,7 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let world_pos = gaussians[idx].pos.xyz;
+    let world_pos = g_pos(gaussians[idx]);
     let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
     let z = view_pos.z;
     if z >= -0.01 {

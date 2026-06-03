@@ -18,17 +18,47 @@ struct Camera {
     foveated_strength: f32,
 };
 
+// 36 B/splat: pos kept full-f32, the rest f16 pairs unpacked via
+// unpack2x16float. Scalar pos floats keep the struct 4-byte-aligned (a
+// vec3<f32> would force 16-byte alignment and inflate the stride to 48 B).
 struct GaussianGpu {
-    pos: vec4<f32>,
-    rot: vec4<f32>,
-    sh_dc: vec4<f32>,
-    scale_opacity: vec4<f32>,
+    px: f32, py: f32, pz: f32,
+    rot_wx: u32,     // (quat.w, quat.x)
+    rot_yz: u32,     // (quat.y, quat.z)
+    scale_xy: u32,   // (scale.x, scale.y), already exp'd
+    scale_z_op: u32, // (scale.z, opacity), opacity already sigmoid'd
+    sh_dc_rg: u32,   // (sh_dc.r, sh_dc.g)
+    sh_dc_b: u32,    // (sh_dc.b, _)
 };
+
+fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
+fn g_quat(g: GaussianGpu) -> vec4<f32> {
+    let wx = unpack2x16float(g.rot_wx);
+    let yz = unpack2x16float(g.rot_yz);
+    return vec4<f32>(wx.x, wx.y, yz.x, yz.y); // [w, x, y, z] for quat_to_mat3
+}
+fn g_scale(g: GaussianGpu) -> vec3<f32> {
+    let xy = unpack2x16float(g.scale_xy);
+    return vec3<f32>(xy.x, xy.y, unpack2x16float(g.scale_z_op).x);
+}
+fn g_opacity(g: GaussianGpu) -> f32 { return unpack2x16float(g.scale_z_op).y; }
+fn g_sh_dc(g: GaussianGpu) -> vec3<f32> {
+    let rg = unpack2x16float(g.sh_dc_rg);
+    return vec3<f32>(rg.x, rg.y, unpack2x16float(g.sh_dc_b).x);
+}
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> gaussians: array<GaussianGpu>;
 @group(0) @binding(2) var<storage, read> sort: array<u32>;
-@group(0) @binding(3) var<storage, read> sh_rest: array<f32>;
+// SH-rest coefficients, packed as f16 pairs (two per u32) to halve the
+// per-frame bandwidth. `base` is in u32-pair units (23 words/splat); `shc`
+// unpacks coefficient `k` of a splat.
+@group(0) @binding(3) var<storage, read> sh_rest: array<u32>;
+
+fn shc(base: u32, k: u32) -> f32 {
+    let pair = unpack2x16float(sh_rest[base + (k >> 1u)]);
+    return select(pair.x, pair.y, (k & 1u) == 1u);
+}
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -89,9 +119,9 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32, degree: u32) -> vec3<f32> {
     var color = SH_C0 * dc;
 
     if degree >= 1u {
-        let r1 = vec3<f32>(sh_rest[base +  0u], sh_rest[base +  1u], sh_rest[base +  2u]);
-        let g1 = vec3<f32>(sh_rest[base + 15u], sh_rest[base + 16u], sh_rest[base + 17u]);
-        let b1 = vec3<f32>(sh_rest[base + 30u], sh_rest[base + 31u], sh_rest[base + 32u]);
+        let r1 = vec3<f32>(shc(base, 0u), shc(base, 1u), shc(base, 2u));
+        let g1 = vec3<f32>(shc(base, 15u), shc(base, 16u), shc(base, 17u));
+        let b1 = vec3<f32>(shc(base, 30u), shc(base, 31u), shc(base, 32u));
         let basis = vec3<f32>(-y, z, -x) * SH_C1;
         color.r += dot(basis, r1);
         color.g += dot(basis, g1);
@@ -112,9 +142,9 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32, degree: u32) -> vec3<f32> {
             SH_C2_4 * (xx - yy),
         );
         for (var i = 0u; i < 5u; i = i + 1u) {
-            color.r += basis2[i] * sh_rest[base +  3u + i];
-            color.g += basis2[i] * sh_rest[base + 18u + i];
-            color.b += basis2[i] * sh_rest[base + 33u + i];
+            color.r += basis2[i] * shc(base, 3u + i);
+            color.g += basis2[i] * shc(base, 18u + i);
+            color.b += basis2[i] * shc(base, 33u + i);
         }
     }
     if degree >= 3u {
@@ -131,9 +161,9 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32, degree: u32) -> vec3<f32> {
             SH_C3_6 * x * (xx - 3.0 * yy),
         );
         for (var i = 0u; i < 7u; i = i + 1u) {
-            color.r += basis3[i] * sh_rest[base +  8u + i];
-            color.g += basis3[i] * sh_rest[base + 23u + i];
-            color.b += basis3[i] * sh_rest[base + 38u + i];
+            color.r += basis3[i] * shc(base, 8u + i);
+            color.g += basis3[i] * shc(base, 23u + i);
+            color.b += basis3[i] * shc(base, 38u + i);
         }
     }
     return max(color + vec3<f32>(0.5), vec3<f32>(0.0));
@@ -154,7 +184,7 @@ fn degenerate() -> VsOut {
 fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
     let g_idx = sort[iid];
     let g = gaussians[g_idx];
-    let world_pos = g.pos.xyz;
+    let world_pos = g_pos(g);
 
     // Cheap clip-space cull first: behind camera + coarse NDC. clip.w = −view_pos.z
     // for a perspective_rh projection, so the behind-camera check is identical
@@ -172,7 +202,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     // `scale_opacity.w` is pre-sigmoid'd at scene load (was the raw logit).
     // Cull anything with effective opacity below 1% — same threshold as the
     // old `opacity_logit < log(0.01/0.99) ≈ -4.595` check.
-    let opacity = g.scale_opacity.w;
+    let opacity = g_opacity(g);
     if opacity < 0.01 {
         return degenerate();
     }
@@ -184,8 +214,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     );
 
     // `scale_opacity.xyz` is pre-exp'd at scene load (was log-scale).
-    let scale = g.scale_opacity.xyz;
-    let rotation = quat_to_mat3(g.rot);
+    let scale = g_scale(g);
+    let rotation = quat_to_mat3(g_quat(g));
     let m = mat3x3<f32>(rotation[0] * scale.x, rotation[1] * scale.y, rotation[2] * scale.z);
     let cov3d = m * transpose(m);
 
@@ -254,7 +284,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         return degenerate();
     }
 
-    let sh_base = g_idx * 45u;
+    let sh_base = g_idx * 23u;
     // 4-tier LOD: tiny → SH-0 only, small → SH-1, medium → SH-2, big → full.
     let far = clip_center.w > 30.0;
     // SH-0 tier loosened from `radius_px < 2.5` to `< 0.5` — only truly
@@ -283,7 +313,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     );
     out.screen_offset = qv * radius_px;
     out.conic = conic;
-    out.color = eval_sh(view_dir, g.sh_dc.xyz, sh_base, sh_degree_lod);
+    out.color = eval_sh(view_dir, g_sh_dc(g), sh_base, sh_degree_lod);
     out.opacity = opacity;
     let alpha_floor = exp(-0.5 * k * k);
     out.alpha_norm = vec2<f32>(alpha_floor, 1.0 / max(1.0 - alpha_floor, 1e-6));
