@@ -370,7 +370,7 @@ async fn launch_streaming(
                     log(&format!(
                         "gsplat-web: stream.4 (rotations) ready ~{rot_ms:.1} ms — swap 1 (orientation)"
                     ));
-                    pending_rot.push(rot_g);
+                    pending_rot.push(gsplat_viewer::SceneOp::Replace(rot_g));
                     let _ = rot_back_tx.send(rot);
                 });
             }
@@ -457,7 +457,7 @@ async fn launch_streaming(
             "gsplat-web: io.fetch_ms={fetch_ms:.1} io.scene_file_mb={:.2} phase2.worker_ms={worker_ms:.1} (full scene queued)",
             bytes_received as f64 / (1024.0 * 1024.0)
         ));
-        pending_for_task.push(full_g);
+        pending_for_task.push(gsplat_viewer::SceneOp::Replace(full_g));
     });
 
     // Hand the partial to the viewer NOW. `gsplat-viewer` is
@@ -529,8 +529,9 @@ async fn launch_progressive(
     let num_points = header.num_points;
     let tiers = header.tiers;
 
-    // Tier 0 — the coarse first frame.
-    let mut acc = gsplat_io::spz::ProgAccum::default();
+    // Tier 0 — the coarse first frame (delta = just this tier's splats;
+    // the renderer pre-sizes buffers to `num_points` and later tiers
+    // append into the tail).
     let t0 = tiers[0];
     read_until(
         &reader,
@@ -539,13 +540,14 @@ async fn launch_progressive(
         t0.file_offset + t0.compressed_size,
     )
     .await?;
+    let mut acc0 = gsplat_io::spz::ProgAccum::default();
     gsplat_io::spz::decode_tier(
         &buf[t0.file_offset..t0.file_offset + t0.compressed_size],
         &t0,
         sh_degree,
-        &mut acc,
+        &mut acc0,
     );
-    let mut g0 = acc.snapshot(sh_degree);
+    let mut g0 = acc0.into_gaussians(sh_degree);
     if transform != glam::Mat4::IDENTITY {
         gsplat_io::apply_transform(&mut g0, &transform);
     }
@@ -558,15 +560,16 @@ async fn launch_progressive(
     let mut io = IoTimings::new();
     io.fetch_ms = Some(first_ms);
 
-    let pending = gsplat_viewer::SceneUpdate::new();
+    // `with_capacity` tells the viewer to pre-size GPU buffers for the
+    // full splat count, so each tier appends into the tail (no rebuild).
+    let pending = gsplat_viewer::SceneUpdate::with_capacity(num_points);
     let pending_for_task = pending.clone();
 
-    // Phase 2: read + decode the remaining tiers, pushing each cumulative
-    // scene to the viewer (which rebuilds, densifying the render).
+    // Phase 2: read + decode each remaining tier as an independent delta
+    // and push it for the viewer to append.
     wasm_bindgen_futures::spawn_local(async move {
         let mut buf = buf;
         let mut scratch = scratch;
-        let mut acc = acc;
         for i in 1..tiers.len() {
             let t = tiers[i];
             match read_until(
@@ -587,22 +590,23 @@ async fn launch_progressive(
                     return;
                 }
             }
+            let mut acc = gsplat_io::spz::ProgAccum::default();
             gsplat_io::spz::decode_tier(
                 &buf[t.file_offset..t.file_offset + t.compressed_size],
                 &t,
                 sh_degree,
                 &mut acc,
             );
-            let mut g = acc.snapshot(sh_degree);
+            let mut g = acc.into_gaussians(sh_degree);
             if transform != glam::Mat4::IDENTITY {
                 gsplat_io::apply_transform(&mut g, &transform);
             }
             let tm = fetch_start.elapsed().as_secs_f64() * 1e3;
             log(&format!(
-                "gsplat-web: progressive.tier{i}_ms={tm:.1} splats={}",
+                "gsplat-web: progressive.tier{i}_ms={tm:.1} tier_splats={}",
                 g.count()
             ));
-            pending_for_task.push(g);
+            pending_for_task.push(gsplat_viewer::SceneOp::AppendTier(g));
         }
         let done_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
         vor::record_io(fetch_start.elapsed().as_nanos() as u64, buf.len() as u64);
