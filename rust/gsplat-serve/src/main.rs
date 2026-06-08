@@ -1,7 +1,10 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use tiny_http::{Header, Response, Server};
 
 #[derive(Parser)]
@@ -117,13 +120,43 @@ fn respond(req: tiny_http::Request, path: &Path, bytes: Vec<u8>) {
     let coop = Header::from_bytes(&b"Cross-Origin-Opener-Policy"[..], &b"same-origin"[..]).unwrap();
     let coep =
         Header::from_bytes(&b"Cross-Origin-Embedder-Policy"[..], &b"require-corp"[..]).unwrap();
-    let resp = Response::from_data(bytes)
+
+    // gzip the text/wasm assets when the client offers it — mirrors what a
+    // production CDN does. The 6.7 MiB wasm bundle drops to ~2 MiB over the
+    // wire, the biggest single cut to cold first-frame on a throttled link.
+    // Scene files (.spz/.ply/.splat) are already compressed, so skip them.
+    let gzip = compressible(path) && accepts_gzip(&req);
+    let body = if gzip { gzip_bytes(&bytes) } else { bytes };
+    let mut resp = Response::from_data(body)
         .with_header(ct)
         .with_header(coop)
         .with_header(coep);
+    if gzip {
+        resp =
+            resp.with_header(Header::from_bytes(&b"Content-Encoding"[..], &b"gzip"[..]).unwrap());
+    }
     if let Err(e) = req.respond(resp) {
         eprintln!("respond 200 {}: {e}", path.display());
     }
+}
+
+fn accepts_gzip(req: &tiny_http::Request) -> bool {
+    req.headers()
+        .iter()
+        .any(|h| h.field.equiv("Accept-Encoding") && h.value.as_str().contains("gzip"))
+}
+
+fn compressible(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("css" | "html" | "js" | "json" | "wasm")
+    )
+}
+
+fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
 }
 
 fn content_type(path: &Path) -> &'static str {

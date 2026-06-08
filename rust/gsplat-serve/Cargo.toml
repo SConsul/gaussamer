@@ -16,4 +16,5 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+flate2.workspace = true
 tiny_http.workspace = true
