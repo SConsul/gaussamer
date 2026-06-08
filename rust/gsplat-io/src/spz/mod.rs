@@ -20,7 +20,9 @@ mod gspz;
 mod ngsp;
 mod ngsp_stream;
 
-pub use ngsp::{ProgAccum, ProgHeader, ProgTier, decode_tier_into, parse_progressive_header};
+pub use ngsp::{
+    ProgAccum, ProgHeader, ProgTier, decode_tier, decode_tier_into, parse_progressive_header,
+};
 pub use ngsp_stream::{
     DecodeEvent, FieldMask, PartialGaussians, StreamingDecoder, decode_rotations_stream,
     decode_sh_rest,

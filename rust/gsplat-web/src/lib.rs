@@ -129,10 +129,11 @@ pub async fn start() -> Result<(), JsValue> {
         )));
     }
 
-    let streaming = scene_url
+    let ext = scene_url
         .rsplit_once('.')
-        .map(|(_, e)| e.eq_ignore_ascii_case("spz"))
-        .unwrap_or(false);
+        .map(|(_, e)| e.to_ascii_lowercase());
+    let progressive = ext.as_deref() == Some("spzp");
+    let streaming = ext.as_deref() == Some("spz");
 
     let bench = bench_from_query(&win);
     if let Some(spec) = bench {
@@ -142,7 +143,9 @@ pub async fn start() -> Result<(), JsValue> {
         ));
     }
 
-    if streaming {
+    if progressive {
+        launch_progressive(resp, transform, camera_pose, bench, fetch_start, start).await?;
+    } else if streaming {
         launch_streaming(resp, transform, camera_pose, bench, fetch_start, start).await?;
     } else {
         launch_eager(
@@ -463,6 +466,151 @@ async fn launch_streaming(
     // the background.
     gsplat_viewer::run_app_with_options(
         partial_g,
+        transform.inverse(),
+        io,
+        bench,
+        camera_pose,
+        Some(pending),
+    );
+    Ok(())
+}
+
+/// Read network chunks into `buf` until it holds at least `target` bytes.
+/// Returns `false` if the stream ended first.
+async fn read_until(
+    reader: &ReadableStreamDefaultReader,
+    buf: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    target: usize,
+) -> Result<bool, JsValue> {
+    while buf.len() < target {
+        let result = JsFuture::from(reader.read()).await?;
+        let obj = js_sys::Object::from(result);
+        let done = js_sys::Reflect::get(&obj, &"done".into())?
+            .as_bool()
+            .unwrap_or(false);
+        if done {
+            return Ok(false);
+        }
+        let value = js_sys::Reflect::get(&obj, &"value".into())?;
+        let chunk = copy_uint8_array_into(&value, scratch);
+        buf.extend_from_slice(chunk);
+    }
+    Ok(true)
+}
+
+/// Stream an importance-ordered progressive `NGPR` (`.spzp`) scene:
+/// render the first tier (~6 % of splats — a complete coarse scene) on
+/// glass, then push each later tier's cumulative scene through the
+/// [`SceneUpdate`] queue so the viewer densifies tier by tier. The
+/// progressive-JPEG analog: coarse whole scene fast, sharpening as bytes
+/// arrive.
+async fn launch_progressive(
+    resp: Response,
+    transform: glam::Mat4,
+    camera_pose: Option<gsplat_io::CameraPose>,
+    bench: Option<gsplat_viewer::BenchSpec>,
+    fetch_start: Instant,
+    start: Instant,
+) -> Result<(), JsValue> {
+    let body = resp
+        .body()
+        .ok_or_else(|| JsValue::from_str("response has no body"))?;
+    let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into()?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::with_capacity(1 << 16);
+
+    // NGPR header is 16 B; byte 13 is num_tiers, then num_tiers × 12 B TOC.
+    read_until(&reader, &mut buf, &mut scratch, 16).await?;
+    let toc_end = 16 + buf[13] as usize * 12;
+    read_until(&reader, &mut buf, &mut scratch, toc_end).await?;
+    let header = gsplat_io::spz::parse_progressive_header(&buf);
+    let sh_degree = header.sh_degree;
+    let num_points = header.num_points;
+    let tiers = header.tiers;
+
+    // Tier 0 — the coarse first frame.
+    let mut acc = gsplat_io::spz::ProgAccum::default();
+    let t0 = tiers[0];
+    read_until(
+        &reader,
+        &mut buf,
+        &mut scratch,
+        t0.file_offset + t0.compressed_size,
+    )
+    .await?;
+    gsplat_io::spz::decode_tier(
+        &buf[t0.file_offset..t0.file_offset + t0.compressed_size],
+        &t0,
+        sh_degree,
+        &mut acc,
+    );
+    let mut g0 = acc.snapshot(sh_degree);
+    if transform != glam::Mat4::IDENTITY {
+        gsplat_io::apply_transform(&mut g0, &transform);
+    }
+    let first_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
+    log(&format!(
+        "gsplat-web: io.first_renderable_ms={first_ms:.1} progressive.tier0_splats={} of {num_points} pre_viewer_ms={:.1}",
+        g0.count(),
+        start.elapsed().as_secs_f64() * 1e3,
+    ));
+    let mut io = IoTimings::new();
+    io.fetch_ms = Some(first_ms);
+
+    let pending = gsplat_viewer::SceneUpdate::new();
+    let pending_for_task = pending.clone();
+
+    // Phase 2: read + decode the remaining tiers, pushing each cumulative
+    // scene to the viewer (which rebuilds, densifying the render).
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut buf = buf;
+        let mut scratch = scratch;
+        let mut acc = acc;
+        for i in 1..tiers.len() {
+            let t = tiers[i];
+            match read_until(
+                &reader,
+                &mut buf,
+                &mut scratch,
+                t.file_offset + t.compressed_size,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    log("gsplat-web: progressive stream ended early");
+                    return;
+                }
+                Err(e) => {
+                    log(&format!("gsplat-web: progressive read error: {e:?}"));
+                    return;
+                }
+            }
+            gsplat_io::spz::decode_tier(
+                &buf[t.file_offset..t.file_offset + t.compressed_size],
+                &t,
+                sh_degree,
+                &mut acc,
+            );
+            let mut g = acc.snapshot(sh_degree);
+            if transform != glam::Mat4::IDENTITY {
+                gsplat_io::apply_transform(&mut g, &transform);
+            }
+            let tm = fetch_start.elapsed().as_secs_f64() * 1e3;
+            log(&format!(
+                "gsplat-web: progressive.tier{i}_ms={tm:.1} splats={}",
+                g.count()
+            ));
+            pending_for_task.push(g);
+        }
+        let done_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
+        vor::record_io(fetch_start.elapsed().as_nanos() as u64, buf.len() as u64);
+        log(&format!("gsplat-web: progressive.done_ms={done_ms:.1}"));
+    });
+
+    gsplat_viewer::run_app_with_options(
+        g0,
         transform.inverse(),
         io,
         bench,

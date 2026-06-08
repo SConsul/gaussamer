@@ -693,6 +693,22 @@ pub struct ProgAccum {
 }
 
 impl ProgAccum {
+    /// Clone the splats decoded so far into a renderer-shaped
+    /// [`Gaussians`], leaving the accumulator to keep growing as later
+    /// tiers arrive. Used by the streaming path to push each cumulative
+    /// refinement to the viewer.
+    pub fn snapshot(&self, sh_degree: ShDegree) -> Gaussians {
+        Gaussians::new(
+            self.opacity.clone(),
+            self.positions.clone(),
+            self.rotation.clone(),
+            self.scale.clone(),
+            self.sh_dc.clone(),
+            sh_degree,
+            self.sh_rest.clone(),
+        )
+    }
+
     pub fn into_gaussians(self, sh_degree: ShDegree) -> Gaussians {
         Gaussians::new(
             self.opacity,
@@ -704,6 +720,14 @@ impl ProgAccum {
             self.sh_rest,
         )
     }
+}
+
+/// Decompress one tier's compressed blob and append its splats to `acc`.
+/// The streaming web path calls this once per tier as bytes arrive,
+/// pushing the growing `acc` to the viewer between calls.
+pub fn decode_tier(compressed: &[u8], tier: &ProgTier, sh_degree: ShDegree, acc: &mut ProgAccum) {
+    let raw = decompress(compressed, tier.uncompressed_size);
+    decode_tier_into(&raw, tier, sh_degree, acc);
 }
 
 /// Eager full decode of an `NGPR` file (all tiers concatenated). Native
