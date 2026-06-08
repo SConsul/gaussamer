@@ -47,7 +47,8 @@ fn main() {
     let output = cli.output.unwrap_or_else(|| {
         let ext = match cli.format {
             Encoder::Gspz => "gspz",
-            Encoder::Ngsp | Encoder::Prog => "spz",
+            Encoder::Ngsp => "spz",
+            Encoder::Prog => "spzp",
         };
         cli.input.with_extension(ext)
     });

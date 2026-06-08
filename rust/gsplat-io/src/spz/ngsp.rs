@@ -693,6 +693,22 @@ pub struct ProgAccum {
 }
 
 impl ProgAccum {
+    /// Clone the splats decoded so far into a renderer-shaped
+    /// [`Gaussians`], leaving the accumulator to keep growing as later
+    /// tiers arrive. Used by the streaming path to push each cumulative
+    /// refinement to the viewer.
+    pub fn snapshot(&self, sh_degree: ShDegree) -> Gaussians {
+        Gaussians::new(
+            self.opacity.clone(),
+            self.positions.clone(),
+            self.rotation.clone(),
+            self.scale.clone(),
+            self.sh_dc.clone(),
+            sh_degree,
+            self.sh_rest.clone(),
+        )
+    }
+
     pub fn into_gaussians(self, sh_degree: ShDegree) -> Gaussians {
         Gaussians::new(
             self.opacity,
@@ -704,6 +720,14 @@ impl ProgAccum {
             self.sh_rest,
         )
     }
+}
+
+/// Decompress one tier's compressed blob and append its splats to `acc`.
+/// The streaming web path calls this once per tier as bytes arrive,
+/// pushing the growing `acc` to the viewer between calls.
+pub fn decode_tier(compressed: &[u8], tier: &ProgTier, sh_degree: ShDegree, acc: &mut ProgAccum) {
+    let raw = decompress(compressed, tier.uncompressed_size);
+    decode_tier_into(&raw, tier, sh_degree, acc);
 }
 
 /// Eager full decode of an `NGPR` file (all tiers concatenated). Native
@@ -815,10 +839,14 @@ mod tests {
                 })
                 .collect(),
             (0..n).map(|_| [1.0, 0.0, 0.0, 0.0]).collect(),
-            (0..n).map(|i| Vec3::splat((i as f32 % 5.0) - 2.0)).collect(),
+            (0..n)
+                .map(|i| Vec3::splat((i as f32 % 5.0) - 2.0))
+                .collect(),
             (0..n).map(|_| Vec3::new(0.3, -0.1, 0.5)).collect(),
             ShDegree::new(3),
-            (0..n * rest_per).map(|i| (i as f32 * 0.001).sin()).collect(),
+            (0..n * rest_per)
+                .map(|i| (i as f32 * 0.001).sin())
+                .collect(),
         );
         let bytes = encode_progressive(&g);
         assert_eq!(&bytes[0..4], &PROG_MAGIC);
