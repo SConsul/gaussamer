@@ -375,7 +375,7 @@ pub(super) fn encode(gaussians: &Gaussians) -> Vec<u8> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn zstd_compress(data: &[u8]) -> Vec<u8> {
-    zstd::encode_all(data, 3).unwrap()
+    zstd::encode_all(data, 19).unwrap()
 }
 
 fn encode_positions(positions: &[Vec3], fixed_scale: f32) -> Vec<u8> {
