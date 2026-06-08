@@ -20,7 +20,10 @@ mod gspz;
 mod ngsp;
 mod ngsp_stream;
 
-pub use ngsp_stream::{DecodeEvent, FieldMask, PartialGaussians, StreamingDecoder, decode_sh_rest};
+pub use ngsp_stream::{
+    DecodeEvent, FieldMask, PartialGaussians, StreamingDecoder, decode_rotations_stream,
+    decode_sh_rest,
+};
 
 /// Wire format detected from a `.spz` byte stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
