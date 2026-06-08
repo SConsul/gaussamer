@@ -21,13 +21,21 @@ pub use crate::io_timings::IoTimings;
 
 mod io_timings;
 
+/// A queued scene refinement applied by the viewer's redraw.
+pub enum SceneOp {
+    /// Replace the whole scene — full rebuild (or fast SH-rest-only swap
+    /// when only SH-rest changed). Used by the NGSP streaming swaps.
+    Replace(Gaussians),
+    /// Append a progressive tier's splats to the tail of capacity-built
+    /// resources — cheap incremental GPU upload, no rebuild.
+    AppendTier(Gaussians),
+}
+
 /// FIFO queue the launcher writes to and the viewer's per-frame redraw
-/// drains one entry at a time. The streaming `gsplat-web` path pushes
-/// successive refinements (real rotations, then SH-rest) while the
-/// viewer is already rendering a coarse partial scene. Order matters:
-/// the rotation swap rebuilds the gbuf, the later SH-rest swap layers
-/// on top of it, so they must be applied in push order — hence a queue,
-/// not a latest-wins slot.
+/// drains one [`SceneOp`] at a time, in push order — order matters since
+/// each op layers on the previous (rotation swap → SH-rest swap; tier →
+/// tier). `capacity` is `Some` for progressive loads, telling the viewer
+/// to pre-size GPU buffers for the full splat count so tiers append.
 ///
 /// On wasm the producer and consumer share one thread (the
 /// `wasm_bindgen_futures::spawn_local` task and the `winit` event
@@ -35,7 +43,11 @@ mod io_timings;
 /// native if a future caller decides to stream there too.
 #[derive(Clone, Default)]
 pub struct SceneUpdate {
-    inner: Arc<Mutex<VecDeque<Gaussians>>>,
+    inner: Arc<Mutex<VecDeque<SceneOp>>>,
+    /// Splat capacity to pre-size GPU buffers for, when the viewer should
+    /// build incrementally (progressive). `None` → build sized to the
+    /// initial scene (the eager / NGSP-swap path).
+    capacity: Option<usize>,
 }
 
 impl SceneUpdate {
@@ -43,13 +55,25 @@ impl SceneUpdate {
         Self::default()
     }
 
-    /// Enqueue `g` for the viewer to apply on a later frame. Pushes are
-    /// applied in order, one per frame, by [`Self::take`].
-    pub fn push(&self, g: Gaussians) {
-        self.inner.lock().unwrap().push_back(g);
+    /// Construct for incremental (progressive) loading: GPU buffers are
+    /// pre-sized for `capacity` splats and grown by [`SceneOp::AppendTier`].
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::new())),
+            capacity: Some(capacity),
+        }
     }
 
-    pub fn take(&self) -> Option<Gaussians> {
+    pub const fn capacity(&self) -> Option<usize> {
+        self.capacity
+    }
+
+    /// Enqueue an op for the viewer to apply on a later frame, in push order.
+    pub fn push(&self, op: SceneOp) {
+        self.inner.lock().unwrap().push_back(op);
+    }
+
+    pub fn take(&self) -> Option<SceneOp> {
         self.inner.lock().unwrap().pop_front()
     }
 }
@@ -668,7 +692,13 @@ async fn build_state(
     let renderer = Renderer::from_device(device, queue, format);
     let renderer_init_ms = renderer_start.elapsed().as_secs_f64() * 1e3;
     let build_start = Instant::now();
-    let mut resources = renderer.build_splats_resources(&gaussians);
+    // Progressive (`SceneUpdate::with_capacity`) pre-sizes buffers for the
+    // full splat count so later tiers append into the tail without a
+    // rebuild; otherwise size to the scene as-is.
+    let mut resources = match pending_scene.as_ref().and_then(SceneUpdate::capacity) {
+        Some(capacity) => renderer.build_splats_resources_capacity(&gaussians, capacity),
+        None => renderer.build_splats_resources(&gaussians),
+    };
     let build_resources_ms = build_start.elapsed().as_secs_f64() * 1e3;
     // Extend the launcher's IO seed with the per-renderer timings; the IO
     // tab in the egui sidebar reads from this merged struct.
@@ -1036,30 +1066,47 @@ fn redraw(state: &mut State) {
     // and replace just `sh_rest_buf` + the bind group. Saves a
     // ~192 MB re-upload of `gbuf` versus the full rebuild.
     if let Some(channel) = state.pending_scene.as_ref()
-        && let Some(new_gaussians) = channel.take()
+        && let Some(op) = channel.take()
     {
         let t = Instant::now();
-        let sh_rest_only = state.gaussians.positions.len() == new_gaussians.positions.len()
-            && state.gaussians.sh_degree.get() < new_gaussians.sh_degree.get()
-            && !new_gaussians.sh_rest.is_empty();
-        if sh_rest_only {
-            state.renderer.swap_sh_rest(
-                &mut state.resources,
-                &new_gaussians.sh_rest,
-                new_gaussians.sh_degree,
-            );
-        } else {
-            let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
-            new_resources.set_sh_rot_inv(state.sh_rot_inv);
-            new_resources.set_foveated_strength(state.foveated_strength);
-            state.resources = new_resources;
+        match op {
+            // Progressive: append the tier into the pre-sized buffers.
+            // Cheap incremental upload — no rebuild. `state.gaussians`
+            // stays the first tier; the loaded count lives on `resources`.
+            SceneOp::AppendTier(g) => {
+                state.renderer.append_tier(&mut state.resources, &g);
+                boot_log(&format!(
+                    "tier_append_ms={:.1} loaded={}",
+                    t.elapsed().as_secs_f64() * 1e3,
+                    state.resources.count(),
+                ));
+            }
+            // NGSP streaming swaps: fast SH-rest-only swap when only
+            // SH-rest changed, else a full rebuild.
+            SceneOp::Replace(new_gaussians) => {
+                let sh_rest_only = state.gaussians.positions.len() == new_gaussians.positions.len()
+                    && state.gaussians.sh_degree.get() < new_gaussians.sh_degree.get()
+                    && !new_gaussians.sh_rest.is_empty();
+                if sh_rest_only {
+                    state.renderer.swap_sh_rest(
+                        &mut state.resources,
+                        &new_gaussians.sh_rest,
+                        new_gaussians.sh_degree,
+                    );
+                } else {
+                    let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
+                    new_resources.set_sh_rot_inv(state.sh_rot_inv);
+                    new_resources.set_foveated_strength(state.foveated_strength);
+                    state.resources = new_resources;
+                }
+                state.gaussians = new_gaussians;
+                boot_log(&format!(
+                    "scene_swap_ms={:.1} path={}",
+                    t.elapsed().as_secs_f64() * 1e3,
+                    if sh_rest_only { "sh_rest_only" } else { "full" },
+                ));
+            }
         }
-        state.gaussians = new_gaussians;
-        boot_log(&format!(
-            "scene_swap_ms={:.1} path={}",
-            t.elapsed().as_secs_f64() * 1e3,
-            if sh_rest_only { "sh_rest_only" } else { "full" },
-        ));
     }
 
     // Bench mode: drive `orbit.yaw` deterministically before camera is
@@ -1282,7 +1329,7 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
             ui.label(format!("frame {frame_ms:5.2} ms"));
             ui.label(format!(
                 "splats {:.2}M",
-                state.gaussians.count() as f64 / 1e6,
+                state.resources.count() as f64 / 1e6,
             ));
             ui.label(format!("sh{}", state.gaussians.sh_degree.get()));
             ui.label(format!(

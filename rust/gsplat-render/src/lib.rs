@@ -737,6 +737,138 @@ impl Renderer {
         }
     }
 
+    /// Build resources with GPU buffers pre-sized for `capacity` splats
+    /// but filled with only `first`'s splats. Subsequent tiers are written
+    /// into the tail via [`Self::append_tier`] — no rebuild, no re-pack of
+    /// already-loaded splats. Used by the progressive (`.spzp`) web path.
+    ///
+    /// Wasm renders via the CPU depth-sort over `positions`, so growing
+    /// `positions` + a partially-filled capacity buffer Just Works; the
+    /// bind group (built once here) stays valid across appends.
+    #[cfg(target_arch = "wasm32")]
+    pub fn build_splats_resources_capacity(
+        &self,
+        first: &Gaussians,
+        capacity: usize,
+    ) -> SplatsResources {
+        let n0 = first.count();
+        assert!(
+            n0 <= capacity,
+            "first tier {n0} exceeds capacity {capacity}"
+        );
+        let (gpu_data, cpu_cull_proxy) = build_per_splat_arrays(first);
+        let gbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splats.gaussians.capacity"),
+            size: (capacity * std::mem::size_of::<GaussianGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&gbuf, 0, bytemuck::cast_slice(&gpu_data));
+
+        let sh_rest_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splats.sh_rest.capacity"),
+            size: (capacity * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sh_rest_packed = pack_sh_rest_f16(&first.sh_rest, n0, first.sh_degree);
+        self.queue
+            .write_buffer(&sh_rest_buf, 0, bytemuck::cast_slice(&sh_rest_packed));
+
+        let sort_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splats.sort"),
+            size: (capacity as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ubo = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splats.ubo"),
+            size: std::mem::size_of::<SplatsCameraUbo>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("splats.bind_group"),
+            layout: &self.splats_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: sort_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: sh_rest_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let gpu_sort_stuff = self
+            .gpu_sorter
+            .as_ref()
+            .map(|s| s.create_sort_stuff(&self.device, capacity));
+        let mut positions = Vec::with_capacity(capacity);
+        positions.extend_from_slice(&first.positions);
+        SplatsResources {
+            bind_group,
+            count: n0 as u32,
+            cpu_cull_proxy,
+            foveated_strength: 0.0,
+            gbuf,
+            gpu_sort_stuff,
+            positions,
+            sh_degree: first.sh_degree.get(),
+            sh_rest_buf,
+            sh_rot_inv: Mat4::IDENTITY,
+            sort_buf,
+            ubo,
+        }
+    }
+
+    /// Append a tier's splats to the tail of a capacity-built
+    /// [`SplatsResources`]: write the packed gbuf + SH-rest slices at the
+    /// current offset and grow the CPU `positions` / cull-proxy the
+    /// depth-sort iterates. No bind-group rebuild, no re-pack of loaded
+    /// splats. The caller guarantees the running total stays within the
+    /// `capacity` the buffers were sized for.
+    pub fn append_tier(&self, resources: &mut SplatsResources, tier: &Gaussians) {
+        let offset = resources.count as usize;
+        let (gpu_data, cull_proxy) = build_per_splat_arrays(tier);
+        self.queue.write_buffer(
+            &resources.gbuf,
+            (offset * std::mem::size_of::<GaussianGpu>()) as u64,
+            bytemuck::cast_slice(&gpu_data),
+        );
+        let packed = pack_sh_rest_f16(&tier.sh_rest, tier.count(), tier.sh_degree);
+        self.queue.write_buffer(
+            &resources.sh_rest_buf,
+            (offset * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
+            bytemuck::cast_slice(&packed),
+        );
+        resources.positions.extend_from_slice(&tier.positions);
+        resources.cpu_cull_proxy.extend_from_slice(&cull_proxy);
+        resources.count += tier.count() as u32;
+    }
+
+    /// Native fallback: progressive incremental upload is a wasm/web path
+    /// (the native bench eager-reads `.spzp`), so just build normally —
+    /// `capacity` is unused. Keeps `gsplat-viewer` compiling on native.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn build_splats_resources_capacity(
+        &self,
+        first: &Gaussians,
+        _capacity: usize,
+    ) -> SplatsResources {
+        self.build_splats_resources(first)
+    }
+
     pub fn render_splats_to_view(
         &self,
         view: &wgpu::TextureView,
