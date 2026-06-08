@@ -26,6 +26,8 @@ struct Cli {
 enum Encoder {
     Gspz,
     Ngsp,
+    /// Importance-ordered progressive tiers (NGPR), for streaming.
+    Prog,
 }
 
 impl From<Encoder> for SpzEncoder {
@@ -33,6 +35,7 @@ impl From<Encoder> for SpzEncoder {
         match e {
             Encoder::Gspz => SpzEncoder::Gspz,
             Encoder::Ngsp => SpzEncoder::NgspV4,
+            Encoder::Prog => SpzEncoder::NgspProgressive,
         }
     }
 }
@@ -44,7 +47,7 @@ fn main() {
     let output = cli.output.unwrap_or_else(|| {
         let ext = match cli.format {
             Encoder::Gspz => "gspz",
-            Encoder::Ngsp => "spz",
+            Encoder::Ngsp | Encoder::Prog => "spz",
         };
         cli.input.with_extension(ext)
     });

@@ -20,6 +20,7 @@ mod gspz;
 mod ngsp;
 mod ngsp_stream;
 
+pub use ngsp::{ProgAccum, ProgHeader, ProgTier, decode_tier_into, parse_progressive_header};
 pub use ngsp_stream::{
     DecodeEvent, FieldMask, PartialGaussians, StreamingDecoder, decode_rotations_stream,
     decode_sh_rest,
@@ -38,6 +39,11 @@ pub enum SpzFormat {
     /// parallel-decodable, on the Khronos `KHR_gaussian_splatting`
     /// standardisation track.
     NgspV4,
+    /// Importance-ordered progressive (`b"NGPR"`): splats sorted
+    /// most-significant-first, written in geometric tiers (each a
+    /// complete splat-subset). A streaming reader renders a coarse whole
+    /// scene from the first tier and densifies as later tiers arrive.
+    NgspProgressive,
 }
 
 /// Encoder choice for [`encode`] / [`write_spz_file`]. Mirrors the
@@ -51,6 +57,8 @@ pub enum SpzEncoder {
     Gspz,
     /// Niantic SPZ v4 — preferred for new content.
     NgspV4,
+    /// Importance-ordered progressive tiers (`NGPR`) for streaming.
+    NgspProgressive,
 }
 
 /// Peek the first four bytes to identify the wire format. Panics if the
@@ -67,6 +75,8 @@ pub fn detect_format(bytes: &[u8]) -> SpzFormat {
         SpzFormat::Gspz
     } else if magic == ngsp::MAGIC {
         SpzFormat::NgspV4
+    } else if magic == ngsp::PROG_MAGIC {
+        SpzFormat::NgspProgressive
     } else {
         panic!("spz/gspz magic mismatch: got {magic:?}");
     }
@@ -83,6 +93,7 @@ pub fn read_spz_bytes(bytes: &[u8]) -> Gaussians {
     match detect_format(bytes) {
         SpzFormat::Gspz => gspz::read_bytes(bytes),
         SpzFormat::NgspV4 => ngsp::read_bytes(bytes),
+        SpzFormat::NgspProgressive => ngsp::read_progressive(bytes),
     }
 }
 
@@ -97,6 +108,7 @@ pub fn encode_spz(gaussians: &Gaussians, format: SpzEncoder) -> Vec<u8> {
     match format {
         SpzEncoder::Gspz => gspz::encode(gaussians),
         SpzEncoder::NgspV4 => ngsp::encode(gaussians),
+        SpzEncoder::NgspProgressive => ngsp::encode_progressive(gaussians),
     }
 }
 

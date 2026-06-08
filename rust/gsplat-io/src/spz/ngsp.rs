@@ -115,8 +115,7 @@ pub(super) fn parse_toc(bytes: &[u8], header: &NgspHeader) -> [TocEntry; NUM_STR
     for (i, entry) in entries.iter_mut().enumerate() {
         let toc_off = header.toc_byte_offset + i * 16;
         let comp = u64::from_le_bytes(bytes[toc_off..toc_off + 8].try_into().unwrap()) as usize;
-        let raw =
-            u64::from_le_bytes(bytes[toc_off + 8..toc_off + 16].try_into().unwrap()) as usize;
+        let raw = u64::from_le_bytes(bytes[toc_off + 8..toc_off + 16].try_into().unwrap()) as usize;
         *entry = TocEntry {
             file_offset: cursor,
             compressed_size: comp,
@@ -279,7 +278,8 @@ pub(super) fn decode_rotations(bytes: &[u8], count: usize) -> Vec<[f32; 4]> {
 /// little-endian u32. Reconstructs the omitted (largest) component from
 /// `sqrt(1 - sum²)`. Returns `[w, x, y, z]` to match our quaternion layout.
 fn decode_smallest_three(b: &[u8]) -> [f32; 4] {
-    let packed = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24);
+    let packed =
+        (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24);
     let largest_idx = (packed >> 30) as usize;
     // The three packed components are 10-bit signed magnitudes in the
     // bottom 30 bits. `1 / sqrt(2)` is the magnitude bound (the largest
@@ -477,8 +477,253 @@ fn encode_rotations(rotations: &[[f32; 4]]) -> Vec<u8> {
 fn encode_sh(sh_rest: &[f32]) -> Vec<u8> {
     sh_rest
         .iter()
-        .map(|s| (s.clamp(-1.0, 1.0) * 128.0 + 128.0).round().clamp(0.0, 255.0) as u8)
+        .map(|s| {
+            (s.clamp(-1.0, 1.0) * 128.0 + 128.0)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Progressive (importance-ordered, chunked) NGSP — magic `NGPR`.
+//
+// Splats are sorted most-significant-first and written in geometric tiers,
+// each tier a complete splat-subset (all 6 attributes, attribute-major,
+// one ZSTD blob). A streaming reader decodes tier-by-tier so a small prefix
+// (~6 % of splats) renders a complete coarse scene, densifying as later
+// tiers arrive — the progressive-JPEG analog for splats. Reorder is safe:
+// the render depth-sorts every frame, and a global reorder only perturbs
+// the (non-commutative, no-canonical-order) composite of coincident splats
+// — visually equivalent, as PlayCanvas's spatial-sort SOGS demonstrates.
+// ---------------------------------------------------------------------------
+
+pub(super) const PROG_MAGIC: [u8; 4] = *b"NGPR";
+pub(super) const PROG_VERSION: u32 = 1;
+pub(super) const PROG_HEADER_BYTES: usize = 16;
+/// Cumulative splat fractions per tier (last = 1.0). Small-first so the
+/// first frame needs ~1/16 of the bytes.
+const PROG_TIER_FRACS: [f32; 5] = [0.0625, 0.125, 0.25, 0.5, 1.0];
+
+/// Descending importance permutation: most visually significant splats
+/// first. Score = `sigmoid(opacity) · exp(Σ log-scale)` (coverage-weighted
+/// brightness) in log-space to avoid overflow.
+#[cfg(not(target_arch = "wasm32"))]
+fn importance_order(g: &Gaussians) -> Vec<usize> {
+    let log_score = |i: usize| -> f32 {
+        let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
+        let s = g.scale[i];
+        p.ln() + s.x + s.y + s.z
+    };
+    let mut order: Vec<usize> = (0..g.count()).collect();
+    // Tiebreak by index so the permutation is fully deterministic — the
+    // encoded file (and its golden) must be reproducible across builds.
+    order.sort_unstable_by(|&a, &b| log_score(b).total_cmp(&log_score(a)).then(a.cmp(&b)));
+    order
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reorder(g: &Gaussians, order: &[usize]) -> Gaussians {
+    let rest_per = g.sh_degree.rest_floats_per_gaussian();
+    let mut sh_rest = Vec::with_capacity(g.sh_rest.len());
+    for &i in order {
+        sh_rest.extend_from_slice(&g.sh_rest[i * rest_per..(i + 1) * rest_per]);
+    }
+    Gaussians::new(
+        order.iter().map(|&i| g.opacity[i]).collect(),
+        order.iter().map(|&i| g.positions[i]).collect(),
+        order.iter().map(|&i| g.rotation[i]).collect(),
+        order.iter().map(|&i| g.scale[i]).collect(),
+        order.iter().map(|&i| g.sh_dc[i]).collect(),
+        g.sh_degree,
+        sh_rest,
+    )
+}
+
+/// Tier boundaries `[0, …, count]` from [`PROG_TIER_FRACS`], deduped so a
+/// small scene never emits empty tiers.
+fn prog_tier_bounds(count: usize) -> Vec<usize> {
+    let mut bounds = vec![0usize];
+    for f in PROG_TIER_FRACS {
+        let b = ((count as f32 * f).round() as usize).min(count);
+        if b > *bounds.last().unwrap() {
+            bounds.push(b);
+        }
+    }
+    if *bounds.last().unwrap() != count {
+        bounds.push(count);
+    }
+    bounds
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn encode_progressive(gaussians: &Gaussians) -> Vec<u8> {
+    let g = reorder(gaussians, &importance_order(gaussians));
+    let count = g.count();
+    let sh_degree = g.sh_degree;
+    let rest_per = sh_degree.rest_floats_per_gaussian();
+    let fixed_scale = (1u32 << FRACTIONAL_BITS) as f32;
+    let bounds = prog_tier_bounds(count);
+
+    // Per tier: (splat_count, uncompressed_len, compressed_bytes).
+    let mut tiers: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    for w in bounds.windows(2) {
+        let (s, e) = (w[0], w[1]);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&encode_positions(&g.positions[s..e], fixed_scale));
+        raw.extend_from_slice(&encode_alphas(&g.opacity[s..e]));
+        raw.extend_from_slice(&encode_colors(&g.sh_dc[s..e]));
+        raw.extend_from_slice(&encode_scales(&g.scale[s..e]));
+        raw.extend_from_slice(&encode_rotations(&g.rotation[s..e]));
+        raw.extend_from_slice(&encode_sh(&g.sh_rest[s * rest_per..e * rest_per]));
+        let comp = zstd_compress(&raw);
+        tiers.push((e - s, raw.len(), comp));
+    }
+
+    let num_tiers = tiers.len() as u8;
+    let body: usize = tiers.iter().map(|t| t.2.len()).sum();
+    let mut out = Vec::with_capacity(PROG_HEADER_BYTES + tiers.len() * 12 + body);
+    out.extend_from_slice(&PROG_MAGIC);
+    out.extend_from_slice(&PROG_VERSION.to_le_bytes());
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    out.push(sh_degree.get());
+    out.push(num_tiers);
+    out.extend_from_slice(&[0u8; 2]); // pad
+    for (tc, uncomp, comp) in &tiers {
+        out.extend_from_slice(&(*tc as u32).to_le_bytes());
+        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(*uncomp as u32).to_le_bytes());
+    }
+    for (_, _, comp) in &tiers {
+        out.extend_from_slice(comp);
+    }
+    out
+}
+
+/// One tier's TOC entry: splat count + compressed/uncompressed byte sizes,
+/// plus the file offset of its compressed blob.
+#[derive(Clone, Copy, Debug)]
+pub struct ProgTier {
+    pub count: usize,
+    pub file_offset: usize,
+    pub compressed_size: usize,
+    pub uncompressed_size: usize,
+}
+
+/// Parsed `NGPR` header + tier TOC.
+#[derive(Clone, Debug)]
+pub struct ProgHeader {
+    pub num_points: usize,
+    pub sh_degree: ShDegree,
+    pub tiers: Vec<ProgTier>,
+}
+
+pub fn parse_progressive_header(bytes: &[u8]) -> ProgHeader {
+    assert!(bytes.len() >= PROG_HEADER_BYTES, "NGPR header truncated");
+    assert_eq!(&bytes[0..4], &PROG_MAGIC, "NGPR magic mismatch");
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    assert_eq!(version, PROG_VERSION, "only NGPR v1 supported");
+    let num_points = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let sh_degree = ShDegree::new(bytes[12]);
+    let num_tiers = bytes[13] as usize;
+    let toc_len = num_tiers * 12;
+    assert!(
+        bytes.len() >= PROG_HEADER_BYTES + toc_len,
+        "NGPR TOC truncated"
+    );
+    let mut tiers = Vec::with_capacity(num_tiers);
+    let mut cursor = PROG_HEADER_BYTES + toc_len;
+    for i in 0..num_tiers {
+        let o = PROG_HEADER_BYTES + i * 12;
+        let count = u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as usize;
+        let comp = u32::from_le_bytes(bytes[o + 4..o + 8].try_into().unwrap()) as usize;
+        let uncomp = u32::from_le_bytes(bytes[o + 8..o + 12].try_into().unwrap()) as usize;
+        tiers.push(ProgTier {
+            count,
+            file_offset: cursor,
+            compressed_size: comp,
+            uncompressed_size: uncomp,
+        });
+        cursor += comp;
+    }
+    ProgHeader {
+        num_points,
+        sh_degree,
+        tiers,
+    }
+}
+
+/// Decode one decompressed tier blob (attribute-major) and append its
+/// splats to the accumulators. Shared by the eager reader and the
+/// streaming web path.
+pub fn decode_tier_into(raw: &[u8], tier: &ProgTier, sh_degree: ShDegree, acc: &mut ProgAccum) {
+    let tc = tier.count;
+    let rest_per = sh_degree.rest_floats_per_gaussian();
+    let fixed_scale = 1.0 / (1u32 << FRACTIONAL_BITS) as f32;
+    let (mut o, take) = (0usize, |o: &mut usize, n: usize| {
+        let s = *o;
+        *o += n;
+        s..*o
+    });
+    let pos = take(&mut o, tc * 9);
+    let alpha = take(&mut o, tc);
+    let color = take(&mut o, tc * 3);
+    let scale = take(&mut o, tc * 3);
+    let rot = take(&mut o, tc * 4);
+    let sh = take(&mut o, tc * rest_per);
+    assert_eq!(o, raw.len(), "NGPR tier blob size mismatch");
+    acc.positions
+        .extend(decode_positions(&raw[pos], tc, fixed_scale));
+    acc.opacity.extend(decode_alphas(&raw[alpha], tc));
+    acc.sh_dc.extend(decode_colors(&raw[color], tc));
+    acc.scale.extend(decode_scales(&raw[scale], tc));
+    acc.rotation.extend(decode_rotations(&raw[rot], tc));
+    acc.sh_rest.extend(decode_sh(&raw[sh], tc, rest_per));
+}
+
+/// Growing per-attribute accumulators for progressive decode.
+#[derive(Default)]
+pub struct ProgAccum {
+    pub positions: Vec<Vec3>,
+    pub opacity: Vec<f32>,
+    pub sh_dc: Vec<Vec3>,
+    pub scale: Vec<Vec3>,
+    pub rotation: Vec<[f32; 4]>,
+    pub sh_rest: Vec<f32>,
+}
+
+impl ProgAccum {
+    pub fn into_gaussians(self, sh_degree: ShDegree) -> Gaussians {
+        Gaussians::new(
+            self.opacity,
+            self.positions,
+            self.rotation,
+            self.scale,
+            self.sh_dc,
+            sh_degree,
+            self.sh_rest,
+        )
+    }
+}
+
+/// Eager full decode of an `NGPR` file (all tiers concatenated). Native
+/// + wasm; the streaming web path decodes tier-by-tier instead.
+pub(super) fn read_progressive(bytes: &[u8]) -> Gaussians {
+    let header = parse_progressive_header(bytes);
+    let mut acc = ProgAccum::default();
+    for tier in &header.tiers {
+        let raw = decompress(
+            &bytes[tier.file_offset..tier.file_offset + tier.compressed_size],
+            tier.uncompressed_size,
+        );
+        decode_tier_into(&raw, tier, header.sh_degree, &mut acc);
+    }
+    assert_eq!(
+        acc.positions.len(),
+        header.num_points,
+        "NGPR count mismatch"
+    );
+    acc.into_gaussians(header.sh_degree)
 }
 
 #[cfg(test)]
@@ -489,11 +734,11 @@ mod tests {
     #[test]
     fn round_trip_minimal_ngsp() {
         let g = Gaussians::new(
-            vec![1.5_f32],                              // logit
+            vec![1.5_f32], // logit
             vec![Vec3::new(1.0, 2.0, 3.0)],
-            vec![[0.95, 0.05, 0.1, 0.2]],               // close to unit; w-largest
-            vec![Vec3::new(-1.0, 0.0, 1.5)],            // log-scale
-            vec![Vec3::new(0.4, -0.2, 0.7)],            // sh_dc
+            vec![[0.95, 0.05, 0.1, 0.2]],    // close to unit; w-largest
+            vec![Vec3::new(-1.0, 0.0, 1.5)], // log-scale
+            vec![Vec3::new(0.4, -0.2, 0.7)], // sh_dc
             ShDegree::new(0),
             Vec::new(),
         );
@@ -527,7 +772,10 @@ mod tests {
         // error bounded by the 10-bit packing.
         let q = back.rotation[0];
         let norm_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-        assert!((norm_sq - 1.0).abs() < 0.01, "decoded quat not unit: {norm_sq}");
+        assert!(
+            (norm_sq - 1.0).abs() < 0.01,
+            "decoded quat not unit: {norm_sq}"
+        );
     }
 
     #[test]
@@ -551,6 +799,43 @@ mod tests {
                 (orig - decoded).abs() < 0.01,
                 "sh_rest[{i}] {orig} ≉ {decoded}",
             );
+        }
+    }
+
+    #[test]
+    fn progressive_round_trip() {
+        let n = 300;
+        let rest_per = ShDegree::new(3).rest_floats_per_gaussian();
+        let g = Gaussians::new(
+            (0..n).map(|i| (i as f32 / n as f32) * 2.0 - 1.0).collect(),
+            (0..n)
+                .map(|i| {
+                    let f = i as f32 * 0.02;
+                    Vec3::new(f.sin() * 4.0, f.cos() * 4.0, f * 0.05)
+                })
+                .collect(),
+            (0..n).map(|_| [1.0, 0.0, 0.0, 0.0]).collect(),
+            (0..n).map(|i| Vec3::splat((i as f32 % 5.0) - 2.0)).collect(),
+            (0..n).map(|_| Vec3::new(0.3, -0.1, 0.5)).collect(),
+            ShDegree::new(3),
+            (0..n * rest_per).map(|i| (i as f32 * 0.001).sin()).collect(),
+        );
+        let bytes = encode_progressive(&g);
+        assert_eq!(&bytes[0..4], &PROG_MAGIC);
+        // Eager decode == importance-reordered scene (deterministic order),
+        // within per-attribute quantization. Tiles must concatenate cleanly.
+        let reordered = reorder(&g, &importance_order(&g));
+        let back = read_progressive(&bytes);
+        assert_eq!(back.count(), n);
+        assert_eq!(back.sh_rest.len(), n * rest_per);
+        for i in [0, 1, 150, 299] {
+            assert!(
+                (back.positions[i] - reordered.positions[i]).length() < 3e-4,
+                "pos[{i}] {:?} ≉ {:?}",
+                back.positions[i],
+                reordered.positions[i],
+            );
+            assert!((back.opacity[i] - reordered.opacity[i]).abs() < 0.05);
         }
     }
 }
