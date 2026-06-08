@@ -385,6 +385,14 @@ struct State {
     /// slot once per frame and rebuilds [`Self::resources`] from the
     /// new scene. `None` for the eager (non-streaming) load path.
     pending_scene: Option<SceneUpdate>,
+    /// Streaming first-frame instrumentation: `false` until the first
+    /// frame reaches glass, then the SH degree most recently logged via
+    /// `viewer.*_frame_ms`. Drives the one-shot on-glass console markers
+    /// the web streaming bench scrapes.
+    #[cfg(target_arch = "wasm32")]
+    presented_first: bool,
+    #[cfg(target_arch = "wasm32")]
+    presented_sh_degree: u8,
     /// Inverse of the scene transform applied at load time. Cached so
     /// the renderer's `sh_rot_inv` can be re-set when [`pending_scene`]
     /// swaps in a new `Gaussians`.
@@ -463,12 +471,26 @@ impl App {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
-    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, None, None);
+    run_app_with_options(
+        gaussians,
+        sh_rot_inv,
+        IoTimings::default(),
+        None,
+        None,
+        None,
+    );
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn run_app(gaussians: Gaussians, sh_rot_inv: Mat4) {
-    run_app_with_options(gaussians, sh_rot_inv, IoTimings::default(), None, None, None);
+    run_app_with_options(
+        gaussians,
+        sh_rot_inv,
+        IoTimings::default(),
+        None,
+        None,
+        None,
+    );
 }
 
 /// Back-compat shim: same as [`run_app_with_options`] with `bench = None`,
@@ -496,7 +518,14 @@ pub fn run_app_with_options(
     pending_scene: Option<SceneUpdate>,
 ) {
     let event_loop = EventLoop::new().unwrap();
-    let mut app = App::new(gaussians, sh_rot_inv, io_seed, bench, camera_pose, pending_scene);
+    let mut app = App::new(
+        gaussians,
+        sh_rot_inv,
+        io_seed,
+        bench,
+        camera_pose,
+        pending_scene,
+    );
     event_loop.run_app(&mut app).unwrap();
 }
 
@@ -511,7 +540,14 @@ pub fn run_app_with_options(
 ) {
     use winit::platform::web::EventLoopExtWebSys;
     let event_loop = EventLoop::new().unwrap();
-    let app = App::new(gaussians, sh_rot_inv, io_seed, bench, camera_pose, pending_scene);
+    let app = App::new(
+        gaussians,
+        sh_rot_inv,
+        io_seed,
+        bench,
+        camera_pose,
+        pending_scene,
+    );
     event_loop.spawn_app(app);
 }
 
@@ -699,6 +735,10 @@ async fn build_state(
         occluded: false,
         orbit,
         pending_scene,
+        #[cfg(target_arch = "wasm32")]
+        presented_first: false,
+        #[cfg(target_arch = "wasm32")]
+        presented_sh_degree: 0,
         sh_rot_inv,
         renderer,
         resources,
@@ -1198,7 +1238,35 @@ fn redraw(state: &mut State) {
         .queue()
         .submit(std::iter::once(encoder.finish()));
     frame.present();
+
+    log_on_glass(state);
 }
+
+/// One-shot streaming first-frame markers, relative to page load
+/// (`performance.now()`), scraped by the web streaming bench:
+///
+/// - `viewer.first_frame_ms` — first frame of any quality on glass.
+/// - `viewer.full_sh_frame_ms` — first frame after a streaming swap
+///   raised the SH degree (the view-dependent shading popping in).
+#[cfg(target_arch = "wasm32")]
+fn log_on_glass(state: &mut State) {
+    let sh = state.gaussians.sh_degree.get();
+    let marker = if !state.presented_first {
+        state.presented_first = true;
+        state.presented_sh_degree = sh;
+        "viewer.first_frame_ms"
+    } else if sh > state.presented_sh_degree {
+        state.presented_sh_degree = sh;
+        "viewer.full_sh_frame_ms"
+    } else {
+        return;
+    };
+    let now = web_sys::window().unwrap().performance().unwrap().now();
+    boot_log(&format!("{marker}={now:.1}"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const fn log_on_glass(_state: &mut State) {}
 
 fn build_ui(ui: &mut egui::Ui, state: &mut State) {
     let fps = if state.frame_stats.count() > 0 {
