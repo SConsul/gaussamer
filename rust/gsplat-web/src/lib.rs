@@ -101,13 +101,19 @@ pub async fn start() -> Result<(), JsValue> {
         Some(pose) => {
             log(&format!(
                 "gsplat-web: io.sidecar={sidecar_url} transform={}, camera={:?}",
-                if pose.transform == glam::Mat4::IDENTITY { "identity" } else { "non-identity" },
+                if pose.transform == glam::Mat4::IDENTITY {
+                    "identity"
+                } else {
+                    "non-identity"
+                },
                 pose.camera,
             ));
             (pose.transform, pose.camera)
         }
         None => {
-            log(&format!("gsplat-web: io.sidecar={sidecar_url} (missing or unparseable)"));
+            log(&format!(
+                "gsplat-web: io.sidecar={sidecar_url} (missing or unparseable)"
+            ));
             (glam::Mat4::IDENTITY, None)
         }
     };
@@ -139,31 +145,40 @@ pub async fn start() -> Result<(), JsValue> {
     if streaming {
         launch_streaming(resp, transform, camera_pose, bench, fetch_start, start).await?;
     } else {
-        launch_eager(&resp, &scene_url, transform, camera_pose, bench, fetch_start, start).await?;
+        launch_eager(
+            &resp,
+            &scene_url,
+            transform,
+            camera_pose,
+            bench,
+            fetch_start,
+            start,
+        )
+        .await?;
     }
     Ok(())
 }
 
-/// Stream an NGSP v4 `.spz` end-to-end:
+/// Stream an NGSP v4 `.spz` with progressive refinement:
 ///
-/// 1. Drain network chunks into [`StreamingDecoder`] until the
-///    `StreamReady` event for stream 4 (rotations) fires. At that
-///    point positions+alphas+colors+scales+rotations have all
-///    decoded — enough to render the scene at SH-0 quality.
-/// 2. Snapshot the partial scene, apply the sidecar transform, and
-///    launch the viewer with the partial `Gaussians` + a
-///    [`SceneUpdate`] producer the viewer will drain each frame.
-/// 3. Spawn a continuation that keeps reading the same reader,
-///    feeding the same decoder until the SH-rest stream lands. On
-///    `Done`, snapshot the full scene, apply the transform, and
-///    push it through the update channel — the viewer's next
-///    `redraw` rebuilds its GPU resources and the user sees the
-///    view-dependent shading pop in.
+/// 1. Drain network chunks into [`StreamingDecoder`] until the COARSE
+///    threshold (positions + alphas + colors + scales — NOT rotations)
+///    is met. Rotations are the largest, least-compressible SH-0 stream
+///    and arrive last, so skipping them gets a frame on glass sooner;
+///    splats render as identity-oriented (axis-aligned) ellipsoids.
+/// 2. Snapshot that coarse scene, apply the sidecar transform, launch
+///    the viewer with a [`SceneUpdate`] queue it drains each frame.
+/// 3. Spawn a continuation that keeps reading and pushes two refinements
+///    through the queue, in order:
+///    * swap 1 — real rotations (still SH-0, full rebuild): fires as
+///      soon as the rotations stream lands, correcting orientation
+///      ~one SH-stream-download before full quality.
+///    * swap 2 — SH-rest (SH-0 → SH-3, fast sh_rest-only swap): the
+///      view-dependent shading pops in once the last stream decodes.
 ///
-/// On a 50 Mbit/s home link to sutro the first-renderable moment
-/// fires ~3.5 s ahead of the full download (~7.6 s); the SH-rest
-/// swap lands at the original full-download moment. The user sees
-/// the scene long before the bytes finish arriving.
+/// On a 50 Mbit/s home link to sutro the coarse frame lands ~3.3 s in
+/// (vs ~7.6 s for the whole file); rotations correct ~0.3 s later; full
+/// SH-3 lands once the SH stream finishes downloading.
 async fn launch_streaming(
     resp: Response,
     transform: glam::Mat4,
@@ -221,7 +236,7 @@ async fn launch_streaming(
         .partial()
         .expect("first_renderable but no partial state");
     assert!(
-        partial.fields_present.contains(FieldMask::SH0),
+        partial.fields_present.contains(FieldMask::COARSE),
         "first_renderable fired but fields_present = {:?}",
         partial.fields_present
     );
@@ -258,33 +273,107 @@ async fn launch_streaming(
     let pending = gsplat_viewer::SceneUpdate::new();
     let pending_for_task = pending.clone();
 
-    // Move the SH-0 fields out of the decoder *now*, before phase 2
-    // starts collecting stream 5. We'll feed them back into a new
-    // `Gaussians` once SH-rest is decoded. Saves the
-    // `into_gaussians`-equivalent move at phase 2's end and lets the
-    // worker thread own everything it needs without further locking.
+    // Move the coarse SH-0 fields (rotations are still identity) out of
+    // the decoder now. Phase 2 reads the remaining two streams —
+    // rotations then SH-rest — and pushes two updates:
+    //   swap 1: real rotations (SH-0, full rebuild — upgrades the
+    //           identity-rotation coarse frame to correct orientation),
+    //   swap 2: SH-rest (SH-0 → SH-3, fast sh_rest-only swap).
+    let (rot_compressed_size, rot_uncompressed_size) = decoder
+        .rotation_stream_size()
+        .expect("decoder past header/toc but no rotations TOC entry");
     let (sh_rest_compressed_size, sh_rest_uncompressed_size) = decoder
         .sh_rest_stream_size()
         .expect("decoder past header/toc but no SH-rest TOC entry");
-    let (partial, sh_rest_prefix) = decoder
+    let (partial, tail_prefix) = decoder
         .take_partial()
         .expect("decoder past FIRST RENDERABLE but no partial");
-    let (num_points, sh_degree_full) = (partial.num_points, gsplat_types::ShDegree::new(3));
+    let num_points = partial.num_points;
+    let sh_degree_full = gsplat_types::ShDegree::new(3);
+    // The coarse frame already shows these (rotations identity until
+    // swap 1). Cloned into swap 1; moved into swap 2.
+    let (opacity, positions, scale, sh_dc) = (
+        partial.opacity,
+        partial.positions,
+        partial.scale,
+        partial.sh_dc,
+    );
 
-    // Phase 2: keep reading until we have all `sh_rest_compressed_size`
-    // bytes of stream 5, then hand off to a rayon worker for decode +
-    // transform + push. Main thread doesn't block on the heavy work.
     wasm_bindgen_futures::spawn_local(async move {
-        let mut bytes_received = bytes_so_far;
-        let mut sh_rest_compressed: Vec<u8> = Vec::with_capacity(sh_rest_compressed_size);
-        // Phase 1's final chunk may have spilled the start of stream 5
-        // into the decoder's stream_buf; `take_partial` returned it
-        // to us. Prepend it before continuing the read loop.
-        sh_rest_compressed.extend_from_slice(&sh_rest_prefix);
-        // Hand the phase-1 scratch buffer off to the continuation — it
-        // already has the capacity needed for typical chunks.
+        let tail_target = rot_compressed_size + sh_rest_compressed_size;
+        // Phase 1's last chunk may have spilled the start of the
+        // rotations stream into the decoder's stream_buf; `take_partial`
+        // returned it. Accumulate the whole tail (rotations ++ SH) into
+        // one buffer and slice each stream out by its TOC offset.
+        let mut tail: Vec<u8> = Vec::with_capacity(tail_target);
+        tail.extend_from_slice(&tail_prefix);
         let mut scratch = scratch;
-        while sh_rest_compressed.len() < sh_rest_compressed_size {
+        // Swap 1 decodes rotations on a worker; it hands them back here
+        // so swap 2's full `Gaussians` carries the real orientation too
+        // (the viewer's sh_rest-only fast path ignores rotation, but
+        // keeping `state.gaussians` self-consistent avoids a latent bug
+        // if anything later triggers a full rebuild).
+        let (rot_back_tx, rot_back_rx) = futures_channel::oneshot::channel::<Vec<[f32; 4]>>();
+        let mut rot_back_tx = Some(rot_back_tx);
+        let mut rotation_dispatched = false;
+        loop {
+            // Swap 1 fires as soon as the rotations stream is fully here,
+            // without waiting for SH — the coarse frame's wrong
+            // orientations are corrected ~one SH-stream-download early.
+            // Dispatched as an INDEPENDENT task so the rotation decode +
+            // rebuild never pause this read loop (keeping the SH stream
+            // draining at full network rate behind it).
+            if !rotation_dispatched && tail.len() >= rot_compressed_size {
+                rotation_dispatched = true;
+                let rot_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
+                let rot_bytes = tail[..rot_compressed_size].to_vec();
+                let (opacity, positions, scale, sh_dc) = (
+                    opacity.clone(),
+                    positions.clone(),
+                    scale.clone(),
+                    sh_dc.clone(),
+                );
+                let pending_rot = pending_for_task.clone();
+                let rot_back_tx = rot_back_tx.take().unwrap();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let (tx, rx) = futures_channel::oneshot::channel::<(
+                        gsplat_types::Gaussians,
+                        Vec<[f32; 4]>,
+                    )>();
+                    rayon::spawn(move || {
+                        let rot = gsplat_io::spz::decode_rotations_stream(
+                            &rot_bytes,
+                            rot_uncompressed_size,
+                            num_points,
+                        );
+                        let mut rot_g = gsplat_types::Gaussians::new(
+                            opacity,
+                            positions,
+                            rot.clone(),
+                            scale,
+                            sh_dc,
+                            gsplat_types::ShDegree::new(0),
+                            Vec::new(),
+                        );
+                        if transform != glam::Mat4::IDENTITY {
+                            gsplat_io::apply_transform(&mut rot_g, &transform);
+                        }
+                        let _ = tx.send((rot_g, rot));
+                    });
+                    let Ok((rot_g, rot)) = rx.await else {
+                        log("gsplat-web: phase 2 rotations worker channel dropped");
+                        return;
+                    };
+                    log(&format!(
+                        "gsplat-web: stream.4 (rotations) ready ~{rot_ms:.1} ms — swap 1 (orientation)"
+                    ));
+                    pending_rot.push(rot_g);
+                    let _ = rot_back_tx.send(rot);
+                });
+            }
+            if tail.len() >= tail_target {
+                break;
+            }
             let result = match JsFuture::from(reader.read()).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -298,10 +387,10 @@ async fn launch_streaming(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if done {
-                if sh_rest_compressed.len() < sh_rest_compressed_size {
+                if tail.len() < tail_target {
                     log(&format!(
-                        "gsplat-web: stream ended early: got {} of {sh_rest_compressed_size} SH-rest bytes",
-                        sh_rest_compressed.len()
+                        "gsplat-web: stream ended early: got {} of {tail_target} tail bytes",
+                        tail.len()
                     ));
                     return;
                 }
@@ -313,23 +402,26 @@ async fn launch_streaming(
             };
             let chunk = copy_uint8_array_into(&value, &mut scratch);
             bytes_received += chunk.len() as u64;
-            let want = sh_rest_compressed_size - sh_rest_compressed.len();
-            let take = chunk.len().min(want);
-            sh_rest_compressed.extend_from_slice(&chunk[..take]);
+            tail.extend_from_slice(chunk);
         }
         let stream_end_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
         let fetch_ns = fetch_start.elapsed().as_nanos() as u64;
         let fetch_ms = fetch_ns as f64 / 1e6;
         vor::record_io(fetch_ns, bytes_received);
+        // Rotations were dispatched mid-loop; by now the worker is long
+        // done, so this resolves immediately (no network stall).
+        let Ok(real_rotation) = rot_back_rx.await else {
+            log("gsplat-web: phase 2 rotation hand-back channel dropped");
+            return;
+        };
+        let sh_rest_compressed = tail[rot_compressed_size..tail_target].to_vec();
         log(&format!(
             "gsplat-web: stream.5 received at {stream_end_ms:.1} ms (compressed {} B) — dispatching decode to worker",
             sh_rest_compressed.len()
         ));
 
-        // Heavy work goes to a wasm-bindgen-rayon worker. Main thread
-        // returns to its event loop and keeps rendering the SH-0
-        // partial without missing frames. When the worker finishes,
-        // the JS-side wakes us back up and we push to the viewer.
+        // Swap 2: SH-rest on a worker. Main thread keeps rendering the
+        // (now correctly oriented) SH-0 scene until this lands.
         let worker_start = Instant::now();
         let (tx, rx) = futures_channel::oneshot::channel::<gsplat_types::Gaussians>();
         rayon::spawn(move || {
@@ -340,11 +432,11 @@ async fn launch_streaming(
                 sh_degree_full,
             );
             let mut full_g = gsplat_types::Gaussians::new(
-                partial.opacity,
-                partial.positions,
-                partial.rotation,
-                partial.scale,
-                partial.sh_dc,
+                opacity,
+                positions,
+                real_rotation,
+                scale,
+                sh_dc,
                 sh_degree_full,
                 sh_rest,
             );
@@ -474,7 +566,11 @@ fn log_event(ev: DecodeEvent, fetch_start: Instant) {
             fields_present,
             renderable_now,
         } => {
-            let tag = if renderable_now { " (FIRST RENDERABLE)" } else { "" };
+            let tag = if renderable_now {
+                " (FIRST RENDERABLE)"
+            } else {
+                ""
+            };
             log(&format!(
                 "gsplat-web: stream.{idx} fields=0x{:02x} at {t:.1} ms{tag}",
                 fields_present.bits()

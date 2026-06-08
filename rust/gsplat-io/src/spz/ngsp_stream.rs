@@ -16,23 +16,24 @@
 //! * `DecodeEvent::StreamReady { idx, renderable_now }` six times,
 //!   once per ZSTD stream as enough bytes accumulate to decompress it.
 //!   `renderable_now = true` on the first event that puts
-//!   `fields_present` over the SH-0 threshold (positions + alphas +
-//!   colors + scales + rotations). The caller swaps in the partial
-//!   scene at that point; later events fill in `sh_rest` so the colour
-//!   becomes view-dependent.
+//!   `fields_present` over the COARSE threshold (positions + alphas +
+//!   colors + scales — rotations deliberately excluded; they render as
+//!   identity until stream 4 lands). The caller swaps in the partial
+//!   scene at that point; later streams fill in real rotations, then
+//!   `sh_rest` for view-dependent colour.
 //! * `DecodeEvent::Done` after the final stream.
 //!
 //! NGSP's stream order — positions, alphas, colors, scales, rotations,
-//! SH — is exactly the render-priority order, so the first frame fires
-//! after roughly 30 % of the file has arrived. On sutro that's ~3.5 s
-//! instead of ~7.6 s.
+//! SH — is render-priority order, and the coarse threshold stops one
+//! stream short of rotations, so the first frame fires after ~25 % of
+//! the file has arrived. On sutro that's ~3.3 s instead of ~7.6 s.
 
 use bytemuck::Zeroable;
 use glam::Vec3;
 use gsplat_types::{Gaussians, ShDegree};
 
 use super::ngsp::{
-    self, NgspHeader, NUM_STREAMS, STREAM_IDX_ALPHAS, STREAM_IDX_COLORS, STREAM_IDX_POSITIONS,
+    self, NUM_STREAMS, NgspHeader, STREAM_IDX_ALPHAS, STREAM_IDX_COLORS, STREAM_IDX_POSITIONS,
     STREAM_IDX_ROTATIONS, STREAM_IDX_SCALES, STREAM_IDX_SH, TocEntry,
 };
 
@@ -48,14 +49,20 @@ bitflags::bitflags! {
         const SCALES    = 1 << STREAM_IDX_SCALES;
         const ROTATIONS = 1 << STREAM_IDX_ROTATIONS;
         const SH_REST   = 1 << STREAM_IDX_SH;
-        /// Everything required for an SH-0 render (no view-dependent
-        /// shading yet). Once `FieldMask::contains(SH0)` flips true,
-        /// the caller should swap the partial scene into the renderer.
-        const SH0 = Self::POSITIONS.bits()
-                  | Self::ALPHAS.bits()
-                  | Self::COLORS.bits()
-                  | Self::SCALES.bits()
-                  | Self::ROTATIONS.bits();
+        /// Coarse-renderable threshold: positions + alphas + colors +
+        /// scales, but NOT rotations. Rotations are the largest, least
+        /// compressible SH-0 stream (~1.04× ZSTD ratio) and arrive last
+        /// in stream order, so waiting for them delays first-pixel by
+        /// their full download. Rendering with identity rotations
+        /// (axis-aligned ellipsoids sized by scale) gets a recognizable
+        /// frame on glass ~1 stream sooner; the real rotations swap in
+        /// when stream 4 lands.
+        const COARSE = Self::POSITIONS.bits()
+                     | Self::ALPHAS.bits()
+                     | Self::COLORS.bits()
+                     | Self::SCALES.bits();
+        /// Everything required for a full-orientation SH-0 render.
+        const SH0 = Self::COARSE.bits() | Self::ROTATIONS.bits();
         const ALL = Self::SH0.bits() | Self::SH_REST.bits();
     }
 }
@@ -98,12 +105,13 @@ impl PartialGaussians {
         }
     }
 
-    /// True when enough fields have arrived to render at SH-0 quality
-    /// (the `sh_rest` stream is allowed to be missing — those
-    /// coefficients are already zero-initialised and the renderer
-    /// reads them as constant base colour).
+    /// True once enough fields have arrived to draw a coarse frame:
+    /// positions + alphas + colors + scales. Rotations may still be
+    /// missing (rendered as identity until stream 4 swaps in the real
+    /// ones); `sh_rest` is likewise allowed to be missing — those
+    /// coefficients read as zero (constant base colour).
     pub fn renderable(&self) -> bool {
-        self.fields_present.contains(FieldMask::SH0)
+        self.fields_present.contains(FieldMask::COARSE)
     }
 
     /// Snapshot the partial state into a renderer-shaped
@@ -219,8 +227,7 @@ impl StreamingDecoder {
     pub fn header(&self) -> Option<(usize, ShDegree)> {
         match &self.state {
             DecoderState::NeedHeader { .. } => None,
-            DecoderState::NeedToc { header, .. }
-            | DecoderState::Streaming { header, .. } => {
+            DecoderState::NeedToc { header, .. } | DecoderState::Streaming { header, .. } => {
                 Some((header.num_points, header.sh_degree))
             }
             DecoderState::Done { partial } => Some((partial.num_points, partial.sh_degree)),
@@ -259,7 +266,9 @@ impl StreamingDecoder {
         );
         match state {
             DecoderState::Streaming {
-                partial, stream_buf, ..
+                partial,
+                stream_buf,
+                ..
             } => Some((partial, stream_buf)),
             DecoderState::Done { partial } => Some((partial, Vec::new())),
             other => {
@@ -276,6 +285,20 @@ impl StreamingDecoder {
         match &self.state {
             DecoderState::Streaming { toc, .. } => {
                 let e = toc[STREAM_IDX_SH];
+                Some((e.compressed_size, e.uncompressed_size))
+            }
+            _ => None,
+        }
+    }
+
+    /// Compressed + uncompressed byte budget for the rotations stream.
+    /// The coarse-render path fires FIRST RENDERABLE before rotations
+    /// land, so the phase-2 tail reader needs this to know where the
+    /// rotations stream ends and the SH stream begins.
+    pub fn rotation_stream_size(&self) -> Option<(usize, usize)> {
+        match &self.state {
+            DecoderState::Streaming { toc, .. } => {
+                let e = toc[STREAM_IDX_ROTATIONS];
                 Some((e.compressed_size, e.uncompressed_size))
             }
             _ => None,
@@ -369,8 +392,9 @@ impl StreamingDecoder {
                     let mut framed = vec![0u8; header.toc_byte_offset];
                     framed.extend_from_slice(buf);
                     let toc = ngsp::parse_toc(&framed, header);
-                    let total: usize =
-                        header.toc_byte_offset + toc_bytes + toc.iter().map(|e| e.compressed_size).sum::<usize>();
+                    let total: usize = header.toc_byte_offset
+                        + toc_bytes
+                        + toc.iter().map(|e| e.compressed_size).sum::<usize>();
                     events.push(DecodeEvent::Toc {
                         total_bytes: total as u64,
                     });
@@ -408,9 +432,10 @@ impl StreamingDecoder {
                         STREAM_IDX_SH => FieldMask::SH_REST,
                         _ => unreachable!(),
                     };
-                    let was_renderable = partial.fields_present.contains(FieldMask::SH0);
+                    let was_renderable = partial.fields_present.contains(FieldMask::COARSE);
                     partial.fields_present |= bit;
-                    let renderable_now = !was_renderable && partial.fields_present.contains(FieldMask::SH0);
+                    let renderable_now =
+                        !was_renderable && partial.fields_present.contains(FieldMask::COARSE);
                     events.push(DecodeEvent::StreamReady {
                         idx: *next_idx,
                         fields_present: partial.fields_present,
@@ -459,6 +484,19 @@ pub fn decode_sh_rest(
     ngsp::decode_sh(&raw, count, rest_per)
 }
 
+/// Decompress + decode the rotations stream. Used by the coarse-render
+/// streaming path, which fires FIRST RENDERABLE before rotations land
+/// (identity rotations until then) and swaps the real ones in once this
+/// returns.
+pub fn decode_rotations_stream(
+    compressed: &[u8],
+    uncompressed_size: usize,
+    count: usize,
+) -> Vec<[f32; 4]> {
+    let raw = ngsp::decompress(compressed, uncompressed_size);
+    ngsp::decode_rotations(&raw, count)
+}
+
 /// Decode one decompressed stream into the matching field of `partial`.
 fn apply_stream(idx: usize, raw: &[u8], partial: &mut PartialGaussians, header: &NgspHeader) {
     let n = header.num_points;
@@ -498,7 +536,7 @@ fn _zeroable_sanity() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spz::{encode_spz, SpzEncoder};
+    use crate::spz::{SpzEncoder, encode_spz};
 
     fn synth_gaussians(count: usize) -> Gaussians {
         let positions: Vec<Vec3> = (0..count)
@@ -516,11 +554,23 @@ mod tests {
             })
             .collect();
         let scale: Vec<Vec3> = (0..count).map(|_| Vec3::new(-1.0, 0.0, 0.5)).collect();
-        let opacity: Vec<f32> = (0..count).map(|i| (i as f32 / count as f32) * 2.0 - 1.0).collect();
+        let opacity: Vec<f32> = (0..count)
+            .map(|i| (i as f32 / count as f32) * 2.0 - 1.0)
+            .collect();
         let sh_dc: Vec<Vec3> = (0..count).map(|_| Vec3::new(0.4, -0.2, 0.7)).collect();
         let rest_per = ShDegree::new(3).rest_floats_per_gaussian();
-        let sh_rest: Vec<f32> = (0..count * rest_per).map(|i| (i as f32 * 0.001).sin()).collect();
-        Gaussians::new(opacity, positions, rotation, scale, sh_dc, ShDegree::new(3), sh_rest)
+        let sh_rest: Vec<f32> = (0..count * rest_per)
+            .map(|i| (i as f32 * 0.001).sin())
+            .collect();
+        Gaussians::new(
+            opacity,
+            positions,
+            rotation,
+            scale,
+            sh_dc,
+            ShDegree::new(3),
+            sh_rest,
+        )
     }
 
     fn drain_chunks(bytes: &[u8], chunk_size: usize) -> (StreamingDecoder, Vec<DecodeEvent>) {
@@ -551,7 +601,9 @@ mod tests {
             .collect();
         assert_eq!(
             event_kinds,
-            &["header", "toc", "stream", "stream", "stream", "stream", "stream", "stream", "done"]
+            &[
+                "header", "toc", "stream", "stream", "stream", "stream", "stream", "stream", "done"
+            ]
         );
         let partial = dec.partial().unwrap();
         assert_eq!(partial.fields_present, FieldMask::ALL);
@@ -565,27 +617,26 @@ mod tests {
     }
 
     #[test]
-    fn renderable_flips_after_rotations_stream() {
+    fn renderable_flips_after_scales_stream() {
         let g = synth_gaussians(64);
         let bytes = encode_spz(&g, SpzEncoder::NgspV4);
         let mut dec = StreamingDecoder::new();
         let events = dec.extend(&bytes);
-        // The `renderable_now = true` flag should fire exactly once,
-        // on the rotations stream (the 5th `StreamReady` event).
+        // The `renderable_now = true` flag should fire exactly once, on
+        // the scales stream (the 4th `StreamReady`) — the coarse
+        // threshold deliberately does NOT wait for rotations.
         let renderable_events: Vec<usize> = events
             .iter()
-            .enumerate()
-            .filter_map(|(i, e)| match e {
+            .filter_map(|e| match e {
                 DecodeEvent::StreamReady {
                     renderable_now: true,
                     idx,
                     ..
-                } => Some((i, *idx)),
+                } => Some(*idx),
                 _ => None,
             })
-            .map(|(_, idx)| idx)
             .collect();
-        assert_eq!(renderable_events, vec![STREAM_IDX_ROTATIONS]);
+        assert_eq!(renderable_events, vec![STREAM_IDX_SCALES]);
     }
 
     #[test]

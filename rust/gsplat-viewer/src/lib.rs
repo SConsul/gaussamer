@@ -21,12 +21,13 @@ pub use crate::io_timings::IoTimings;
 
 mod io_timings;
 
-/// Shared slot the launcher writes to and the viewer's per-frame
-/// redraw drains. The streaming `gsplat-web` path uses this to push a
-/// full-quality `Gaussians` once SH-rest finishes decoding, while the
-/// viewer is already rendering an SH-0 partial scene. `None` from
-/// callers that don't stream — they pass the full scene up-front and
-/// the slot stays empty.
+/// FIFO queue the launcher writes to and the viewer's per-frame redraw
+/// drains one entry at a time. The streaming `gsplat-web` path pushes
+/// successive refinements (real rotations, then SH-rest) while the
+/// viewer is already rendering a coarse partial scene. Order matters:
+/// the rotation swap rebuilds the gbuf, the later SH-rest swap layers
+/// on top of it, so they must be applied in push order — hence a queue,
+/// not a latest-wins slot.
 ///
 /// On wasm the producer and consumer share one thread (the
 /// `wasm_bindgen_futures::spawn_local` task and the `winit` event
@@ -34,7 +35,7 @@ mod io_timings;
 /// native if a future caller decides to stream there too.
 #[derive(Clone, Default)]
 pub struct SceneUpdate {
-    inner: Arc<Mutex<Option<Gaussians>>>,
+    inner: Arc<Mutex<VecDeque<Gaussians>>>,
 }
 
 impl SceneUpdate {
@@ -42,15 +43,14 @@ impl SceneUpdate {
         Self::default()
     }
 
-    /// Replace any pending scene with `g`. The next call to `take`
-    /// returns it; if a previous push was never drained it gets
-    /// discarded (the latest snapshot is always the right one).
+    /// Enqueue `g` for the viewer to apply on a later frame. Pushes are
+    /// applied in order, one per frame, by [`Self::take`].
     pub fn push(&self, g: Gaussians) {
-        *self.inner.lock().unwrap() = Some(g);
+        self.inner.lock().unwrap().push_back(g);
     }
 
     pub fn take(&self) -> Option<Gaussians> {
-        self.inner.lock().unwrap().take()
+        self.inner.lock().unwrap().pop_front()
     }
 }
 

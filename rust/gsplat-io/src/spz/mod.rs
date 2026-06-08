@@ -21,7 +21,8 @@ mod ngsp;
 mod ngsp_stream;
 
 pub use ngsp_stream::{
-    decode_sh_rest, DecodeEvent, FieldMask, PartialGaussians, StreamingDecoder,
+    DecodeEvent, FieldMask, PartialGaussians, StreamingDecoder, decode_rotations_stream,
+    decode_sh_rest,
 };
 
 /// Wire format detected from a `.spz` byte stream.
