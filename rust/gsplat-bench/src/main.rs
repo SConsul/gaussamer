@@ -49,6 +49,28 @@ struct Cli {
     /// historical `orbit` run keeps matching the locked goldens.
     #[arg(long, default_value_t = false)]
     adaptive_foveated: bool,
+
+    /// Render a full horizontal orbit loop about the scene (at the sidecar
+    /// load pose's pitch + radius, starting at yaw 0) and encode it to this
+    /// MP4 via ffmpeg. Skips timing.
+    #[arg(long)]
+    spin_video: Option<PathBuf>,
+
+    /// Frames in the `--spin-video` loop (one full 2π revolution).
+    #[arg(long, default_value_t = 180)]
+    video_frames: usize,
+
+    /// Downward camera pitch (degrees) for `--spin-video`. Higher = more
+    /// top-down. Sutro is a thin near-flat aerial slab, so a near-horizontal
+    /// pitch sweeps edge-on; elevate to keep the map readable all the way
+    /// around.
+    #[arg(long, default_value_t = 22.0)]
+    video_pitch_deg: f32,
+
+    /// Orbit radius multiplier for `--spin-video` (× the sidecar load
+    /// radius). >1 pulls back to frame the whole scene.
+    #[arg(long, default_value_t = 2.5)]
+    video_radius_scale: f32,
 }
 
 fn main() {
@@ -76,6 +98,19 @@ fn main() {
         for scene in &scenes {
             lock_golden(&renderer, scene, (vw, vh), out_dir);
         }
+        return;
+    }
+
+    if let Some(out) = cli.spin_video.as_ref() {
+        spin_video(
+            &renderer,
+            &scenes[0],
+            (vw, vh),
+            out,
+            cli.video_frames,
+            cli.video_pitch_deg,
+            cli.video_radius_scale,
+        );
         return;
     }
 
@@ -197,7 +232,9 @@ fn bench_scene(
     adaptive_foveated: bool,
 ) -> Option<SceneResult> {
     let file_bytes = std::fs::metadata(scene).map(|m| m.len()).unwrap_or(0);
-    let mem_before = memory_stats::memory_stats().map(|s| s.physical_mem).unwrap_or(0);
+    let mem_before = memory_stats::memory_stats()
+        .map(|s| s.physical_mem)
+        .unwrap_or(0);
     let load_start = Instant::now();
     let (gaussians, pose) = read_scene_with_pose(scene);
     let read_scene_ms = load_start.elapsed().as_secs_f64() * 1e3;
@@ -212,7 +249,9 @@ fn bench_scene(
     drop(gaussians);
     let build_resources_ms = build_start.elapsed().as_secs_f64() * 1e3;
     let load_total_ms = load_start.elapsed().as_secs_f64() * 1e3;
-    let mem_after = memory_stats::memory_stats().map(|s| s.physical_mem).unwrap_or(0);
+    let mem_after = memory_stats::memory_stats()
+        .map(|s| s.physical_mem)
+        .unwrap_or(0);
     let load_resident_mb = (mem_after.saturating_sub(mem_before)) as f64 / (1024.0 * 1024.0);
     let bbox = Bbox::from_positions_robust(resources.positions());
     let bbox_diag = bbox.diag();
@@ -228,7 +267,8 @@ fn bench_scene(
     // window (otherwise e.g. Flythrough's `hold_close` quarter would
     // shrink to a handful of frames). Warmup just hammers the first
     // frame; timed spans t ∈ [0, 1) evenly across `timed` samples.
-    let warmup_cameras = canned_trajectory(&bbox, warmup.max(1), viewport, trajectory, radius_scale);
+    let warmup_cameras =
+        canned_trajectory(&bbox, warmup.max(1), viewport, trajectory, radius_scale);
     let cameras_with_r = canned_trajectory(&bbox, timed, viewport, trajectory, radius_scale);
 
     // Warm up the GPU pipeline + driver caches. RenderTimings isn't must_use,
@@ -350,11 +390,75 @@ fn bench_scene(
     })
 }
 
+/// Render a full horizontal orbit loop about the scene and encode it to
+/// `out` (MP4 via ffmpeg). Same camera path as `Trajectory::Orbit` — yaw
+/// sweeps 0→2π over `frames` at the sidecar load pose's pitch + radius
+/// about the robust-bbox center — so frame 0 is the starting pose and the
+/// loop closes on it.
+#[allow(clippy::too_many_arguments)]
+fn spin_video(
+    renderer: &Renderer,
+    scene: &Path,
+    viewport: (u32, u32),
+    out: &Path,
+    frames: usize,
+    pitch_deg: f32,
+    radius_scale_mult: f32,
+) {
+    let (gaussians, pose) = read_scene_with_pose(scene);
+    let bbox = Bbox::from_positions_robust(&gaussians.positions);
+    let diag = bbox.diag();
+    let target = bbox.center();
+    // Load-pose radius (sidecar `camera_radius`), optionally pulled back.
+    let radius = diag * 1.5 * camera_radius_scale(pose.camera, diag) * radius_scale_mult;
+    let aspect = viewport.0 as f32 / viewport.1 as f32;
+    let (fov_y, near, far) = (60_f32.to_radians(), diag * 0.01, diag * 100.0);
+    let elev = pitch_deg.to_radians();
+    // Turntable about the scene's vertical (source-frame +Z = the tower's
+    // up axis per the sidecar; the bench renders untransformed positions).
+    // Camera circles the horizontal X-Y plane at fixed elevation, looking
+    // at the object — it stays centred and upright through a full loop.
+    let up = Vec3::Z;
+    let cameras: Vec<Camera> = (0..frames)
+        .map(|i| {
+            let yaw = i as f32 / frames as f32 * std::f32::consts::TAU;
+            let dir = Vec3::new(elev.cos() * yaw.cos(), elev.cos() * yaw.sin(), elev.sin());
+            let eye = target + dir * radius;
+            Camera::look_at(eye, target, up, fov_y, aspect, near, far)
+        })
+        .collect();
+    let inv = pose.transform.inverse();
+
+    let frame_dir = std::env::temp_dir().join("gsplat_spin_frames");
+    let _ = std::fs::remove_dir_all(&frame_dir);
+    std::fs::create_dir_all(&frame_dir).unwrap();
+    for (i, camera) in cameras.iter().enumerate() {
+        let pixels = renderer.render_splats(&gaussians, inv, camera, viewport.0, viewport.1);
+        let img = RgbaImage::from_raw(viewport.0, viewport.1, pixels).unwrap();
+        img.save(frame_dir.join(format!("f{i:04}.png"))).unwrap();
+        if i % 20 == 0 {
+            eprintln!("spin-video: frame {i}/{frames}");
+        }
+    }
+
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-framerate", "30", "-i"])
+        .arg(frame_dir.join("f%04d.png"))
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"])
+        .arg(out)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg failed");
+    eprintln!("wrote {} ({frames} frames @ 30 fps)", out.display());
+}
+
 fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir: &Path) {
     let (gaussians, pose) = read_scene_with_pose(scene);
     let bbox = Bbox::from_positions_robust(&gaussians.positions);
     let radius_scale = camera_radius_scale(pose.camera, bbox.diag());
-    let camera = canned_orbit(&bbox, 1, viewport, radius_scale).pop().unwrap();
+    let camera = canned_orbit(&bbox, 1, viewport, radius_scale)
+        .pop()
+        .unwrap();
     let pixels = renderer.render_splats(
         &gaussians,
         pose.transform.inverse(),
@@ -457,7 +561,15 @@ fn importance_sort(g: Gaussians) -> Gaussians {
         opacity.push(g.opacity[i]);
         sh_rest.extend_from_slice(&g.sh_rest[i * rest_per..(i + 1) * rest_per]);
     }
-    Gaussians::new(opacity, positions, rotation, scale, sh_dc, g.sh_degree, sh_rest)
+    Gaussians::new(
+        opacity,
+        positions,
+        rotation,
+        scale,
+        sh_dc,
+        g.sh_degree,
+        sh_rest,
+    )
 }
 
 fn truncate(g: &Gaussians, k: usize) -> Gaussians {
@@ -576,7 +688,13 @@ enum Trajectory {
 }
 
 impl Trajectory {
-    fn camera_at(self, bbox: &Bbox, t: f32, viewport: (u32, u32), radius_scale: f32) -> (Camera, f32) {
+    fn camera_at(
+        self,
+        bbox: &Bbox,
+        t: f32,
+        viewport: (u32, u32),
+        radius_scale: f32,
+    ) -> (Camera, f32) {
         // `t` in [0, 1) is the trajectory parameter. Returns the camera and
         // the orbit `radius` so a caller can compute adaptive foveated.
         // `radius_scale` multiplies the radius (sourced from the scene's
@@ -724,7 +842,10 @@ fn print_scene(r: &SceneResult) {
     println!("viewport:         {}x{}", r.viewport.0, r.viewport.1);
     println!("warmup_frames:    {}", r.warmup);
     println!("timed_frames:     {}", r.timed);
-    println!("file_mb:          {:.2}", r.file_bytes as f64 / (1024.0 * 1024.0));
+    println!(
+        "file_mb:          {:.2}",
+        r.file_bytes as f64 / (1024.0 * 1024.0)
+    );
     println!("read_scene_ms:    {:.1}", r.read_scene_ms);
     println!("build_gpu_ms:     {:.1}", r.build_resources_ms);
     println!("load_total_ms:    {:.1}", r.load_total_ms);
