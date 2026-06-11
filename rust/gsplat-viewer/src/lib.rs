@@ -14,7 +14,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 pub use crate::io_timings::IoTimings;
@@ -86,7 +86,7 @@ struct Orbit {
     pitch: f32,
     radius: f32,
     /// Roll angle in radians, applied to the camera's up vector around the
-    /// view axis. 0 = up aligned with world-Y-derived up (standard orbit).
+    /// view axis. 0 = up aligned with world-Z-derived up (standard orbit).
     roll: f32,
     target: Vec3,
     yaw: f32,
@@ -106,10 +106,11 @@ impl Orbit {
         let yaw = cam.yaw_deg.unwrap_or(0.0).to_radians();
         let pitch = cam.pitch_deg.unwrap_or(0.0).to_radians();
         let roll = cam.roll_deg.unwrap_or(0.0).to_radians();
-        let target = bbox.center() + cam.target_offset;
+        let fov_y = cam.fov_y_deg.unwrap_or(60.0).to_radians();
+        let target = cam.target.unwrap_or_else(|| bbox.center());
         Self {
             far: diag * 100.0,
-            fov_y: 60_f32.to_radians(),
+            fov_y,
             near: diag * 0.01,
             pitch,
             radius,
@@ -133,27 +134,20 @@ impl Orbit {
         )
     }
 
-    /// Camera-local orthonormal basis in world space, with pitch + yaw + roll
-    /// all baked in: `(forward, right, up)`.
-    ///   * `forward` is where the camera looks (eye → target).
-    ///   * `right`   is the camera's strafe-right direction.
-    ///   * `up`      is the camera's vertical, *including* roll — so it
-    ///     follows the camera when banked, not world-Y.
+    /// Camera-local orthonormal basis (Z-up standard frame).
     ///
-    /// Used to drive both the projection (`look_at` up vector) and WASD/QE
-    /// translation, so they stay consistent.
+    /// Returns `(forward, right, up)` with roll applied. Yaw orbits in
+    /// XY, pitch tilts toward +Z. At yaw=0, pitch=0 the eye sits at +X
+    /// from target, looking along -X.
     fn local_basis(&self) -> (Vec3, Vec3, Vec3) {
-        // `dir_e_from_t` points from target to eye; `forward` is the opposite.
         let dir_e_from_t = Vec3::new(
+            self.pitch.cos() * self.yaw.cos(),
             self.pitch.cos() * self.yaw.sin(),
             self.pitch.sin(),
-            self.pitch.cos() * self.yaw.cos(),
         );
         let forward = -dir_e_from_t;
-        let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+        let side = Vec3::new(-self.yaw.sin(), self.yaw.cos(), 0.0);
         let up_unrolled = dir_e_from_t.cross(side);
-        // Apply roll: rotate (side, up) around the view axis. With dir ⊥ up ⊥
-        // side, Rodrigues reduces to a 2D rotation in the (side, up) plane.
         let (sr, cr) = self.roll.sin_cos();
         let up = up_unrolled * cr - side * sr;
         let right = side * cr + up_unrolled * sr;
@@ -303,6 +297,10 @@ fn emit_bench_results(bench: &BenchState) {
 /// Per-keypress rotation step ≈ 3°. Key repeat rate makes holding feel smooth.
 const ROT_STEP_RAD: f32 = 0.05;
 
+/// Auto-orbit angular rate (`R` toggle): ~0.5 rad/s → a full revolution in
+/// ~12.6 s.
+const AUTO_SPIN_RAD_PER_S: f32 = 0.5;
+
 /// Map "how zoomed in is the user" → foveated-cull strength.
 ///
 /// `radius` is the orbit distance from the look-at target; `bbox_diag` is the
@@ -364,15 +362,14 @@ const fn sh_degree_of(r: &FrameRecord) -> f64 {
 }
 
 struct State {
-    /// Robust-bbox center captured at scene load. Reference for the
-    /// "save camera" hotkey: `camera_target_offset = orbit.target -
-    /// bbox_center`. Authors drag the camera, press `C`, and paste the
-    /// printed pose into the sidecar.
-    bbox_center: Vec3,
     /// Robust-bbox diagonal captured at scene load; reference for the
     /// adaptive foveated-strength ramp (engage as user zooms inside the
     /// scene).
     bbox_diag: f32,
+    /// Continuous horizontal auto-orbit: when on, `redraw` advances
+    /// `orbit.yaw` each frame at the current pitch + radius about
+    /// `orbit.target`, keeping the object centred. Toggled with `R`.
+    auto_spin: bool,
     drag: bool,
     egui_ctx: egui::Context,
     egui_renderer: EguiRenderer,
@@ -399,6 +396,8 @@ struct State {
     /// the double-click window reset the orbit to `initial_orbit`.
     last_left_press: Option<Instant>,
     last_mouse: Option<(f64, f64)>,
+    /// Live keyboard modifier state (for Ctrl+click to set the orbit pivot).
+    modifiers: ModifiersState,
     /// Window fully hidden (minimized / other space / covered). While
     /// set, the continuous redraw loop is parked so a backgrounded
     /// window neither burns CPU nor records bogus frame timings.
@@ -742,8 +741,8 @@ async fn build_state(
     let now = Instant::now();
     vor::enable();
     State {
-        bbox_center: bbox.center(),
         bbox_diag,
+        auto_spin: false,
         drag: false,
         egui_ctx,
         egui_renderer,
@@ -762,6 +761,7 @@ async fn build_state(
         last_frame_at: now,
         last_left_press: None,
         last_mouse: None,
+        modifiers: ModifiersState::empty(),
         occluded: false,
         orbit,
         pending_scene,
@@ -915,6 +915,12 @@ impl ApplicationHandler for App {
                 KeyCode::KeyC if !state.expanded && !is_repeat => {
                     print_camera_sidecar(state);
                 }
+                // "R" toggles continuous horizontal auto-orbit about the
+                // current target at the current pitch + radius.
+                KeyCode::KeyR if !state.expanded && !is_repeat => {
+                    state.auto_spin = !state.auto_spin;
+                    state.last_anim_at = Instant::now();
+                }
                 _other => handled = false,
             }
             if handled {
@@ -935,6 +941,7 @@ impl ApplicationHandler for App {
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ModifiersChanged(m) => state.modifiers = m.state(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 state.surface_config.width = size.width;
                 state.surface_config.height = size.height;
@@ -948,6 +955,18 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => {
+                if state.modifiers.control_key() {
+                    // Ctrl+click: re-pivot the orbit onto the splat under the
+                    // cursor, keeping the current pitch + radius (+ yaw). The
+                    // object becomes the centre the camera orbits about.
+                    if let Some(target) = pick_target(state) {
+                        state.orbit.target = target;
+                    }
+                    state.drag = false;
+                    state.last_mouse = None;
+                    state.window.request_redraw();
+                    return;
+                }
                 // Two presses within 400 ms = double-click → reset to the
                 // initial orbit. egui's consumed-event check earlier in the
                 // function suppresses this when the click hits a widget.
@@ -1017,36 +1036,26 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Format the current orbit as a [`gsplat_io::CameraPose`] sidecar
-/// block + log it. Native: `eprintln!` so it ends up on the terminal
-/// where users grep it. Wasm: `console.log` so it's copy-pasteable
-/// from the browser devtools. Either way the text is ready to drop
-/// into `<scene>.transform.txt` underneath the 4×4 matrix block.
+/// Format the current orbit as a sidecar block and log it.
 fn print_camera_sidecar(state: &State) {
     let o = state.orbit;
-    let target_offset = o.target - state.bbox_center;
-    // `target_offset` is the user-meaningful "how far has the look-at
-    // moved from bbox center?". Round small components to zero so a
-    // clean drag-and-press gives `0 0 0` instead of float noise.
     let snap = |v: f32| if v.abs() < 1e-3 { 0.0 } else { v };
-    let yaw_deg = o.yaw.to_degrees();
-    let pitch_deg = o.pitch.to_degrees();
-    let roll_deg = o.roll.to_degrees();
-    let radius = o.radius;
     let block = format!(
         "# Paste into <scene>.transform.txt under the 4x4 block.\n\
-         camera_target_offset: {:.3} {:.3} {:.3}\n\
+         camera_target: {:.3} {:.3} {:.3}\n\
+         camera_radius: {:.3}\n\
          camera_yaw_deg: {:.3}\n\
          camera_pitch_deg: {:.3}\n\
          camera_roll_deg: {:.3}\n\
-         camera_radius: {:.3}",
-        snap(target_offset.x),
-        snap(target_offset.y),
-        snap(target_offset.z),
-        snap(yaw_deg),
-        snap(pitch_deg),
-        snap(roll_deg),
-        radius,
+         camera_fov_y_deg: {:.1}",
+        snap(o.target.x),
+        snap(o.target.y),
+        snap(o.target.z),
+        o.radius,
+        snap(o.yaw.to_degrees()),
+        snap(o.pitch.to_degrees()),
+        snap(o.roll.to_degrees()),
+        o.fov_y.to_degrees(),
     );
     #[cfg(target_arch = "wasm32")]
     web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(
@@ -1129,6 +1138,12 @@ fn redraw(state: &mut State) {
         .saturating_duration_since(state.last_anim_at)
         .as_secs_f32();
     state.last_anim_at = frame_start;
+    // Continuous horizontal auto-orbit (toggled with `R`): advance yaw at a
+    // fixed angular rate about the current target/pitch/radius. dt-based so
+    // the spin rate is frame-rate independent.
+    if state.auto_spin && state.bench.is_none() {
+        state.orbit.yaw += AUTO_SPIN_RAD_PER_S * dt_anim;
+    }
     let target = if state.expanded { 1.0 } else { 0.0 };
     let speed = 10.0;
     state.expansion_t += (target - state.expansion_t) * (1.0 - (-speed * dt_anim).exp());
@@ -1287,6 +1302,42 @@ fn redraw(state: &mut State) {
     frame.present();
 
     log_on_glass(state);
+
+    // Keep the redraw loop running while auto-orbiting (the event loop is
+    // otherwise `Wait`-driven and would idle after one frame).
+    if state.auto_spin {
+        state.window.request_redraw();
+    }
+}
+
+/// Pick the world position of the front-most splat under the cursor by
+/// projecting CPU-resident positions with the current camera. Returns
+/// `None` if nothing projects within the pick radius. Used by Ctrl+click
+/// to set the orbit pivot.
+fn pick_target(state: &State) -> Option<Vec3> {
+    let (cx, cy) = state.last_mouse?;
+    let (cx, cy) = (cx as f32, cy as f32);
+    let w = state.surface_config.width as f32;
+    let h = state.surface_config.height as f32;
+    let view_proj = state.orbit.camera(w / h).view_proj();
+    const PICK_RADIUS_PX: f32 = 16.0;
+    let mut best: Option<(f32, Vec3)> = None;
+    for &p in state.resources.positions() {
+        let clip = view_proj * p.extend(1.0);
+        if clip.w <= 0.0 {
+            continue; // behind the camera
+        }
+        let inv_w = 1.0 / clip.w;
+        let sx = (clip.x * inv_w * 0.5 + 0.5) * w;
+        let sy = (1.0 - (clip.y * inv_w * 0.5 + 0.5)) * h;
+        let (dx, dy) = (sx - cx, sy - cy);
+        if dx * dx + dy * dy <= PICK_RADIUS_PX * PICK_RADIUS_PX
+            && best.is_none_or(|(best_depth, _)| clip.w < best_depth)
+        {
+            best = Some((clip.w, p));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// One-shot streaming first-frame markers, relative to page load
@@ -1340,7 +1391,7 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    "TAB · WASD fwd/strafe · QE up/dn · IK pitch · JL yaw · UO roll · 2×click reset",
+                    "TAB · WASD fwd/strafe · QE up/dn · IK pitch · JL yaw · UO roll · R spin · ⌃-click pivot · 2×click reset",
                 );
             });
         });

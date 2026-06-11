@@ -9,7 +9,7 @@ fn main() {
     let (gaussians, pose) = gsplat_io::read_scene_with_pose(&scene_path);
     gsplat_viewer::run_app_with_options(
         gaussians,
-        pose.transform.inverse(),
+        pose.t_standard_dataset.inverse(),
         IoTimings::default(),
         None,
         pose.camera,

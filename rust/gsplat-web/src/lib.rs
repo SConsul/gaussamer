@@ -101,14 +101,14 @@ pub async fn start() -> Result<(), JsValue> {
         Some(pose) => {
             log(&format!(
                 "gsplat-web: io.sidecar={sidecar_url} transform={}, camera={:?}",
-                if pose.transform == glam::Mat4::IDENTITY {
+                if pose.t_standard_dataset == glam::Mat4::IDENTITY {
                     "identity"
                 } else {
                     "non-identity"
                 },
                 pose.camera,
             ));
-            (pose.transform, pose.camera)
+            (pose.t_standard_dataset, pose.camera)
         }
         None => {
             log(&format!(

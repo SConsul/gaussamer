@@ -1,3 +1,6 @@
+mod orbit;
+mod preview;
+
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
@@ -7,6 +10,8 @@ use gsplat_render::{Bbox, Camera, Renderer};
 use gsplat_types::Gaussians;
 use image::RgbaImage;
 use web_time::Instant;
+
+use orbit::OrbitParams;
 
 #[derive(Parser)]
 #[command(about = "Headless gsplat render benchmark — frame_ms percentiles + PSNR gate")]
@@ -49,6 +54,64 @@ struct Cli {
     /// historical `orbit` run keeps matching the locked goldens.
     #[arg(long, default_value_t = false)]
     adaptive_foveated: bool,
+
+    /// Render a full horizontal orbit loop about the scene (at the sidecar
+    /// load pose's pitch + radius, starting at yaw 0) and encode it to this
+    /// MP4 via ffmpeg. Skips timing.
+    #[arg(long)]
+    spin_video: Option<PathBuf>,
+
+    /// Frames in the `--spin-video` loop (one full 2π revolution).
+    #[arg(long, default_value_t = 180)]
+    video_frames: usize,
+
+    /// Downward camera pitch (degrees) for `--spin-video`. Higher = more
+    /// top-down. Sutro is a thin near-flat aerial slab, so a near-horizontal
+    /// pitch sweeps edge-on; elevate to keep the map readable all the way
+    /// around. Ignored when `--video-height` and `--video-orbit-radius` are
+    /// both set.
+    #[arg(long, default_value_t = 22.0)]
+    video_pitch_deg: f32,
+
+    /// Orbit radius multiplier for `--spin-video` (× the sidecar load
+    /// radius). >1 pulls back to frame the whole scene. Ignored when
+    /// `--video-orbit-radius` is set.
+    #[arg(long, default_value_t = 2.5)]
+    video_radius_scale: f32,
+
+    /// Vertical field of view (degrees) for `--spin-video`.
+    #[arg(long, default_value_t = 60.0)]
+    video_fov_y_deg: f32,
+
+    /// Camera height above the orbit target in scene units (the "translation"
+    /// axis). When set together with `--video-orbit-radius`, overrides the
+    /// pitch + radius-scale parameterisation entirely.
+    #[arg(long)]
+    video_height: Option<f32>,
+
+    /// Horizontal orbit radius in scene units (the "zoom" axis). When set
+    /// together with `--video-height`, overrides the pitch + radius-scale
+    /// parameterisation entirely.
+    #[arg(long)]
+    video_orbit_radius: Option<f32>,
+
+    /// Arc of the orbit sweep in degrees. 360 = full revolution (default).
+    /// Smaller values oscillate back-and-forth around the start yaw — useful
+    /// for thin-slab scenes that only look good from one side.
+    #[arg(long, default_value_t = 360.0)]
+    video_arc_deg: f32,
+
+    /// ffmpeg `-crf` value for `--spin-video`. Lower = higher quality / larger
+    /// file (0 = lossless). Default 18 is visually transparent for most
+    /// content; drop to 10 or 0 for PSNR evaluation.
+    #[arg(long, default_value_t = 18)]
+    video_crf: u32,
+
+    /// Render a single orbit-preview frame with overlay (orbit circle, target
+    /// crosshair, up arrow, cardinal camera markers) and write to this PNG.
+    /// Uses the same orbit parameters as `--spin-video`.
+    #[arg(long)]
+    preview: Option<PathBuf>,
 }
 
 fn main() {
@@ -76,6 +139,33 @@ fn main() {
         for scene in &scenes {
             lock_golden(&renderer, scene, (vw, vh), out_dir);
         }
+        return;
+    }
+
+    let orbit_params = OrbitParams {
+        fov_y_deg: cli.video_fov_y_deg,
+        height: cli.video_height,
+        orbit_radius: cli.video_orbit_radius,
+        pitch_deg: cli.video_pitch_deg,
+        radius_scale_mult: cli.video_radius_scale,
+    };
+
+    if let Some(out) = cli.preview.as_ref() {
+        preview::preview_orbit(&renderer, &scenes[0], (vw, vh), out, &orbit_params);
+        return;
+    }
+
+    if let Some(out) = cli.spin_video.as_ref() {
+        spin_video(
+            &renderer,
+            &scenes[0],
+            (vw, vh),
+            out,
+            cli.video_frames,
+            &orbit_params,
+            cli.video_crf,
+            cli.video_arc_deg,
+        );
         return;
     }
 
@@ -207,7 +297,7 @@ fn bench_scene(
     let sh_degree = gaussians.sh_degree.get();
     let build_start = Instant::now();
     let mut resources = renderer.build_splats_resources(&gaussians);
-    resources.set_sh_rot_inv(pose.transform.inverse());
+    resources.set_sh_rot_inv(pose.t_standard_dataset.inverse());
     // Drop the parsed Gaussians (sh_rest, rotation, scale, opacity, sh_dc) —
     // resources already holds the GPU buffers + the positions clone needed
     // for per-frame depth sort.
@@ -355,6 +445,63 @@ fn bench_scene(
     })
 }
 
+#[expect(clippy::too_many_arguments)]
+fn spin_video(
+    renderer: &Renderer,
+    scene: &Path,
+    viewport: (u32, u32),
+    out: &Path,
+    frames: usize,
+    params: &OrbitParams,
+    crf: u32,
+    arc_deg: f32,
+) {
+    let setup = orbit::OrbitSetup::from_scene(scene, params);
+    let aspect = viewport.0 as f32 / viewport.1 as f32;
+    let arc = arc_deg.to_radians();
+
+    let frame_dir = std::env::temp_dir().join("gsplat_spin_frames");
+    if frame_dir.exists() {
+        std::fs::remove_dir_all(&frame_dir).unwrap();
+    }
+    std::fs::create_dir_all(&frame_dir).unwrap();
+    for i in 0..frames {
+        let yaw = if arc_deg >= 360.0 {
+            setup.start_yaw + i as f32 / frames as f32 * std::f32::consts::TAU
+        } else {
+            let t = i as f32 / frames as f32;
+            let swing = (t * std::f32::consts::TAU).sin();
+            setup.start_yaw + swing * arc * 0.5
+        };
+        let camera = setup.camera_at_yaw(yaw, aspect);
+        let pixels = renderer.render_splats(
+            &setup.gaussians,
+            setup.scene_transform_inv,
+            &camera,
+            viewport.0,
+            viewport.1,
+        );
+        let img = RgbaImage::from_raw(viewport.0, viewport.1, pixels).unwrap();
+        img.save(frame_dir.join(format!("f{i:04}.png"))).unwrap();
+    }
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-framerate", "30", "-i"])
+        .arg(frame_dir.join("f%04d.png"))
+        .args([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            &crf.to_string(),
+        ])
+        .arg(out)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg failed");
+    eprintln!("wrote {} ({frames} frames @ 30 fps)", out.display());
+}
+
 fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir: &Path) {
     let (gaussians, pose) = read_scene_with_pose(scene);
     let bbox = Bbox::from_positions_robust(&gaussians.positions);
@@ -364,7 +511,7 @@ fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir:
         .unwrap();
     let pixels = renderer.render_splats(
         &gaussians,
-        pose.transform.inverse(),
+        pose.t_standard_dataset.inverse(),
         &camera,
         viewport.0,
         viewport.1,
@@ -408,7 +555,7 @@ fn progressive_load(
 
     let t0 = Instant::now();
     let (gaussians, pose) = read_scene_with_pose(scene);
-    let inv = pose.transform.inverse();
+    let inv = pose.t_standard_dataset.inverse();
     let sorted = importance_sort(gaussians);
     let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
     let total = sorted.count();
@@ -503,7 +650,7 @@ fn compare_golden(
     let (gaussians, pose) = read_scene_with_pose(scene);
     let pixels = renderer.render_splats(
         &gaussians,
-        pose.transform.inverse(),
+        pose.t_standard_dataset.inverse(),
         camera,
         viewport.0,
         viewport.1,
