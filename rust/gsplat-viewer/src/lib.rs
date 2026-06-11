@@ -86,7 +86,7 @@ struct Orbit {
     pitch: f32,
     radius: f32,
     /// Roll angle in radians, applied to the camera's up vector around the
-    /// view axis. 0 = up aligned with world-Y-derived up (standard orbit).
+    /// view axis. 0 = up aligned with world-Z-derived up (standard orbit).
     roll: f32,
     target: Vec3,
     yaw: f32,
@@ -106,12 +106,11 @@ impl Orbit {
         let yaw = cam.yaw_deg.unwrap_or(0.0).to_radians();
         let pitch = cam.pitch_deg.unwrap_or(0.0).to_radians();
         let roll = cam.roll_deg.unwrap_or(0.0).to_radians();
-        let target = cam
-            .target
-            .unwrap_or_else(|| bbox.center() + cam.target_offset);
+        let fov_y = cam.fov_y_deg.unwrap_or(60.0).to_radians();
+        let target = cam.target.unwrap_or_else(|| bbox.center());
         Self {
             far: diag * 100.0,
-            fov_y: 60_f32.to_radians(),
+            fov_y,
             near: diag * 0.01,
             pitch,
             radius,
@@ -135,27 +134,20 @@ impl Orbit {
         )
     }
 
-    /// Camera-local orthonormal basis in world space, with pitch + yaw + roll
-    /// all baked in: `(forward, right, up)`.
-    ///   * `forward` is where the camera looks (eye → target).
-    ///   * `right`   is the camera's strafe-right direction.
-    ///   * `up`      is the camera's vertical, *including* roll — so it
-    ///     follows the camera when banked, not world-Y.
+    /// Camera-local orthonormal basis (Z-up standard frame).
     ///
-    /// Used to drive both the projection (`look_at` up vector) and WASD/QE
-    /// translation, so they stay consistent.
+    /// Returns `(forward, right, up)` with roll applied. Yaw orbits in
+    /// XY, pitch tilts toward +Z. At yaw=0, pitch=0 the eye sits at +X
+    /// from target, looking along -X.
     fn local_basis(&self) -> (Vec3, Vec3, Vec3) {
-        // `dir_e_from_t` points from target to eye; `forward` is the opposite.
         let dir_e_from_t = Vec3::new(
+            self.pitch.cos() * self.yaw.cos(),
             self.pitch.cos() * self.yaw.sin(),
             self.pitch.sin(),
-            self.pitch.cos() * self.yaw.cos(),
         );
         let forward = -dir_e_from_t;
-        let side = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+        let side = Vec3::new(-self.yaw.sin(), self.yaw.cos(), 0.0);
         let up_unrolled = dir_e_from_t.cross(side);
-        // Apply roll: rotate (side, up) around the view axis. With dir ⊥ up ⊥
-        // side, Rodrigues reduces to a 2D rotation in the (side, up) plane.
         let (sr, cr) = self.roll.sin_cos();
         let up = up_unrolled * cr - side * sr;
         let right = side * cr + up_unrolled * sr;
@@ -370,11 +362,6 @@ const fn sh_degree_of(r: &FrameRecord) -> f64 {
 }
 
 struct State {
-    /// Robust-bbox center captured at scene load. Reference for the
-    /// "save camera" hotkey: `camera_target_offset = orbit.target -
-    /// bbox_center`. Authors drag the camera, press `C`, and paste the
-    /// printed pose into the sidecar.
-    bbox_center: Vec3,
     /// Robust-bbox diagonal captured at scene load; reference for the
     /// adaptive foveated-strength ramp (engage as user zooms inside the
     /// scene).
@@ -754,7 +741,6 @@ async fn build_state(
     let now = Instant::now();
     vor::enable();
     State {
-        bbox_center: bbox.center(),
         bbox_diag,
         auto_spin: false,
         drag: false,
@@ -1050,36 +1036,26 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Format the current orbit as a [`gsplat_io::CameraPose`] sidecar
-/// block + log it. Native: `eprintln!` so it ends up on the terminal
-/// where users grep it. Wasm: `console.log` so it's copy-pasteable
-/// from the browser devtools. Either way the text is ready to drop
-/// into `<scene>.transform.txt` underneath the 4×4 matrix block.
+/// Format the current orbit as a sidecar block and log it.
 fn print_camera_sidecar(state: &State) {
     let o = state.orbit;
-    let target_offset = o.target - state.bbox_center;
-    // `target_offset` is the user-meaningful "how far has the look-at
-    // moved from bbox center?". Round small components to zero so a
-    // clean drag-and-press gives `0 0 0` instead of float noise.
     let snap = |v: f32| if v.abs() < 1e-3 { 0.0 } else { v };
-    let yaw_deg = o.yaw.to_degrees();
-    let pitch_deg = o.pitch.to_degrees();
-    let roll_deg = o.roll.to_degrees();
-    let radius = o.radius;
     let block = format!(
         "# Paste into <scene>.transform.txt under the 4x4 block.\n\
-         camera_target_offset: {:.3} {:.3} {:.3}\n\
+         camera_target: {:.3} {:.3} {:.3}\n\
+         camera_radius: {:.3}\n\
          camera_yaw_deg: {:.3}\n\
          camera_pitch_deg: {:.3}\n\
          camera_roll_deg: {:.3}\n\
-         camera_radius: {:.3}",
-        snap(target_offset.x),
-        snap(target_offset.y),
-        snap(target_offset.z),
-        snap(yaw_deg),
-        snap(pitch_deg),
-        snap(roll_deg),
-        radius,
+         camera_fov_y_deg: {:.1}",
+        snap(o.target.x),
+        snap(o.target.y),
+        snap(o.target.z),
+        o.radius,
+        snap(o.yaw.to_degrees()),
+        snap(o.pitch.to_degrees()),
+        snap(o.roll.to_degrees()),
+        o.fov_y.to_degrees(),
     );
     #[cfg(target_arch = "wasm32")]
     web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(

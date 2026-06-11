@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use glam::Vec3;
-use gsplat_io::{orbit_transform_from_up, read_scene_with_pose};
+use gsplat_io::read_scene_with_pose;
 use gsplat_render::{Bbox, Camera, Renderer};
 use gsplat_types::Gaussians;
 use image::RgbaImage;
@@ -95,12 +95,6 @@ struct Cli {
     #[arg(long)]
     video_orbit_radius: Option<f32>,
 
-    /// Scene "up" direction for `--spin-video` orbit (3 floats, e.g.
-    /// "0 1 0"). Overrides the sidecar `camera_up:` field. Default:
-    /// sidecar value, or +Y if absent.
-    #[arg(long)]
-    video_up: Option<String>,
-
     /// ffmpeg `-crf` value for `--spin-video`. Lower = higher quality / larger
     /// file (0 = lossless). Default 18 is visually transparent for most
     /// content; drop to 10 or 0 for PSNR evaluation.
@@ -146,10 +140,6 @@ fn main() {
         fov_y_deg: cli.video_fov_y_deg,
         height: cli.video_height,
         orbit_radius: cli.video_orbit_radius,
-        orbit_transform_override: cli
-            .video_up
-            .as_ref()
-            .map(|s| orbit_transform_from_up(parse_vec3(s))),
         pitch_deg: cli.video_pitch_deg,
         radius_scale_mult: cli.video_radius_scale,
     };
@@ -231,12 +221,6 @@ fn parse_viewport(s: &str) -> (u32, u32) {
     (w.parse().unwrap(), h.parse().unwrap())
 }
 
-fn parse_vec3(s: &str) -> Vec3 {
-    let v: Vec<f32> = s.split_whitespace().map(|t| t.parse().unwrap()).collect();
-    assert!(v.len() == 3);
-    Vec3::new(v[0], v[1], v[2])
-}
-
 struct ProgressivePoint {
     fraction: f64,
     splats: usize,
@@ -306,7 +290,7 @@ fn bench_scene(
     let sh_degree = gaussians.sh_degree.get();
     let build_start = Instant::now();
     let mut resources = renderer.build_splats_resources(&gaussians);
-    resources.set_sh_rot_inv(pose.transform.inverse());
+    resources.set_sh_rot_inv(pose.t_standard_dataset.inverse());
     // Drop the parsed Gaussians (sh_rest, rotation, scale, opacity, sh_dc) —
     // resources already holds the GPU buffers + the positions clone needed
     // for per-frame depth sort.
@@ -511,7 +495,7 @@ fn lock_golden(renderer: &Renderer, scene: &Path, viewport: (u32, u32), out_dir:
         .unwrap();
     let pixels = renderer.render_splats(
         &gaussians,
-        pose.transform.inverse(),
+        pose.t_standard_dataset.inverse(),
         &camera,
         viewport.0,
         viewport.1,
@@ -555,7 +539,7 @@ fn progressive_load(
 
     let t0 = Instant::now();
     let (gaussians, pose) = read_scene_with_pose(scene);
-    let inv = pose.transform.inverse();
+    let inv = pose.t_standard_dataset.inverse();
     let sorted = importance_sort(gaussians);
     let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
     let total = sorted.count();
@@ -650,7 +634,7 @@ fn compare_golden(
     let (gaussians, pose) = read_scene_with_pose(scene);
     let pixels = renderer.render_splats(
         &gaussians,
-        pose.transform.inverse(),
+        pose.t_standard_dataset.inverse(),
         camera,
         viewport.0,
         viewport.1,

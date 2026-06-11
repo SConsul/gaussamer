@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use glam::{Mat3, Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3, Vec4};
 use gsplat_io::read_scene_with_pose;
 use gsplat_render::{Bbox, Camera};
 use gsplat_types::Gaussians;
@@ -11,7 +11,6 @@ pub(crate) struct OrbitSetup {
     pub(crate) fov_y: f32,
     pub(crate) gaussians: Gaussians,
     pub(crate) horiz_radius: f32,
-    pub(crate) orbit_rot: Mat3,
     pub(crate) scene_transform_inv: Mat4,
     pub(crate) target: Vec3,
 }
@@ -20,7 +19,6 @@ pub(crate) struct OrbitParams {
     pub(crate) fov_y_deg: f32,
     pub(crate) height: Option<f32>,
     pub(crate) orbit_radius: Option<f32>,
-    pub(crate) orbit_transform_override: Option<Mat3>,
     pub(crate) pitch_deg: f32,
     pub(crate) radius_scale_mult: f32,
 }
@@ -31,7 +29,6 @@ impl OrbitSetup {
             fov_y_deg,
             height,
             orbit_radius,
-            orbit_transform_override,
             pitch_deg,
             radius_scale_mult,
         } = *params;
@@ -43,11 +40,7 @@ impl OrbitSetup {
         let target = pose
             .camera
             .and_then(|c| c.target)
-            .unwrap_or_else(|| bbox.center() + pose.camera.map_or(Vec3::ZERO, |c| c.target_offset));
-
-        let orbit_rot = orbit_transform_override
-            .or_else(|| pose.camera.and_then(|c| c.orbit_transform))
-            .unwrap_or(Mat3::IDENTITY);
+            .unwrap_or_else(|| bbox.center());
 
         let base_radius = pose.camera.and_then(|c| c.radius).unwrap_or(diag * 1.5);
         let (horiz_radius, cam_height) = match (orbit_radius, height) {
@@ -59,44 +52,42 @@ impl OrbitSetup {
             }
         };
 
+        let fov_y = pose
+            .camera
+            .and_then(|c| c.fov_y_deg)
+            .unwrap_or(fov_y_deg)
+            .to_radians();
+
         Self {
             cam_height,
             diag,
-            fov_y: fov_y_deg.to_radians(),
+            fov_y,
             gaussians,
             horiz_radius,
-            orbit_rot,
-            scene_transform_inv: pose.transform.inverse(),
+            scene_transform_inv: pose.t_standard_dataset.inverse(),
             target,
         }
     }
 
+    /// Camera at a given yaw angle. Z-up: orbits in XY, Z is height.
     pub(crate) fn camera_at_yaw(&self, yaw: f32, aspect: f32) -> Camera {
-        let canonical = Vec3::new(
-            self.horiz_radius * yaw.sin(),
-            self.cam_height,
-            self.horiz_radius * yaw.cos(),
-        );
-        let eye = self.target + self.orbit_rot * canonical;
+        let eye = self.target
+            + Vec3::new(
+                self.horiz_radius * yaw.cos(),
+                self.horiz_radius * yaw.sin(),
+                self.cam_height,
+            );
         let (near, far) = (self.diag * 0.01, self.diag * 100.0);
-        Camera::look_at(
-            eye,
-            self.target,
-            self.orbit_rot.y_axis,
-            self.fov_y,
-            aspect,
-            near,
-            far,
-        )
+        Camera::look_at(eye, self.target, Vec3::Z, self.fov_y, aspect, near, far)
     }
 
     pub(crate) fn orbit_point(&self, yaw: f32) -> Vec3 {
-        let canonical = Vec3::new(
-            self.horiz_radius * yaw.sin(),
-            self.cam_height,
-            self.horiz_radius * yaw.cos(),
-        );
-        self.target + self.orbit_rot * canonical
+        self.target
+            + Vec3::new(
+                self.horiz_radius * yaw.cos(),
+                self.horiz_radius * yaw.sin(),
+                self.cam_height,
+            )
     }
 }
 

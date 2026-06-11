@@ -62,7 +62,7 @@ fn draw_orbit_circle(img: &mut RgbaImage, setup: &OrbitSetup, vp: glam::Mat4) {
 
 fn draw_up_arrow(img: &mut RgbaImage, setup: &OrbitSetup, vp: glam::Mat4) {
     let (w, h) = (img.width(), img.height());
-    let up = setup.orbit_rot.y_axis;
+    let up = Vec3::Z;
     let arrow_len = setup.horiz_radius * 0.3;
     let tip = setup.target + up * arrow_len;
     if let (Some(base), Some(end)) = (
