@@ -1,12 +1,17 @@
+mod orbit;
+mod preview;
+
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use glam::{Mat3, Vec3};
+use glam::Vec3;
 use gsplat_io::{orbit_transform_from_up, read_scene_with_pose};
 use gsplat_render::{Bbox, Camera, Renderer};
 use gsplat_types::Gaussians;
 use image::RgbaImage;
 use web_time::Instant;
+
+use orbit::OrbitParams;
 
 #[derive(Parser)]
 #[command(about = "Headless gsplat render benchmark — frame_ms percentiles + PSNR gate")]
@@ -101,6 +106,12 @@ struct Cli {
     /// content; drop to 10 or 0 for PSNR evaluation.
     #[arg(long, default_value_t = 18)]
     video_crf: u32,
+
+    /// Render a single orbit-preview frame with overlay (orbit circle, target
+    /// crosshair, up arrow, cardinal camera markers) and write to this PNG.
+    /// Uses the same orbit parameters as `--spin-video`.
+    #[arg(long)]
+    preview: Option<PathBuf>,
 }
 
 fn main() {
@@ -131,6 +142,23 @@ fn main() {
         return;
     }
 
+    let orbit_params = OrbitParams {
+        fov_y_deg: cli.video_fov_y_deg,
+        height: cli.video_height,
+        orbit_radius: cli.video_orbit_radius,
+        orbit_transform_override: cli
+            .video_up
+            .as_ref()
+            .map(|s| orbit_transform_from_up(parse_vec3(s))),
+        pitch_deg: cli.video_pitch_deg,
+        radius_scale_mult: cli.video_radius_scale,
+    };
+
+    if let Some(out) = cli.preview.as_ref() {
+        preview::preview_orbit(&renderer, &scenes[0], (vw, vh), out, &orbit_params);
+        return;
+    }
+
     if let Some(out) = cli.spin_video.as_ref() {
         spin_video(
             &renderer,
@@ -138,14 +166,7 @@ fn main() {
             (vw, vh),
             out,
             cli.video_frames,
-            cli.video_pitch_deg,
-            cli.video_radius_scale,
-            cli.video_fov_y_deg,
-            cli.video_height,
-            cli.video_orbit_radius,
-            cli.video_up
-                .as_ref()
-                .map(|s| orbit_transform_from_up(parse_vec3(s))),
+            &orbit_params,
             cli.video_crf,
         );
         return;
@@ -433,74 +454,33 @@ fn bench_scene(
     })
 }
 
-/// Render a full orbit loop and encode to MP4 via ffmpeg.
-///
-/// The orbit is computed in a canonical Y-up frame: eye sweeps
-/// `(sin·r, h, cos·r)`. `orbit_rot` (a 3×3 rotation from
-/// [`orbit_transform_from_up`] or from the sidecar's
-/// `camera_orbit_transform`) maps that into world space.
-/// Camera look_at up is always +Y so the tower stays upright.
-#[allow(clippy::too_many_arguments)]
 fn spin_video(
     renderer: &Renderer,
     scene: &Path,
     viewport: (u32, u32),
     out: &Path,
     frames: usize,
-    pitch_deg: f32,
-    radius_scale_mult: f32,
-    fov_y_deg: f32,
-    height: Option<f32>,
-    orbit_radius: Option<f32>,
-    orbit_transform_override: Option<Mat3>,
+    params: &OrbitParams,
     crf: u32,
 ) {
-    let (gaussians, pose) = read_scene_with_pose(scene);
-    let bbox = Bbox::from_positions_robust(&gaussians.positions);
-    let diag = bbox.diag();
-
-    let target = pose
-        .camera
-        .and_then(|c| c.target)
-        .unwrap_or_else(|| bbox.center() + pose.camera.map_or(Vec3::ZERO, |c| c.target_offset));
-
-    let orbit_rot = orbit_transform_override
-        .or_else(|| pose.camera.and_then(|c| c.orbit_transform))
-        .unwrap_or(Mat3::IDENTITY);
-
-    let base_radius = pose.camera.and_then(|c| c.radius).unwrap_or(diag * 1.5);
-    let (horiz_radius, cam_height) = match (orbit_radius, height) {
-        (Some(r), Some(h)) => (r, h),
-        _ => {
-            let elev = pitch_deg.to_radians();
-            let r = base_radius * radius_scale_mult;
-            (r * elev.cos(), r * elev.sin())
-        }
-    };
-
+    let setup = orbit::OrbitSetup::from_scene(scene, params);
     let aspect = viewport.0 as f32 / viewport.1 as f32;
-    let (fov_y, near, far) = (fov_y_deg.to_radians(), diag * 0.01, diag * 100.0);
-    let cameras: Vec<Camera> = (0..frames)
-        .map(|i| {
-            let yaw = i as f32 / frames as f32 * std::f32::consts::TAU;
-            let canonical = Vec3::new(
-                horiz_radius * yaw.sin(),
-                cam_height,
-                horiz_radius * yaw.cos(),
-            );
-            let eye = target + orbit_rot * canonical;
-            Camera::look_at(eye, target, orbit_rot.y_axis, fov_y, aspect, near, far)
-        })
-        .collect();
-    let inv = pose.transform.inverse();
 
     let frame_dir = std::env::temp_dir().join("gsplat_spin_frames");
     if frame_dir.exists() {
         std::fs::remove_dir_all(&frame_dir).unwrap();
     }
     std::fs::create_dir_all(&frame_dir).unwrap();
-    for (i, camera) in cameras.iter().enumerate() {
-        let pixels = renderer.render_splats(&gaussians, inv, camera, viewport.0, viewport.1);
+    for i in 0..frames {
+        let yaw = i as f32 / frames as f32 * std::f32::consts::TAU;
+        let camera = setup.camera_at_yaw(yaw, aspect);
+        let pixels = renderer.render_splats(
+            &setup.gaussians,
+            setup.scene_transform_inv,
+            &camera,
+            viewport.0,
+            viewport.1,
+        );
         let img = RgbaImage::from_raw(viewport.0, viewport.1, pixels).unwrap();
         img.save(frame_dir.join(format!("f{i:04}.png"))).unwrap();
     }
