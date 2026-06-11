@@ -1,7 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use gsplat_types::Gaussians;
 use web_time::Instant;
 
@@ -49,13 +49,33 @@ impl ScenePose {
 /// `target_offset` is added to `bbox.center()` so authors don't
 /// have to know the absolute world coordinate of the centre — just
 /// the offset that frames the subject.
+///
+/// `target`, when set, overrides `target_offset` with an absolute
+/// world position. Use this when the scene transform already places
+/// the subject at a known coordinate (e.g. the origin after a
+/// translate-to-subject step in the 4×4 matrix).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CameraPose {
+    pub orbit_transform: Option<Mat3>,
+    pub pitch_deg: Option<f32>,
+    pub radius: Option<f32>,
+    pub roll_deg: Option<f32>,
+    pub target: Option<Vec3>,
     pub target_offset: Vec3,
     pub yaw_deg: Option<f32>,
-    pub pitch_deg: Option<f32>,
-    pub roll_deg: Option<f32>,
-    pub radius: Option<f32>,
+}
+
+/// Build a rotation from the canonical Y-up orbit frame to world space.
+///
+/// Canonical orbit: Y = up (height axis), X = right (sin component),
+/// Z = forward (cos component). The returned Mat3 maps those axes to
+/// the world-space orbit frame defined by `up`.
+pub fn orbit_transform_from_up(up: Vec3) -> Mat3 {
+    let up = up.normalize();
+    let ref_vec = if up.z.abs() < 0.9 { -Vec3::Z } else { Vec3::X };
+    let right = ref_vec.cross(up).normalize();
+    let fwd = right.cross(up);
+    Mat3::from_cols(right, up, fwd)
 }
 
 /// Back-compat alias for callers that only need the transform matrix —
@@ -120,8 +140,12 @@ pub fn read_scene_bytes(name: &str, bytes: &[u8]) -> Gaussians {
 ///   applied to positions + rotations), plus
 /// * any subset of these `key: value` lines for the optional
 ///   load-time camera pose:
+///     - `camera_orbit_transform: 9 floats` — row-major 3×3 rotation
+///       from the canonical Y-up orbit frame to world space.
 ///     - `camera_target_offset: x y z` — three floats, world-units
 ///       offset added to `bbox.center()` (default 0 0 0).
+///     - `camera_up: x y z` — shorthand for orbit_transform (builds
+///       the full rotation via [`orbit_transform_from_up`]).
 ///     - `camera_yaw_deg: f32`
 ///     - `camera_pitch_deg: f32`
 ///     - `camera_roll_deg: f32`
@@ -173,6 +197,17 @@ pub fn parse_pose_text(text: &str) -> Option<ScenePose> {
             let key = k.trim();
             let val = v.trim();
             match key {
+                "camera_target" => {
+                    let parts: Vec<f32> = val
+                        .split_ascii_whitespace()
+                        .map(|t| t.parse::<f32>().ok())
+                        .collect::<Option<_>>()?;
+                    if parts.len() != 3 {
+                        return None;
+                    }
+                    camera.target = Some(Vec3::new(parts[0], parts[1], parts[2]));
+                    any_camera = true;
+                }
                 "camera_target_offset" => {
                     let parts: Vec<f32> = val
                         .split_ascii_whitespace()
@@ -182,6 +217,32 @@ pub fn parse_pose_text(text: &str) -> Option<ScenePose> {
                         return None;
                     }
                     camera.target_offset = Vec3::new(parts[0], parts[1], parts[2]);
+                    any_camera = true;
+                }
+                "camera_orbit_transform" => {
+                    let parts: Vec<f32> = val
+                        .split_ascii_whitespace()
+                        .map(|t| t.parse::<f32>().ok())
+                        .collect::<Option<_>>()?;
+                    if parts.len() != 9 {
+                        return None;
+                    }
+                    camera.orbit_transform = Some(Mat3::from_cols_array(&[
+                        parts[0], parts[3], parts[6], parts[1], parts[4], parts[7], parts[2],
+                        parts[5], parts[8],
+                    ]));
+                    any_camera = true;
+                }
+                "camera_up" => {
+                    let parts: Vec<f32> = val
+                        .split_ascii_whitespace()
+                        .map(|t| t.parse::<f32>().ok())
+                        .collect::<Option<_>>()?;
+                    if parts.len() != 3 {
+                        return None;
+                    }
+                    let up = Vec3::new(parts[0], parts[1], parts[2]);
+                    camera.orbit_transform = Some(orbit_transform_from_up(up));
                     any_camera = true;
                 }
                 "camera_yaw_deg" => {

@@ -167,15 +167,19 @@ fn parse_header_with_index(bytes: &[u8]) -> Option<FastHeader> {
     let sh_degree = detect_sh_degree_from_props(&properties)?;
     let stride = properties.len() * 4;
 
-    let find = |name: &str| -> Option<usize> {
-        properties.iter().position(|p| *p == name).map(|i| i * 4)
-    };
+    let find =
+        |name: &str| -> Option<usize> { properties.iter().position(|p| *p == name).map(|i| i * 4) };
 
     let pos_off = [find("x")?, find("y")?, find("z")?];
     let sh_dc_off = [find("f_dc_0")?, find("f_dc_1")?, find("f_dc_2")?];
     let opacity_off = find("opacity")?;
     let scale_off = [find("scale_0")?, find("scale_1")?, find("scale_2")?];
-    let rot_off = [find("rot_0")?, find("rot_1")?, find("rot_2")?, find("rot_3")?];
+    let rot_off = [
+        find("rot_0")?,
+        find("rot_1")?,
+        find("rot_2")?,
+        find("rot_3")?,
+    ];
     let rest_per = sh_degree.rest_floats_per_gaussian();
     let mut sh_rest_off = Vec::with_capacity(rest_per);
     for i in 0..rest_per {
@@ -233,7 +237,16 @@ fn decode_body_with_index(body: &[u8], header: FastHeader) -> Gaussians {
     // — same shape as the explicit fallback we used to have.
     use rayon::prelude::*;
     let (positions, rotation, scale, sh_dc, opacity, sh_rest) = if vertex_count < 50_000 {
-        decode_sequential(body, stride, &pos_off, &rot_off, &scale_off, &sh_dc_off, opacity_off, &sh_rest_off)
+        decode_sequential(
+            body,
+            stride,
+            &pos_off,
+            &rot_off,
+            &scale_off,
+            &sh_dc_off,
+            opacity_off,
+            &sh_rest_off,
+        )
     } else {
         let positions: Vec<Vec3> = body
             .par_chunks_exact(stride)
@@ -287,7 +300,14 @@ fn read_vec3(chunk: &[u8], offsets: &[usize; 3]) -> Vec3 {
     )
 }
 
-type DecodedFields = (Vec<Vec3>, Vec<[f32; 4]>, Vec<Vec3>, Vec<Vec3>, Vec<f32>, Vec<f32>);
+type DecodedFields = (
+    Vec<Vec3>,
+    Vec<[f32; 4]>,
+    Vec<Vec3>,
+    Vec<Vec3>,
+    Vec<f32>,
+    Vec<f32>,
+);
 
 #[expect(clippy::too_many_arguments)]
 fn decode_sequential(

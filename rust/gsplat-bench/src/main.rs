@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use glam::Vec3;
-use gsplat_io::read_scene_with_pose;
+use glam::{Mat3, Vec3};
+use gsplat_io::{orbit_transform_from_up, read_scene_with_pose};
 use gsplat_render::{Bbox, Camera, Renderer};
 use gsplat_types::Gaussians;
 use image::RgbaImage;
@@ -63,14 +63,44 @@ struct Cli {
     /// Downward camera pitch (degrees) for `--spin-video`. Higher = more
     /// top-down. Sutro is a thin near-flat aerial slab, so a near-horizontal
     /// pitch sweeps edge-on; elevate to keep the map readable all the way
-    /// around.
+    /// around. Ignored when `--video-height` and `--video-orbit-radius` are
+    /// both set.
     #[arg(long, default_value_t = 22.0)]
     video_pitch_deg: f32,
 
     /// Orbit radius multiplier for `--spin-video` (× the sidecar load
-    /// radius). >1 pulls back to frame the whole scene.
+    /// radius). >1 pulls back to frame the whole scene. Ignored when
+    /// `--video-orbit-radius` is set.
     #[arg(long, default_value_t = 2.5)]
     video_radius_scale: f32,
+
+    /// Vertical field of view (degrees) for `--spin-video`.
+    #[arg(long, default_value_t = 60.0)]
+    video_fov_y_deg: f32,
+
+    /// Camera height above the orbit target in scene units (the "translation"
+    /// axis). When set together with `--video-orbit-radius`, overrides the
+    /// pitch + radius-scale parameterisation entirely.
+    #[arg(long)]
+    video_height: Option<f32>,
+
+    /// Horizontal orbit radius in scene units (the "zoom" axis). When set
+    /// together with `--video-height`, overrides the pitch + radius-scale
+    /// parameterisation entirely.
+    #[arg(long)]
+    video_orbit_radius: Option<f32>,
+
+    /// Scene "up" direction for `--spin-video` orbit (3 floats, e.g.
+    /// "0 1 0"). Overrides the sidecar `camera_up:` field. Default:
+    /// sidecar value, or +Y if absent.
+    #[arg(long)]
+    video_up: Option<String>,
+
+    /// ffmpeg `-crf` value for `--spin-video`. Lower = higher quality / larger
+    /// file (0 = lossless). Default 18 is visually transparent for most
+    /// content; drop to 10 or 0 for PSNR evaluation.
+    #[arg(long, default_value_t = 18)]
+    video_crf: u32,
 }
 
 fn main() {
@@ -110,6 +140,13 @@ fn main() {
             cli.video_frames,
             cli.video_pitch_deg,
             cli.video_radius_scale,
+            cli.video_fov_y_deg,
+            cli.video_height,
+            cli.video_orbit_radius,
+            cli.video_up
+                .as_ref()
+                .map(|s| orbit_transform_from_up(parse_vec3(s))),
+            cli.video_crf,
         );
         return;
     }
@@ -171,6 +208,12 @@ fn repo_root() -> PathBuf {
 fn parse_viewport(s: &str) -> (u32, u32) {
     let (w, h) = s.split_once('x').unwrap();
     (w.parse().unwrap(), h.parse().unwrap())
+}
+
+fn parse_vec3(s: &str) -> Vec3 {
+    let v: Vec<f32> = s.split_whitespace().map(|t| t.parse().unwrap()).collect();
+    assert!(v.len() == 3);
+    Vec3::new(v[0], v[1], v[2])
 }
 
 struct ProgressivePoint {
@@ -390,11 +433,13 @@ fn bench_scene(
     })
 }
 
-/// Render a full horizontal orbit loop about the scene and encode it to
-/// `out` (MP4 via ffmpeg). Same camera path as `Trajectory::Orbit` — yaw
-/// sweeps 0→2π over `frames` at the sidecar load pose's pitch + radius
-/// about the robust-bbox center — so frame 0 is the starting pose and the
-/// loop closes on it.
+/// Render a full orbit loop and encode to MP4 via ffmpeg.
+///
+/// The orbit is computed in a canonical Y-up frame: eye sweeps
+/// `(sin·r, h, cos·r)`. `orbit_rot` (a 3×3 rotation from
+/// [`orbit_transform_from_up`] or from the sidecar's
+/// `camera_orbit_transform`) maps that into world space.
+/// Camera look_at up is always +Y so the tower stays upright.
 #[allow(clippy::too_many_arguments)]
 fn spin_video(
     renderer: &Renderer,
@@ -404,47 +449,72 @@ fn spin_video(
     frames: usize,
     pitch_deg: f32,
     radius_scale_mult: f32,
+    fov_y_deg: f32,
+    height: Option<f32>,
+    orbit_radius: Option<f32>,
+    orbit_transform_override: Option<Mat3>,
+    crf: u32,
 ) {
     let (gaussians, pose) = read_scene_with_pose(scene);
     let bbox = Bbox::from_positions_robust(&gaussians.positions);
     let diag = bbox.diag();
-    let target = bbox.center();
-    // Load-pose radius (sidecar `camera_radius`), optionally pulled back.
-    let radius = diag * 1.5 * camera_radius_scale(pose.camera, diag) * radius_scale_mult;
+
+    let target = pose
+        .camera
+        .and_then(|c| c.target)
+        .unwrap_or_else(|| bbox.center() + pose.camera.map_or(Vec3::ZERO, |c| c.target_offset));
+
+    let orbit_rot = orbit_transform_override
+        .or_else(|| pose.camera.and_then(|c| c.orbit_transform))
+        .unwrap_or(Mat3::IDENTITY);
+
+    let base_radius = pose.camera.and_then(|c| c.radius).unwrap_or(diag * 1.5);
+    let (horiz_radius, cam_height) = match (orbit_radius, height) {
+        (Some(r), Some(h)) => (r, h),
+        _ => {
+            let elev = pitch_deg.to_radians();
+            let r = base_radius * radius_scale_mult;
+            (r * elev.cos(), r * elev.sin())
+        }
+    };
+
     let aspect = viewport.0 as f32 / viewport.1 as f32;
-    let (fov_y, near, far) = (60_f32.to_radians(), diag * 0.01, diag * 100.0);
-    let elev = pitch_deg.to_radians();
-    // Turntable about the scene's vertical (source-frame +Z = the tower's
-    // up axis per the sidecar; the bench renders untransformed positions).
-    // Camera circles the horizontal X-Y plane at fixed elevation, looking
-    // at the object — it stays centred and upright through a full loop.
-    let up = Vec3::Z;
+    let (fov_y, near, far) = (fov_y_deg.to_radians(), diag * 0.01, diag * 100.0);
     let cameras: Vec<Camera> = (0..frames)
         .map(|i| {
             let yaw = i as f32 / frames as f32 * std::f32::consts::TAU;
-            let dir = Vec3::new(elev.cos() * yaw.cos(), elev.cos() * yaw.sin(), elev.sin());
-            let eye = target + dir * radius;
-            Camera::look_at(eye, target, up, fov_y, aspect, near, far)
+            let canonical = Vec3::new(
+                horiz_radius * yaw.sin(),
+                cam_height,
+                horiz_radius * yaw.cos(),
+            );
+            let eye = target + orbit_rot * canonical;
+            Camera::look_at(eye, target, orbit_rot.y_axis, fov_y, aspect, near, far)
         })
         .collect();
     let inv = pose.transform.inverse();
 
     let frame_dir = std::env::temp_dir().join("gsplat_spin_frames");
-    let _ = std::fs::remove_dir_all(&frame_dir);
+    if frame_dir.exists() {
+        std::fs::remove_dir_all(&frame_dir).unwrap();
+    }
     std::fs::create_dir_all(&frame_dir).unwrap();
     for (i, camera) in cameras.iter().enumerate() {
         let pixels = renderer.render_splats(&gaussians, inv, camera, viewport.0, viewport.1);
         let img = RgbaImage::from_raw(viewport.0, viewport.1, pixels).unwrap();
         img.save(frame_dir.join(format!("f{i:04}.png"))).unwrap();
-        if i % 20 == 0 {
-            eprintln!("spin-video: frame {i}/{frames}");
-        }
     }
-
     let status = std::process::Command::new("ffmpeg")
         .args(["-y", "-framerate", "30", "-i"])
         .arg(frame_dir.join("f%04d.png"))
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            &crf.to_string(),
+        ])
         .arg(out)
         .status()
         .unwrap();

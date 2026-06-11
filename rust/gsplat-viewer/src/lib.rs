@@ -106,7 +106,9 @@ impl Orbit {
         let yaw = cam.yaw_deg.unwrap_or(0.0).to_radians();
         let pitch = cam.pitch_deg.unwrap_or(0.0).to_radians();
         let roll = cam.roll_deg.unwrap_or(0.0).to_radians();
-        let target = bbox.center() + cam.target_offset;
+        let target = cam
+            .target
+            .unwrap_or_else(|| bbox.center() + cam.target_offset);
         Self {
             far: diag * 100.0,
             fov_y: 60_f32.to_radians(),

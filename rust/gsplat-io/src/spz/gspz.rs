@@ -51,8 +51,8 @@ pub(super) fn read_bytes(bytes: &[u8]) -> Gaussians {
     let opacity_bytes = count * 4;
     let sh_dc_bytes = count * 12;
     let sh_rest_bytes = count * rest_per;
-    let body_bytes = pos_bytes + rot_bytes + scale_bytes + opacity_bytes + sh_dc_bytes
-        + sh_rest_bytes;
+    let body_bytes =
+        pos_bytes + rot_bytes + scale_bytes + opacity_bytes + sh_dc_bytes + sh_rest_bytes;
 
     let mut body = Vec::with_capacity(body_bytes);
     GzDecoder::new(&bytes[HEADER_BYTES..])
@@ -112,7 +112,9 @@ pub(super) fn read_bytes(bytes: &[u8]) -> Gaussians {
         .map(|b| (*b as i8) as f32 / 127.0 * SH_REST_SCALE)
         .collect();
 
-    Gaussians::new(opacity, positions, rotation, scale, sh_dc, sh_degree, sh_rest)
+    Gaussians::new(
+        opacity, positions, rotation, scale, sh_dc, sh_degree, sh_rest,
+    )
 }
 
 fn read_f32(c: &[u8], i: usize) -> f32 {
