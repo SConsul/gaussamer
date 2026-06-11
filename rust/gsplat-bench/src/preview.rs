@@ -22,7 +22,7 @@ pub(crate) fn preview_orbit(
     let setup = OrbitSetup::from_scene(scene, params);
     let (w, h) = viewport;
     let aspect = w as f32 / h as f32;
-    let camera = setup.camera_at_yaw(0.0, aspect);
+    let camera = setup.camera_at_yaw(setup.start_yaw, aspect);
     let pixels = renderer.render_splats(&setup.gaussians, setup.scene_transform_inv, &camera, w, h);
     let mut img = RgbaImage::from_raw(w, h, pixels).unwrap();
     let vp = camera.view_proj();
@@ -35,14 +35,28 @@ pub(crate) fn preview_orbit(
 
     img.save(out).unwrap();
     eprintln!("preview: {}", out.display());
+    let extent = setup.bbox_max - setup.bbox_min;
     eprintln!(
-        "  target=({:.2}, {:.2}, {:.2})  radius={:.2}  height={:.2}  fov={:.1}°",
+        "  target=({:.2}, {:.2}, {:.2})  radius={:.2}  height={:.2}  fov={:.1}°  diag={:.1}",
         setup.target.x,
         setup.target.y,
         setup.target.z,
         setup.horiz_radius,
         setup.cam_height,
         setup.fov_y.to_degrees(),
+        setup.diag,
+    );
+    eprintln!(
+        "  bbox min=({:.1}, {:.1}, {:.1})  max=({:.1}, {:.1}, {:.1})  extent=({:.1}, {:.1}, {:.1})",
+        setup.bbox_min.x,
+        setup.bbox_min.y,
+        setup.bbox_min.z,
+        setup.bbox_max.x,
+        setup.bbox_max.y,
+        setup.bbox_max.z,
+        extent.x,
+        extent.y,
+        extent.z,
     );
 }
 

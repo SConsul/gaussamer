@@ -6,12 +6,15 @@ use gsplat_render::{Bbox, Camera};
 use gsplat_types::Gaussians;
 
 pub(crate) struct OrbitSetup {
+    pub(crate) bbox_max: Vec3,
+    pub(crate) bbox_min: Vec3,
     pub(crate) cam_height: f32,
     pub(crate) diag: f32,
     pub(crate) fov_y: f32,
     pub(crate) gaussians: Gaussians,
     pub(crate) horiz_radius: f32,
     pub(crate) scene_transform_inv: Mat4,
+    pub(crate) start_yaw: f32,
     pub(crate) target: Vec3,
 }
 
@@ -58,13 +61,22 @@ impl OrbitSetup {
             .unwrap_or(fov_y_deg)
             .to_radians();
 
+        let start_yaw = pose
+            .camera
+            .and_then(|c| c.yaw_deg)
+            .unwrap_or(0.0)
+            .to_radians();
+
         Self {
+            bbox_max: bbox.max,
+            bbox_min: bbox.min,
             cam_height,
             diag,
             fov_y,
             gaussians,
             horiz_radius,
             scene_transform_inv: pose.t_standard_dataset.inverse(),
+            start_yaw,
             target,
         }
     }

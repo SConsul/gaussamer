@@ -95,6 +95,12 @@ struct Cli {
     #[arg(long)]
     video_orbit_radius: Option<f32>,
 
+    /// Arc of the orbit sweep in degrees. 360 = full revolution (default).
+    /// Smaller values oscillate back-and-forth around the start yaw — useful
+    /// for thin-slab scenes that only look good from one side.
+    #[arg(long, default_value_t = 360.0)]
+    video_arc_deg: f32,
+
     /// ffmpeg `-crf` value for `--spin-video`. Lower = higher quality / larger
     /// file (0 = lossless). Default 18 is visually transparent for most
     /// content; drop to 10 or 0 for PSNR evaluation.
@@ -158,6 +164,7 @@ fn main() {
             cli.video_frames,
             &orbit_params,
             cli.video_crf,
+            cli.video_arc_deg,
         );
         return;
     }
@@ -446,9 +453,11 @@ fn spin_video(
     frames: usize,
     params: &OrbitParams,
     crf: u32,
+    arc_deg: f32,
 ) {
     let setup = orbit::OrbitSetup::from_scene(scene, params);
     let aspect = viewport.0 as f32 / viewport.1 as f32;
+    let arc = arc_deg.to_radians();
 
     let frame_dir = std::env::temp_dir().join("gsplat_spin_frames");
     if frame_dir.exists() {
@@ -456,7 +465,13 @@ fn spin_video(
     }
     std::fs::create_dir_all(&frame_dir).unwrap();
     for i in 0..frames {
-        let yaw = i as f32 / frames as f32 * std::f32::consts::TAU;
+        let yaw = if arc_deg >= 360.0 {
+            setup.start_yaw + i as f32 / frames as f32 * std::f32::consts::TAU
+        } else {
+            let t = i as f32 / frames as f32;
+            let swing = (t * std::f32::consts::TAU).sin();
+            setup.start_yaw + swing * arc * 0.5
+        };
         let camera = setup.camera_at_yaw(yaw, aspect);
         let pixels = renderer.render_splats(
             &setup.gaussians,
