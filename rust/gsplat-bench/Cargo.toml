@@ -24,6 +24,10 @@ lod = ["gsplat-render/lod"]
 name = "gsplat-bench"
 path = "src/main.rs"
 
+[[bin]]
+name = "tier0-compare"
+path = "src/bin/tier0_compare.rs"
+
 [dependencies]
 clap.workspace = true
 glam.workspace = true
