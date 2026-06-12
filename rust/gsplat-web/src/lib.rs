@@ -132,7 +132,7 @@ pub async fn start() -> Result<(), JsValue> {
     let ext = scene_url
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase());
-    let progressive = ext.as_deref() == Some("spzp");
+    let progressive = matches!(ext.as_deref(), Some("spzp" | "spzps"));
     let streaming = ext.as_deref() == Some("spz");
 
     let bench = bench_from_query(&win);

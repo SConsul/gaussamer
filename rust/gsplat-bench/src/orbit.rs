@@ -50,10 +50,7 @@ impl OrbitSetup {
             Some(r) => r,
             None => diag * 1.5 * radius_scale_mult,
         };
-        let pitch = pose
-            .camera
-            .and_then(|c| c.pitch_deg)
-            .unwrap_or(pitch_deg);
+        let pitch = pose.camera.and_then(|c| c.pitch_deg).unwrap_or(pitch_deg);
         let (horiz_radius, cam_height) = match (orbit_radius, height) {
             (Some(r), Some(h)) => (r, h),
             _ => {

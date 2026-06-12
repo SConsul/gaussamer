@@ -28,6 +28,10 @@ path = "src/main.rs"
 name = "tier0-compare"
 path = "src/bin/tier0_compare.rs"
 
+[[bin]]
+name = "tier-quality"
+path = "src/bin/tier_quality.rs"
+
 [dependencies]
 clap.workspace = true
 glam.workspace = true
