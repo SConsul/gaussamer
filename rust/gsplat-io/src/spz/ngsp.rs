@@ -508,16 +508,26 @@ const PROG_TIER_FRACS: [f32; 5] = [0.0625, 0.125, 0.25, 0.5, 1.0];
 /// Descending importance permutation: most visually significant splats
 /// first. Score = `sigmoid(opacity) · exp(Σ log-scale)` (coverage-weighted
 /// brightness) in log-space to avoid overflow.
+///
+/// When `camera_eye` is provided, the score is augmented with a
+/// distance term promoting splats near the initial viewpoint.
+/// `dist_weight` controls strength: 0 = pure importance, 2 = full
+/// projected-area model (∝ 1/dist²).
 #[cfg(not(target_arch = "wasm32"))]
-fn importance_order(g: &Gaussians) -> Vec<usize> {
+fn importance_order(g: &Gaussians, camera_eye: Option<Vec3>, dist_weight: f32) -> Vec<usize> {
     let log_score = |i: usize| -> f32 {
         let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
         let s = g.scale[i];
-        p.ln() + s.x + s.y + s.z
+        let base = p.ln() + s.x + s.y + s.z;
+        match camera_eye {
+            Some(eye) => {
+                let dist = (g.positions[i] - eye).length().max(0.01);
+                base - dist_weight * dist.ln()
+            }
+            None => base,
+        }
     };
     let mut order: Vec<usize> = (0..g.count()).collect();
-    // Tiebreak by index so the permutation is fully deterministic — the
-    // encoded file (and its golden) must be reproducible across builds.
     order.sort_unstable_by(|&a, &b| log_score(b).total_cmp(&log_score(a)).then(a.cmp(&b)));
     order
 }
@@ -557,8 +567,15 @@ fn prog_tier_bounds(count: usize) -> Vec<usize> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn encode_progressive(gaussians: &Gaussians) -> Vec<u8> {
-    let g = reorder(gaussians, &importance_order(gaussians));
+pub(super) fn encode_progressive(
+    gaussians: &Gaussians,
+    camera_eye: Option<Vec3>,
+    dist_weight: f32,
+) -> Vec<u8> {
+    let g = reorder(
+        gaussians,
+        &importance_order(gaussians, camera_eye, dist_weight),
+    );
     let count = g.count();
     let sh_degree = g.sh_degree;
     let rest_per = sh_degree.rest_floats_per_gaussian();
@@ -848,11 +865,11 @@ mod tests {
                 .map(|i| (i as f32 * 0.001).sin())
                 .collect(),
         );
-        let bytes = encode_progressive(&g);
+        let bytes = encode_progressive(&g, None);
         assert_eq!(&bytes[0..4], &PROG_MAGIC);
         // Eager decode == importance-reordered scene (deterministic order),
         // within per-attribute quantization. Tiles must concatenate cleanly.
-        let reordered = reorder(&g, &importance_order(&g));
+        let reordered = reorder(&g, &importance_order(&g, None, 0.0));
         let back = read_progressive(&bytes);
         assert_eq!(back.count(), n);
         assert_eq!(back.sh_rest.len(), n * rest_per);

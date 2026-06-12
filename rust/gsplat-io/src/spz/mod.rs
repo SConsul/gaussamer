@@ -14,6 +14,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
+use glam::Vec3;
 use gsplat_types::Gaussians;
 
 mod gspz;
@@ -110,8 +111,17 @@ pub fn encode_spz(gaussians: &Gaussians, format: SpzEncoder) -> Vec<u8> {
     match format {
         SpzEncoder::Gspz => gspz::encode(gaussians),
         SpzEncoder::NgspV4 => ngsp::encode(gaussians),
-        SpzEncoder::NgspProgressive => ngsp::encode_progressive(gaussians),
+        SpzEncoder::NgspProgressive => ngsp::encode_progressive(gaussians, None, 0.0),
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_progressive_view_dependent(
+    gaussians: &Gaussians,
+    camera_eye: Vec3,
+    dist_weight: f32,
+) -> Vec<u8> {
+    ngsp::encode_progressive(gaussians, Some(camera_eye), dist_weight)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
