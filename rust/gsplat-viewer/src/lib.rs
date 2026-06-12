@@ -19,6 +19,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 pub use crate::io_timings::IoTimings;
 
+mod axis_indicator;
 mod io_timings;
 
 /// A queued scene refinement applied by the viewer's redraw.
@@ -75,6 +76,28 @@ impl SceneUpdate {
 
     pub fn take(&self) -> Option<SceneOp> {
         self.inner.lock().unwrap().pop_front()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ControlFrame {
+    Camera,
+    Standard,
+}
+
+impl ControlFrame {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Camera => "Camera",
+            Self::Standard => "Standard",
+        }
+    }
+
+    const fn toggle(self) -> Self {
+        match self {
+            Self::Camera => Self::Standard,
+            Self::Standard => Self::Camera,
+        }
     }
 }
 
@@ -163,6 +186,21 @@ impl Orbit {
         let (f, r, u) = self.local_basis();
         let step = self.radius * 0.05;
         self.target += (f * forward + r * right + u * up) * step;
+    }
+
+    /// Translate the orbit rig along the standard (world) frame axes.
+    /// W/S = +/-Y, A/D = -/+X, Q/E = -/+Z. Step scales with radius.
+    fn fly_standard(&mut self, x: f32, y: f32, z: f32) {
+        let step = self.radius * 0.05;
+        self.target += Vec3::new(x, y, z) * step;
+    }
+
+    /// Pan the orbit target in the camera's screen plane (right/up), keeping
+    /// depth unchanged. Used by right-drag and shift+scroll.
+    fn pan(&mut self, right_px: f32, up_px: f32) {
+        let (_, r, u) = self.local_basis();
+        let scale = self.radius * 0.002;
+        self.target += (r * right_px + u * up_px) * scale;
     }
 }
 
@@ -370,7 +408,9 @@ struct State {
     /// `orbit.yaw` each frame at the current pitch + radius about
     /// `orbit.target`, keeping the object centred. Toggled with `R`.
     auto_spin: bool,
+    control_frame: ControlFrame,
     drag: bool,
+    right_drag: bool,
     egui_ctx: egui::Context,
     egui_renderer: EguiRenderer,
     egui_state: EguiState,
@@ -743,7 +783,12 @@ async fn build_state(
     State {
         bbox_diag,
         auto_spin: false,
+        #[cfg(target_arch = "wasm32")]
+        control_frame: ControlFrame::Standard,
+        #[cfg(not(target_arch = "wasm32"))]
+        control_frame: ControlFrame::Camera,
         drag: false,
+        right_drag: false,
         egui_ctx,
         egui_renderer,
         egui_state,
@@ -874,24 +919,47 @@ impl ApplicationHandler for App {
                     state.selected_tab = state.selected_tab.cycle(1);
                 }
                 KeyCode::KeyP if state.expanded && !is_repeat => state.flame.toggle_pause(),
-                // Camera-relative fly controls (viser-style): forward/back via
-                // W/S/↑/↓, strafe via A/D/←/→, vertical (world-axis) via Q/E.
-                // Honors key repeat so holding the key keeps moving at the OS
-                // repeat rate.
-                KeyCode::KeyW | KeyCode::ArrowUp if !state.expanded => {
-                    state.orbit.fly(1.0, 0.0, 0.0);
+                // Ctrl+Shift+C: toggle control frame between Camera and Standard.
+                KeyCode::KeyC
+                    if !state.expanded
+                        && !is_repeat
+                        && state.modifiers.control_key()
+                        && state.modifiers.shift_key() =>
+                {
+                    state.control_frame = state.control_frame.toggle();
                 }
+                // Fly controls: in Camera mode axes follow the camera basis;
+                // in Standard mode axes follow the world frame (X/Y ground, Z up).
+                KeyCode::KeyW | KeyCode::ArrowUp if !state.expanded => match state.control_frame {
+                    ControlFrame::Camera => state.orbit.fly(1.0, 0.0, 0.0),
+                    ControlFrame::Standard => state.orbit.fly_standard(0.0, 1.0, 0.0),
+                },
                 KeyCode::KeyS | KeyCode::ArrowDown if !state.expanded => {
-                    state.orbit.fly(-1.0, 0.0, 0.0);
+                    match state.control_frame {
+                        ControlFrame::Camera => state.orbit.fly(-1.0, 0.0, 0.0),
+                        ControlFrame::Standard => state.orbit.fly_standard(0.0, -1.0, 0.0),
+                    }
                 }
                 KeyCode::KeyA | KeyCode::ArrowLeft if !state.expanded => {
-                    state.orbit.fly(0.0, -1.0, 0.0);
+                    match state.control_frame {
+                        ControlFrame::Camera => state.orbit.fly(0.0, -1.0, 0.0),
+                        ControlFrame::Standard => state.orbit.fly_standard(-1.0, 0.0, 0.0),
+                    }
                 }
                 KeyCode::KeyD | KeyCode::ArrowRight if !state.expanded => {
-                    state.orbit.fly(0.0, 1.0, 0.0);
+                    match state.control_frame {
+                        ControlFrame::Camera => state.orbit.fly(0.0, 1.0, 0.0),
+                        ControlFrame::Standard => state.orbit.fly_standard(1.0, 0.0, 0.0),
+                    }
                 }
-                KeyCode::KeyE if !state.expanded => state.orbit.fly(0.0, 0.0, 1.0),
-                KeyCode::KeyQ if !state.expanded => state.orbit.fly(0.0, 0.0, -1.0),
+                KeyCode::KeyE if !state.expanded => match state.control_frame {
+                    ControlFrame::Camera => state.orbit.fly(0.0, 0.0, 1.0),
+                    ControlFrame::Standard => state.orbit.fly_standard(0.0, 0.0, 1.0),
+                },
+                KeyCode::KeyQ if !state.expanded => match state.control_frame {
+                    ControlFrame::Camera => state.orbit.fly(0.0, 0.0, -1.0),
+                    ControlFrame::Standard => state.orbit.fly_standard(0.0, 0.0, -1.0),
+                },
                 // Rotation cluster (right-hand keys, mirroring WASD/QE on the
                 // left). Each press is one `ROT_STEP_RAD` increment; key repeat
                 // gives continuous rotation. Signs are chosen so pressing in a
@@ -906,13 +974,10 @@ impl ApplicationHandler for App {
                 KeyCode::KeyL if !state.expanded => state.orbit.yaw -= ROT_STEP_RAD,
                 KeyCode::KeyU if !state.expanded => state.orbit.roll -= ROT_STEP_RAD,
                 KeyCode::KeyO if !state.expanded => state.orbit.roll += ROT_STEP_RAD,
-                // "C" for Camera — print the current orbit as a
-                // `<scene>.transform.txt` sidecar block. Authors
-                // position the view interactively, press C, and paste
-                // the output into the sidecar to bake the load-time
-                // camera. Fires on initial press only — repeats just
-                // spam stdout.
-                KeyCode::KeyC if !state.expanded && !is_repeat => {
+                // "C" (without Ctrl+Shift) — print orbit as a sidecar block.
+                KeyCode::KeyC
+                    if !state.expanded && !is_repeat && !state.modifiers.control_key() =>
+                {
                     print_camera_sidecar(state);
                 }
                 // "R" toggles continuous horizontal auto-orbit about the
@@ -993,25 +1058,54 @@ impl ApplicationHandler for App {
                 state.drag = false;
                 state.last_mouse = None;
             }
+            // Right-click: pan (translate in screen plane).
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                state.right_drag = true;
+                state.last_mouse = None;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Right,
+                ..
+            } => {
+                state.right_drag = false;
+                state.last_mouse = None;
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x, position.y);
-                if state.drag
-                    && let Some((px, py)) = state.last_mouse
-                {
+                if let Some((px, py)) = state.last_mouse {
                     let dx = (x - px) as f32;
                     let dy = (y - py) as f32;
-                    state.orbit.yaw -= dx * 0.005;
-                    state.orbit.pitch += dy * 0.005;
-                    state.window.request_redraw();
+                    if state.right_drag {
+                        state.orbit.pan(-dx, dy);
+                        state.window.request_redraw();
+                    } else if state.drag {
+                        state.orbit.yaw -= dx * 0.005;
+                        state.orbit.pitch += dy * 0.005;
+                        state.window.request_redraw();
+                    }
                 }
                 state.last_mouse = Some((x, y));
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let scroll = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+                let (scroll_x, scroll_y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 60.0, p.y as f32 / 60.0),
                 };
-                state.orbit.radius *= (-scroll * 0.1).exp();
+                if state.modifiers.shift_key() {
+                    state.orbit.pan(-scroll_x * 3.0, scroll_y * 3.0);
+                } else {
+                    state.orbit.radius *= (-scroll_y * 0.1).exp();
+                }
+                state.window.request_redraw();
+            }
+            // macOS trackpad pinch-to-zoom.
+            WindowEvent::PinchGesture { delta, .. } => {
+                state.orbit.radius *= (-(delta as f32)).exp();
                 state.window.request_redraw();
             }
             // Park the continuous redraw loop while the window is fully
@@ -1391,7 +1485,7 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    "TAB · WASD fwd/strafe · QE up/dn · IK pitch · JL yaw · UO roll · R spin · ⌃-click pivot · 2×click reset",
+                    "TAB · WASD/QE move · IJKLUO rotate · R spin · ⌃⇧C frame · right-drag pan · 2×click reset",
                 );
             });
         });
@@ -1412,6 +1506,11 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
                 tab_content(ui, state);
             });
     }
+
+    let view = state
+        .orbit
+        .camera(state.surface_config.width as f32 / state.surface_config.height as f32);
+    axis_indicator::draw(ui, view.view, state.control_frame.label());
 }
 
 fn tabs_bar(ui: &mut egui::Ui, state: &mut State) {
