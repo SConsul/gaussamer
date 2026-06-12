@@ -45,7 +45,11 @@ impl OrbitSetup {
             .and_then(|c| c.target)
             .unwrap_or_else(|| bbox.center());
 
-        let base_radius = pose.camera.and_then(|c| c.radius).unwrap_or(diag * 1.5);
+        let sidecar_radius = pose.camera.and_then(|c| c.radius);
+        let r = match sidecar_radius {
+            Some(r) => r,
+            None => diag * 1.5 * radius_scale_mult,
+        };
         let pitch = pose
             .camera
             .and_then(|c| c.pitch_deg)
@@ -54,7 +58,6 @@ impl OrbitSetup {
             (Some(r), Some(h)) => (r, h),
             _ => {
                 let elev = pitch.to_radians();
-                let r = base_radius * radius_scale_mult;
                 (r * elev.cos(), r * elev.sin())
             }
         };
