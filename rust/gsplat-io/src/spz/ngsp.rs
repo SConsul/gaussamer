@@ -501,9 +501,10 @@ fn encode_sh(sh_rest: &[f32]) -> Vec<u8> {
 pub(super) const PROG_MAGIC: [u8; 4] = *b"NGPR";
 pub(super) const PROG_VERSION: u32 = 1;
 pub(super) const PROG_HEADER_BYTES: usize = 16;
-/// Cumulative splat fractions per tier (last = 1.0). Small-first so the
-/// first frame needs ~1/16 of the bytes.
-const PROG_TIER_FRACS: [f32; 5] = [0.0625, 0.125, 0.25, 0.5, 1.0];
+pub const PROG_FLAG_SPATIAL: u8 = 0x01;
+/// Cumulative splat fractions per tier (last = 1.0). Fine granularity
+/// at the low end so the first frame needs ~1% of splats.
+pub(super) const PROG_TIER_FRACS: [f32; 7] = [0.01, 0.03, 0.0625, 0.125, 0.25, 0.5, 1.0];
 
 /// Descending importance permutation: most visually significant splats
 /// first. Score = `sigmoid(opacity) · exp(Σ log-scale)` (coverage-weighted
@@ -550,11 +551,11 @@ fn reorder(g: &Gaussians, order: &[usize]) -> Gaussians {
     )
 }
 
-/// Tier boundaries `[0, …, count]` from [`PROG_TIER_FRACS`], deduped so a
+/// Tier boundaries `[0, …, count]` from the given fractions, deduped so a
 /// small scene never emits empty tiers.
-fn prog_tier_bounds(count: usize) -> Vec<usize> {
+fn prog_tier_bounds(count: usize, fracs: &[f32]) -> Vec<usize> {
     let mut bounds = vec![0usize];
-    for f in PROG_TIER_FRACS {
+    for &f in fracs {
         let b = ((count as f32 * f).round() as usize).min(count);
         if b > *bounds.last().unwrap() {
             bounds.push(b);
@@ -566,23 +567,130 @@ fn prog_tier_bounds(count: usize) -> Vec<usize> {
     bounds
 }
 
+/// Camera view cone for frustum-aware spatial ordering.
+/// All coordinates in raw dataset space (before sidecar transform).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ViewCamera {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub cos_half_fov: f32,
+}
+
+/// Spatial ordering strategy for progressive encoding.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum SpatialMode {
+    /// Hard frustum cone: in-cone splats get `+weight - 2·ln(dist)`,
+    /// out-of-cone splats keep base importance only.
+    Cone { weight: f32 },
+    /// Smooth projected screen contribution: score blends base
+    /// importance with angular proximity to the view center and
+    /// distance attenuation. `weight` scales the spatial term.
+    Projected { weight: f32 },
+    /// Spatial for the first `budget` fraction of splats,
+    /// importance ordering for the rest.  Fixes the mid-tier PSNR
+    /// dip that full-spatial causes at 12-25 %.
+    Hybrid { weight: f32, budget: f32 },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spatial_importance_order(g: &Gaussians, camera: &ViewCamera, mode: &SpatialMode) -> Vec<usize> {
+    let base_score = |i: usize| -> f32 {
+        let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
+        let s = g.scale[i];
+        p.ln() + s.x + s.y + s.z
+    };
+    let spatial_score = |i: usize, weight: f32| -> f32 {
+        let base = base_score(i);
+        let to_splat = g.positions[i] - camera.eye;
+        let dist = to_splat.length().max(0.01);
+        let cos_angle = to_splat.dot(camera.forward) / dist;
+        if cos_angle >= camera.cos_half_fov {
+            base + weight - 2.0 * dist.ln()
+        } else {
+            base
+        }
+    };
+    match *mode {
+        SpatialMode::Cone { weight } => {
+            let mut order: Vec<usize> = (0..g.count()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                spatial_score(b, weight)
+                    .total_cmp(&spatial_score(a, weight))
+                    .then(a.cmp(&b))
+            });
+            order
+        }
+        SpatialMode::Projected { weight } => {
+            let proj = |i: usize| -> f32 {
+                let base = base_score(i);
+                let to_splat = g.positions[i] - camera.eye;
+                let dist = to_splat.length().max(0.01);
+                let cos_angle = to_splat.dot(camera.forward) / dist;
+                if cos_angle > 0.0 {
+                    base + weight * cos_angle - 2.0 * dist.ln()
+                } else {
+                    base - weight
+                }
+            };
+            let mut order: Vec<usize> = (0..g.count()).collect();
+            order.sort_unstable_by(|&a, &b| proj(b).total_cmp(&proj(a)).then(a.cmp(&b)));
+            order
+        }
+        SpatialMode::Hybrid { weight, budget } => {
+            let budget_count = ((g.count() as f32 * budget).round() as usize).min(g.count());
+            let mut order: Vec<usize> = (0..g.count()).collect();
+            order.select_nth_unstable_by(budget_count, |&a, &b| {
+                spatial_score(b, weight).total_cmp(&spatial_score(a, weight))
+            });
+            order[..budget_count].sort_unstable_by(|&a, &b| {
+                spatial_score(b, weight)
+                    .total_cmp(&spatial_score(a, weight))
+                    .then(a.cmp(&b))
+            });
+            order[budget_count..]
+                .sort_unstable_by(|&a, &b| base_score(b).total_cmp(&base_score(a)).then(a.cmp(&b)));
+            order
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn encode_progressive(
     gaussians: &Gaussians,
     camera_eye: Option<Vec3>,
     dist_weight: f32,
+    tier_fracs: &[f32],
 ) -> Vec<u8> {
     let g = reorder(
         gaussians,
         &importance_order(gaussians, camera_eye, dist_weight),
     );
+    write_progressive_tiers(&g, tier_fracs, 0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn encode_progressive_spatial(
+    gaussians: &Gaussians,
+    camera: &ViewCamera,
+    mode: &SpatialMode,
+    tier_fracs: &[f32],
+) -> Vec<u8> {
+    let g = reorder(
+        gaussians,
+        &spatial_importance_order(gaussians, camera, mode),
+    );
+    write_progressive_tiers(&g, tier_fracs, PROG_FLAG_SPATIAL)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
     let count = g.count();
     let sh_degree = g.sh_degree;
     let rest_per = sh_degree.rest_floats_per_gaussian();
     let fixed_scale = (1u32 << FRACTIONAL_BITS) as f32;
-    let bounds = prog_tier_bounds(count);
+    let bounds = prog_tier_bounds(count, fracs);
 
-    // Per tier: (splat_count, uncompressed_len, compressed_bytes).
     let mut tiers: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     for w in bounds.windows(2) {
         let (s, e) = (w[0], w[1]);
@@ -605,7 +713,8 @@ pub(super) fn encode_progressive(
     out.extend_from_slice(&(count as u32).to_le_bytes());
     out.push(sh_degree.get());
     out.push(num_tiers);
-    out.extend_from_slice(&[0u8; 2]); // pad
+    out.push(flags);
+    out.push(0u8);
     for (tc, uncomp, comp) in &tiers {
         out.extend_from_slice(&(*tc as u32).to_le_bytes());
         out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
@@ -630,6 +739,7 @@ pub struct ProgTier {
 /// Parsed `NGPR` header + tier TOC.
 #[derive(Clone, Debug)]
 pub struct ProgHeader {
+    pub flags: u8,
     pub num_points: usize,
     pub sh_degree: ShDegree,
     pub tiers: Vec<ProgTier>,
@@ -643,6 +753,7 @@ pub fn parse_progressive_header(bytes: &[u8]) -> ProgHeader {
     let num_points = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let sh_degree = ShDegree::new(bytes[12]);
     let num_tiers = bytes[13] as usize;
+    let flags = bytes[14];
     let toc_len = num_tiers * 12;
     assert!(
         bytes.len() >= PROG_HEADER_BYTES + toc_len,
@@ -664,6 +775,7 @@ pub fn parse_progressive_header(bytes: &[u8]) -> ProgHeader {
         cursor += comp;
     }
     ProgHeader {
+        flags,
         num_points,
         sh_degree,
         tiers,
@@ -865,7 +977,7 @@ mod tests {
                 .map(|i| (i as f32 * 0.001).sin())
                 .collect(),
         );
-        let bytes = encode_progressive(&g, None);
+        let bytes = encode_progressive(&g, None, 0.0, &PROG_TIER_FRACS);
         assert_eq!(&bytes[0..4], &PROG_MAGIC);
         // Eager decode == importance-reordered scene (deterministic order),
         // within per-attribute quantization. Tiles must concatenate cleanly.

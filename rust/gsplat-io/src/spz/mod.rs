@@ -22,8 +22,11 @@ mod ngsp;
 mod ngsp_stream;
 
 pub use ngsp::{
-    ProgAccum, ProgHeader, ProgTier, decode_tier, decode_tier_into, parse_progressive_header,
+    PROG_FLAG_SPATIAL, ProgAccum, ProgHeader, ProgTier, decode_tier, decode_tier_into,
+    parse_progressive_header,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use ngsp::{SpatialMode, ViewCamera};
 pub use ngsp_stream::{
     DecodeEvent, FieldMask, PartialGaussians, StreamingDecoder, decode_rotations_stream,
     decode_sh_rest,
@@ -111,7 +114,9 @@ pub fn encode_spz(gaussians: &Gaussians, format: SpzEncoder) -> Vec<u8> {
     match format {
         SpzEncoder::Gspz => gspz::encode(gaussians),
         SpzEncoder::NgspV4 => ngsp::encode(gaussians),
-        SpzEncoder::NgspProgressive => ngsp::encode_progressive(gaussians, None, 0.0),
+        SpzEncoder::NgspProgressive => {
+            ngsp::encode_progressive(gaussians, None, 0.0, &ngsp::PROG_TIER_FRACS)
+        }
     }
 }
 
@@ -121,8 +126,30 @@ pub fn encode_progressive_view_dependent(
     camera_eye: Vec3,
     dist_weight: f32,
 ) -> Vec<u8> {
-    ngsp::encode_progressive(gaussians, Some(camera_eye), dist_weight)
+    ngsp::encode_progressive(
+        gaussians,
+        Some(camera_eye),
+        dist_weight,
+        &ngsp::PROG_TIER_FRACS,
+    )
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_progressive_with_tiers(gaussians: &Gaussians, tier_fracs: &[f32]) -> Vec<u8> {
+    ngsp::encode_progressive(gaussians, None, 0.0, tier_fracs)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_progressive_spatial(
+    gaussians: &Gaussians,
+    camera: &ViewCamera,
+    mode: &SpatialMode,
+    tier_fracs: &[f32],
+) -> Vec<u8> {
+    ngsp::encode_progressive_spatial(gaussians, camera, mode, tier_fracs)
+}
+
+pub const DEFAULT_TIER_FRACS: &[f32] = &[0.01, 0.03, 0.0625, 0.125, 0.25, 0.5, 1.0];
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_spz_file(path: &Path, gaussians: &Gaussians, format: SpzEncoder) {
