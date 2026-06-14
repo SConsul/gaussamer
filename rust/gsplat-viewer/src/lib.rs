@@ -1431,6 +1431,7 @@ fn redraw(state: &mut State) {
     let needs_refine = !view_changed && state.last_cull_importance > IMPORTANCE_STATIC;
     if state.pending_cull.is_none() && (view_changed || needs_refine) {
         let proj00 = camera.proj.x_axis.x;
+        let proj11 = camera.proj.y_axis.y;
         let focal_x = w as f32 * 0.5 * proj00;
         let importance = if view_changed {
             IMPORTANCE_MOVING
@@ -1443,6 +1444,7 @@ fn redraw(state: &mut State) {
             camera.view,
             focal_x,
             importance,
+            (proj00, proj11),
         );
         state.pending_cull = Some(rx);
         state.last_cull_view = Some(camera.view);

@@ -1125,27 +1125,31 @@ impl Renderer {
         const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167; // 3 * sqrt(0.3)
         let proj00 = camera.proj.x_axis.x;
+        let proj11 = camera.proj.y_axis.y;
+        let frustum = (proj00, proj11);
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
         let cull_proxy = &resources.cpu_cull_proxy;
         let sort_start = Instant::now();
         let use_gpu_sort = self.gpu_sorter.is_some() && resources.gpu_sort_stuff.is_some();
         let cull_u64 = |(i, p): (usize, &glam::Vec3)| -> Option<u64> {
             cull_pack_opt(
-                (view_m * p.extend(1.0)).z,
+                (view_m * p.extend(1.0)).truncate(),
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
                 GPU_IMPORTANCE_CULL,
+                frustum,
                 i as u32,
             )
         };
         let cull_split = |(i, p): (usize, &glam::Vec3)| -> Option<(u32, u32)> {
             cull_split_opt(
-                (view_m * p.extend(1.0)).z,
+                (view_m * p.extend(1.0)).truncate(),
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
                 GPU_IMPORTANCE_CULL,
+                frustum,
                 i as u32,
             )
         };
@@ -1633,17 +1637,20 @@ impl Renderer {
         let (width, height) = viewport;
         let view_m = camera.view;
         let proj00 = camera.proj.x_axis.x;
+        let proj11 = camera.proj.y_axis.y;
+        let frustum = (proj00, proj11);
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
         const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
         let cull_proxy = &resources.cpu_cull_proxy;
         let cull = |(i, p): (usize, &Vec3)| -> Option<u64> {
             cull_pack_opt(
-                (view_m * p.extend(1.0)).z,
+                (view_m * p.extend(1.0)).truncate(),
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
                 GPU_IMPORTANCE_CULL,
+                frustum,
                 i as u32,
             )
         };
@@ -3206,16 +3213,18 @@ pub fn cpu_cull_and_sort(
     view_m: Mat4,
     focal_x: f32,
     importance_cull: f32,
+    frustum: (f32, f32),
 ) -> CullResult {
     use rayon::prelude::*;
     const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
     let cull_fn = |(i, p): (usize, &Vec3)| -> Option<u64> {
         cull_pack_opt(
-            (view_m * p.extend(1.0)).z,
+            (view_m * p.extend(1.0)).truncate(),
             cull_proxy[i],
             focal_x,
             GPU_RADIUS_FLOOR_PX,
             importance_cull,
+            frustum,
             i as u32,
         )
     };
@@ -3259,10 +3268,18 @@ pub fn start_async_cull(
     view_m: Mat4,
     focal_x: f32,
     importance_cull: f32,
+    frustum: (f32, f32),
 ) -> mpsc::Receiver<CullResult> {
     let (tx, rx) = mpsc::sync_channel(1);
     rayon::spawn(move || {
-        let result = cpu_cull_and_sort(&positions, &cull_proxy, view_m, focal_x, importance_cull);
+        let result = cpu_cull_and_sort(
+            &positions,
+            &cull_proxy,
+            view_m,
+            focal_x,
+            importance_cull,
+            frustum,
+        );
         match tx.send(result) {
             Ok(()) => {}
             Err(_e) => log::warn!("async cull receiver dropped"),
@@ -3329,20 +3346,35 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
 /// Depth key: z < -0.01 guarantees the sign bit is set, so
 /// `depth_bits_to_sortable_u32` always takes the `!bits` branch — inlined.
 fn cull_split_opt(
-    view_z: f32,
+    view_xyz: Vec3,
     cull_proxy: [f32; 2],
     focal_x: f32,
     gpu_radius_floor_px: f32,
     importance_cull: f32,
+    frustum: (f32, f32),
     idx: u32,
 ) -> Option<(u32, u32)> {
+    let Vec3 {
+        x: vx,
+        y: vy,
+        z: view_z,
+    } = view_xyz;
     if view_z >= -0.01 {
         return None;
     }
     let [world_radius_max, opacity] = cull_proxy;
+    let neg_vz = -view_z;
+    let (proj00, proj11) = frustum;
+    if (vx - world_radius_max) * proj00 > neg_vz
+        || (vx + world_radius_max) * proj00 < -neg_vz
+        || (vy - world_radius_max) * proj11 > neg_vz
+        || (vy + world_radius_max) * proj11 < -neg_vz
+    {
+        return None;
+    }
     if gpu_radius_floor_px * opacity < importance_cull {
         const OFF_AXIS_SAFETY: f32 = 1.75;
-        if world_radius_max * focal_x * OFF_AXIS_SAFETY * opacity < importance_cull * (-view_z) {
+        if world_radius_max * focal_x * OFF_AXIS_SAFETY * opacity < importance_cull * neg_vz {
             return None;
         }
     }
@@ -3350,20 +3382,35 @@ fn cull_split_opt(
 }
 
 fn cull_pack_opt(
-    view_z: f32,
+    view_xyz: Vec3,
     cull_proxy: [f32; 2],
     focal_x: f32,
     gpu_radius_floor_px: f32,
     importance_cull: f32,
+    frustum: (f32, f32),
     idx: u32,
 ) -> Option<u64> {
+    let Vec3 {
+        x: vx,
+        y: vy,
+        z: view_z,
+    } = view_xyz;
     if view_z >= -0.01 {
         return None;
     }
     let [world_radius_max, opacity] = cull_proxy;
+    let neg_vz = -view_z;
+    let (proj00, proj11) = frustum;
+    if (vx - world_radius_max) * proj00 > neg_vz
+        || (vx + world_radius_max) * proj00 < -neg_vz
+        || (vy - world_radius_max) * proj11 > neg_vz
+        || (vy + world_radius_max) * proj11 < -neg_vz
+    {
+        return None;
+    }
     if gpu_radius_floor_px * opacity < importance_cull {
         const OFF_AXIS_SAFETY: f32 = 1.75;
-        if world_radius_max * focal_x * OFF_AXIS_SAFETY * opacity < importance_cull * (-view_z) {
+        if world_radius_max * focal_x * OFF_AXIS_SAFETY * opacity < importance_cull * neg_vz {
             return None;
         }
     }
