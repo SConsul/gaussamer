@@ -458,6 +458,8 @@ struct State {
     /// `viewer.*_frame_ms`. Drives the one-shot on-glass console markers
     /// the web streaming bench scrapes.
     #[cfg(target_arch = "wasm32")]
+    motion_render: Option<MotionRender>,
+    #[cfg(target_arch = "wasm32")]
     presented_first: bool,
     #[cfg(target_arch = "wasm32")]
     presented_sh_degree: u8,
@@ -471,6 +473,15 @@ struct State {
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
     window: Arc<Window>,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct MotionRender {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
+    width: u32,
+    height: u32,
 }
 
 pub struct App {
@@ -820,6 +831,8 @@ async fn build_state(
         occluded: false,
         orbit,
         pending_scene,
+        #[cfg(target_arch = "wasm32")]
+        motion_render: None,
         #[cfg(target_arch = "wasm32")]
         presented_first: false,
         #[cfg(target_arch = "wasm32")]
@@ -1314,20 +1327,81 @@ fn redraw(state: &mut State) {
         }
     }
 
+    // During continuous camera motion, render splats at 0.75× resolution
+    // into an off-screen texture and blit up to the swapchain — cuts
+    // fragment/alpha-blend cost by ~44%.
+    #[cfg(target_arch = "wasm32")]
+    let motion_active = {
+        let benching = state.bench.as_ref().is_some_and(|b| !b.done);
+        (state.auto_spin || state.drag || state.right_drag) && !benching
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let _motion_active = false;
+    #[cfg(target_arch = "wasm32")]
+    if motion_active {
+        const MOTION_SCALE: f32 = 0.75;
+        let mw = ((w as f32 * MOTION_SCALE) as u32).max(1);
+        let mh = ((h as f32 * MOTION_SCALE) as u32).max(1);
+        let needs_recreate = state
+            .motion_render
+            .as_ref()
+            .map_or(true, |mr| mr.width != mw || mr.height != mh);
+        if needs_recreate {
+            let texture = state
+                .renderer
+                .device()
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("motion_render"),
+                    size: wgpu::Extent3d {
+                        width: mw,
+                        height: mh,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: state.surface_config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+            let tex_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let blit_bg = state.renderer.create_blit_bind_group(&tex_view);
+            state.motion_render = Some(MotionRender {
+                _texture: texture,
+                view: tex_view,
+                blit_bg,
+                width: mw,
+                height: mh,
+            });
+        }
+    }
+
     let render_start = Instant::now();
-    let (splat_cb, mut timings) = if let Some(cull) = state.last_cull.as_ref() {
-        state.renderer.render_splats_encode_with_cull(
-            &view,
-            &state.resources,
-            &camera,
-            (w, h),
-            cull,
-            cull_fresh,
-        )
-    } else {
-        state
-            .renderer
-            .render_splats_encode(&view, &state.resources, &camera, (w, h))
+    let (splat_cb, mut timings) = {
+        #[cfg(target_arch = "wasm32")]
+        let (rv, rw, rh) = if motion_active {
+            let mr = state.motion_render.as_ref().unwrap();
+            (&mr.view, mr.width, mr.height)
+        } else {
+            (&view, w, h)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (rv, rw, rh) = (&view, w, h);
+        if let Some(cull) = state.last_cull.as_ref() {
+            state.renderer.render_splats_encode_with_cull(
+                rv,
+                &state.resources,
+                &camera,
+                (rw, rh),
+                cull,
+                cull_fresh,
+            )
+        } else {
+            state
+                .renderer
+                .render_splats_encode(rv, &state.resources, &camera, (rw, rh))
+        }
     };
     state.last_visible = timings.visible_count;
 
@@ -1340,7 +1414,11 @@ fn redraw(state: &mut State) {
     if state.pending_cull.is_none() && (view_changed || needs_refine) {
         let proj00 = camera.proj.x_axis.x;
         let focal_x = w as f32 * 0.5 * proj00;
-        let importance = if view_changed { IMPORTANCE_MOVING } else { IMPORTANCE_STATIC };
+        let importance = if view_changed {
+            IMPORTANCE_MOVING
+        } else {
+            IMPORTANCE_STATIC
+        };
         let rx = gsplat_render::start_async_cull(
             state.resources.positions_arc(),
             state.resources.cull_proxy_arc(),
@@ -1389,6 +1467,30 @@ fn redraw(state: &mut State) {
         &primitives,
         &screen_descriptor,
     );
+    // Blit the off-screen motion texture up to the swapchain.
+    #[cfg(target_arch = "wasm32")]
+    if motion_active {
+        let mr = state.motion_render.as_ref().unwrap();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(state.renderer.blit_pipeline());
+        pass.set_bind_group(0, &mr.blit_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
     {
         let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("egui.pass"),
@@ -1414,10 +1516,7 @@ fn redraw(state: &mut State) {
         state.egui_renderer.free_texture(id);
     }
     let submit_start = Instant::now();
-    state
-        .renderer
-        .queue()
-        .submit([splat_cb, encoder.finish()]);
+    state.renderer.queue().submit([splat_cb, encoder.finish()]);
     timings.submit_ns = submit_start.elapsed().as_nanos() as u64;
     let render_total_ns = render_start.elapsed().as_nanos() as u64;
     timings.total_ns = render_total_ns;

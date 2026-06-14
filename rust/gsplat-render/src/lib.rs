@@ -57,6 +57,12 @@ pub struct Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     lod: Option<LodPipelines>,
     output_format: wgpu::TextureFormat,
+    #[cfg(target_arch = "wasm32")]
+    blit_layout: wgpu::BindGroupLayout,
+    #[cfg(target_arch = "wasm32")]
+    blit_pipeline: wgpu::RenderPipeline,
+    #[cfg(target_arch = "wasm32")]
+    blit_sampler: wgpu::Sampler,
     /// Compute pre-pass: projects per-instance data (covariance, SH, conic) once
     /// instead of 6× per quad vertex. The thin VS reads from the prepass buffer.
     #[cfg(target_arch = "wasm32")]
@@ -556,6 +562,10 @@ impl Renderer {
             .then(|| build_lod_pipelines(&device, output_format_for_pipeline));
 
         #[cfg(target_arch = "wasm32")]
+        let (blit_layout, blit_pipeline, blit_sampler) =
+            build_blit_pipeline(&device, output_format_for_pipeline);
+
+        #[cfg(target_arch = "wasm32")]
         let (
             prepass_compute_layout,
             prepass_compute_pipeline,
@@ -576,6 +586,12 @@ impl Renderer {
             lod,
             output_format,
             #[cfg(target_arch = "wasm32")]
+            blit_layout,
+            #[cfg(target_arch = "wasm32")]
+            blit_pipeline,
+            #[cfg(target_arch = "wasm32")]
+            blit_sampler,
+            #[cfg(target_arch = "wasm32")]
             prepass_compute_layout,
             #[cfg(target_arch = "wasm32")]
             prepass_compute_pipeline,
@@ -588,6 +604,29 @@ impl Renderer {
             splats_layout,
             splats_pipeline,
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn create_blit_bind_group(&self, src_view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit.bind_group"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+            ],
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn blit_pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.blit_pipeline
     }
 
     /// Streaming-load fast path: replace just the `sh_rest_buf` (and
@@ -2037,6 +2076,77 @@ impl From<(&Camera, [f32; 2], u8, Mat4, f32)> for SplatsCameraUbo {
             foveated_strength,
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_blit_pipeline(
+    device: &wgpu::Device,
+    output_format: wgpu::TextureFormat,
+) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline, wgpu::Sampler) {
+    let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/blit.wgsl"));
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("blit.layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("blit.pipeline_layout"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("blit"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: output_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        cache: None,
+        multiview_mask: None,
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("blit.sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    (layout, pipeline, sampler)
 }
 
 #[cfg(target_arch = "wasm32")]
