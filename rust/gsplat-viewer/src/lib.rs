@@ -1185,6 +1185,24 @@ fn print_camera_sidecar(state: &State) {
 fn redraw(state: &mut State) {
     let frame_start = Instant::now();
 
+    // On ≥120 Hz displays, GPU work between one and two vsync periods
+    // causes alternating 1-vsync / 2-vsync presentation — perceived as
+    // judder. Skip every other rAF during motion to lock a consistent
+    // 60 Hz cadence (every-other-vsync on 120 Hz, every-vsync on 60 Hz).
+    #[cfg(target_arch = "wasm32")]
+    {
+        let benching = state.bench.as_ref().is_some_and(|b| !b.done);
+        let motion = (state.auto_spin || state.drag || state.right_drag) && !benching;
+        if motion
+            && frame_start
+                .saturating_duration_since(state.last_anim_at)
+                .as_millis()
+                < 12
+        {
+            return;
+        }
+    }
+
     // Streaming load: drain any scene the launcher pushed since the
     // last frame. If the new scene differs from the current only in
     // SH-rest (positions/rotations/etc are identical — true for the
