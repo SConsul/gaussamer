@@ -1327,7 +1327,7 @@ fn redraw(state: &mut State) {
     // Kick off the next async cull — skip when a cull is in-flight or
     // the view matrix hasn't changed since the last cull was dispatched.
     const IMPORTANCE_STATIC: f32 = 1.85;
-    const IMPORTANCE_MOVING: f32 = 3.7;
+    const IMPORTANCE_MOVING: f32 = 12.0;
     let view_changed = state.last_cull_view.map_or(true, |v| v != camera.view);
     let needs_refine = !view_changed && state.last_cull_importance > IMPORTANCE_STATIC;
     if state.pending_cull.is_none() && (view_changed || needs_refine) {

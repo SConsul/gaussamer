@@ -283,6 +283,7 @@ impl SplatsResources {
     pub const fn foveated_strength(&self) -> f32 {
         self.foveated_strength
     }
+
 }
 
 #[derive(Clone, Copy, Debug)]
