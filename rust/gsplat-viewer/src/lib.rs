@@ -1299,11 +1299,13 @@ fn redraw(state: &mut State) {
         .set_foveated_strength(state.foveated_strength);
 
     // Drain the previous async cull if it finished.
+    let mut cull_fresh = false;
     if let Some(rx) = state.pending_cull.as_ref() {
         match rx.try_recv() {
             Ok(cull) => {
                 state.last_cull = Some(cull);
                 state.pending_cull = None;
+                cull_fresh = true;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1314,9 +1316,14 @@ fn redraw(state: &mut State) {
 
     let render_start = Instant::now();
     let (splat_cb, mut timings) = if let Some(cull) = state.last_cull.as_ref() {
-        state
-            .renderer
-            .render_splats_encode_with_cull(&view, &state.resources, &camera, (w, h), cull)
+        state.renderer.render_splats_encode_with_cull(
+            &view,
+            &state.resources,
+            &camera,
+            (w, h),
+            cull,
+            cull_fresh,
+        )
     } else {
         state
             .renderer

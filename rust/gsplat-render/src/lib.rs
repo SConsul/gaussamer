@@ -891,7 +891,7 @@ impl Renderer {
         viewport: (u32, u32),
     ) -> RenderTimings {
         let (cb, mut timings) =
-            self.render_splats_encode_inner(view, resources, camera, viewport, None);
+            self.render_splats_encode_inner(view, resources, camera, viewport, None, true);
         let submit_start = web_time::Instant::now();
         self.queue.submit(std::iter::once(cb));
         let submit_ns = submit_start.elapsed().as_nanos() as u64;
@@ -907,7 +907,7 @@ impl Renderer {
         camera: &Camera,
         viewport: (u32, u32),
     ) -> (wgpu::CommandBuffer, RenderTimings) {
-        self.render_splats_encode_inner(view, resources, camera, viewport, None)
+        self.render_splats_encode_inner(view, resources, camera, viewport, None, true)
     }
 
     pub fn render_splats_encode_with_cull(
@@ -917,8 +917,9 @@ impl Renderer {
         camera: &Camera,
         viewport: (u32, u32),
         cull: &CullResult,
+        sort_dirty: bool,
     ) -> (wgpu::CommandBuffer, RenderTimings) {
-        self.render_splats_encode_inner(view, resources, camera, viewport, Some(cull))
+        self.render_splats_encode_inner(view, resources, camera, viewport, Some(cull), sort_dirty)
     }
 
     #[vor::profile]
@@ -929,6 +930,7 @@ impl Renderer {
         camera: &Camera,
         viewport: (u32, u32),
         precomputed_cull: Option<&CullResult>,
+        sort_dirty: bool,
     ) -> (wgpu::CommandBuffer, RenderTimings) {
         use web_time::Instant;
         let positions: &[Vec3] = &resources.positions;
@@ -1072,8 +1074,10 @@ impl Renderer {
                 );
             }
         } else if let Some(cull) = precomputed_cull {
-            self.queue
-                .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&cull.sort_idx));
+            if sort_dirty {
+                self.queue
+                    .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&cull.sort_idx));
+            }
         } else {
             self.queue
                 .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&sort_idx));
