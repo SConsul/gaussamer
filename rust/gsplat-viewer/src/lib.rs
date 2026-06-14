@@ -7,7 +7,7 @@ use web_time::Instant;
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use glam::{Mat4, Vec3};
-use gsplat_render::{Bbox, Camera, Renderer, SplatsResources};
+use gsplat_render::{Bbox, Camera, CullResult, Renderer, SplatsResources};
 use gsplat_types::Gaussians;
 use vor::FrameStats;
 use winit::application::ApplicationHandler;
@@ -419,8 +419,12 @@ struct State {
     /// Last value set on `resources.foveated_strength`; rendered in HUD.
     foveated_strength: f32,
     frame_history: VecDeque<FrameRecord>,
+    last_cull: Option<CullResult>,
+    last_cull_importance: f32,
+    last_cull_view: Option<Mat4>,
     last_visible: u32,
     frame_stats: FrameStats,
+    pending_cull: Option<std::sync::mpsc::Receiver<CullResult>>,
     gaussians: Gaussians,
     /// Wall-time measurements captured during `App::resumed` — surfaced in
     /// the IO tab so users can see where startup time went.
@@ -799,7 +803,11 @@ async fn build_state(
         foveated_strength: 0.0,
         frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
         frame_stats: FrameStats::new(),
+        last_cull: None,
+        last_cull_importance: 0.0,
+        last_cull_view: None,
         last_visible: 0,
+        pending_cull: None,
         gaussians,
         io_timings,
         bench: bench.map(|spec| BenchState::new(spec, orbit.yaw)),
@@ -1180,6 +1188,9 @@ fn redraw(state: &mut State) {
             // stays the first tier; the loaded count lives on `resources`.
             SceneOp::AppendTier(g) => {
                 state.renderer.append_tier(&mut state.resources, &g);
+                state.last_cull = None;
+                state.last_cull_importance = 0.0;
+                state.last_cull_view = None;
                 boot_log(&format!(
                     "tier_append_ms={:.1} loaded={}",
                     t.elapsed().as_secs_f64() * 1e3,
@@ -1205,6 +1216,9 @@ fn redraw(state: &mut State) {
                     state.resources = new_resources;
                 }
                 state.gaussians = new_gaussians;
+                state.last_cull = None;
+                state.last_cull_importance = 0.0;
+                state.last_cull_view = None;
                 boot_log(&format!(
                     "scene_swap_ms={:.1} path={}",
                     t.elapsed().as_secs_f64() * 1e3,
@@ -1284,11 +1298,53 @@ fn redraw(state: &mut State) {
         .resources
         .set_foveated_strength(state.foveated_strength);
 
+    // Drain the previous async cull if it finished.
+    if let Some(rx) = state.pending_cull.as_ref() {
+        match rx.try_recv() {
+            Ok(cull) => {
+                state.last_cull = Some(cull);
+                state.pending_cull = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.pending_cull = None;
+            }
+        }
+    }
+
     let render_start = Instant::now();
-    let (splat_cb, mut timings) = state
-        .renderer
-        .render_splats_encode(&view, &state.resources, &camera, (w, h));
+    let (splat_cb, mut timings) = if let Some(cull) = state.last_cull.as_ref() {
+        state
+            .renderer
+            .render_splats_encode_with_cull(&view, &state.resources, &camera, (w, h), cull)
+    } else {
+        state
+            .renderer
+            .render_splats_encode(&view, &state.resources, &camera, (w, h))
+    };
     state.last_visible = timings.visible_count;
+
+    // Kick off the next async cull — skip when a cull is in-flight or
+    // the view matrix hasn't changed since the last cull was dispatched.
+    const IMPORTANCE_STATIC: f32 = 1.85;
+    const IMPORTANCE_MOVING: f32 = 3.7;
+    let view_changed = state.last_cull_view.map_or(true, |v| v != camera.view);
+    let needs_refine = !view_changed && state.last_cull_importance > IMPORTANCE_STATIC;
+    if state.pending_cull.is_none() && (view_changed || needs_refine) {
+        let proj00 = camera.proj.x_axis.x;
+        let focal_x = w as f32 * 0.5 * proj00;
+        let importance = if view_changed { IMPORTANCE_MOVING } else { IMPORTANCE_STATIC };
+        let rx = gsplat_render::start_async_cull(
+            state.resources.positions_arc(),
+            state.resources.cull_proxy_arc(),
+            camera.view,
+            focal_x,
+            importance,
+        );
+        state.pending_cull = Some(rx);
+        state.last_cull_view = Some(camera.view);
+        state.last_cull_importance = importance;
+    }
 
     let raw_input = state.egui_state.take_egui_input(state.window.as_ref());
     let full_output = state.egui_ctx.clone().run_ui(raw_input, |ui| {

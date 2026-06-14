@@ -300,8 +300,9 @@ pub struct RenderTimings {
 /// Pre-computed CPU cull + sort output: depth-sorted splat indices ready
 /// for direct upload to `sort_buf`. Produced by [`cpu_cull_and_sort`] /
 /// [`start_async_cull`], consumed by [`Renderer::render_splats_encode_with_cull`].
+#[derive(Clone)]
 pub struct CullResult {
-    pub sort_idx: Vec<u32>,
+    pub sort_idx: Arc<Vec<u32>>,
 }
 
 impl Renderer {
@@ -908,16 +909,13 @@ impl Renderer {
         self.render_splats_encode_inner(view, resources, camera, viewport, None)
     }
 
-    /// Encode splats using a pre-computed [`CullResult`] from
-    /// [`start_async_cull`]. Skips the CPU cull entirely — the caller
-    /// already ran it on a rayon worker.
     pub fn render_splats_encode_with_cull(
         &self,
         view: &wgpu::TextureView,
         resources: &SplatsResources,
         camera: &Camera,
         viewport: (u32, u32),
-        cull: CullResult,
+        cull: &CullResult,
     ) -> (wgpu::CommandBuffer, RenderTimings) {
         self.render_splats_encode_inner(view, resources, camera, viewport, Some(cull))
     }
@@ -929,7 +927,7 @@ impl Renderer {
         resources: &SplatsResources,
         camera: &Camera,
         viewport: (u32, u32),
-        precomputed_cull: Option<CullResult>,
+        precomputed_cull: Option<&CullResult>,
     ) -> (wgpu::CommandBuffer, RenderTimings) {
         use web_time::Instant;
         let positions: &[Vec3] = &resources.positions;
@@ -979,8 +977,7 @@ impl Renderer {
             )
         };
         let (sort_idx, gpu_keys_values, visible) = if let Some(cull) = precomputed_cull {
-            let v = cull.sort_idx.len();
-            (cull.sort_idx, None, v)
+            (Vec::<u32>::new(), None, cull.sort_idx.len())
         } else if use_gpu_cull {
             // CPU stays idle; cull dispatch will write keys+values directly.
             (Vec::<u32>::new(), None, 0usize)
@@ -1073,6 +1070,9 @@ impl Renderer {
                     bytemuck::bytes_of(&(visible as u32)),
                 );
             }
+        } else if let Some(cull) = precomputed_cull {
+            self.queue
+                .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&cull.sort_idx));
         } else {
             self.queue
                 .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&sort_idx));
@@ -2714,9 +2714,9 @@ pub fn cpu_cull_and_sort(
     cull_proxy: &[[f32; 2]],
     view_m: Mat4,
     focal_x: f32,
+    importance_cull: f32,
 ) -> CullResult {
     use rayon::prelude::*;
-    const GPU_IMPORTANCE_CULL: f32 = 1.85;
     const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
     let cull_fn = |(i, p): (usize, &Vec3)| -> Option<u64> {
         cull_pack_opt(
@@ -2724,7 +2724,7 @@ pub fn cpu_cull_and_sort(
             cull_proxy[i],
             focal_x,
             GPU_RADIUS_FLOOR_PX,
-            GPU_IMPORTANCE_CULL,
+            importance_cull,
             i as u32,
         )
     };
@@ -2753,7 +2753,9 @@ pub fn cpu_cull_and_sort(
         };
         (idx, v)
     };
-    CullResult { sort_idx }
+    CullResult {
+        sort_idx: Arc::new(sort_idx),
+    }
 }
 
 /// Spawn a CPU cull + sort on the rayon thread pool and return immediately.
@@ -2765,10 +2767,11 @@ pub fn start_async_cull(
     cull_proxy: Arc<Vec<[f32; 2]>>,
     view_m: Mat4,
     focal_x: f32,
+    importance_cull: f32,
 ) -> mpsc::Receiver<CullResult> {
     let (tx, rx) = mpsc::sync_channel(1);
     rayon::spawn(move || {
-        let result = cpu_cull_and_sort(&positions, &cull_proxy, view_m, focal_x);
+        let result = cpu_cull_and_sort(&positions, &cull_proxy, view_m, focal_x, importance_cull);
         match tx.send(result) {
             Ok(()) => {}
             Err(_e) => log::warn!("async cull receiver dropped"),
