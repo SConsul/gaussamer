@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
@@ -140,18 +140,15 @@ pub struct ProfileCounters {
 pub struct SplatsResources {
     bind_group: wgpu::BindGroup,
     count: u32,
-    /// Per-splat `(world_radius_max, sigmoid_opacity)`. world_radius_max is
-    /// `3 · max(exp(scale))` — an upper bound on the splat's screen radius
-    /// scaled by `focal_x / |view_z|`. Used at frame time to safely pre-cull
-    /// splats the GPU would have rejected via its importance test (accounting
-    /// for the GPU's 0.3 cov2D floor that imposes a ~1.64-px baseline radius).
-    cpu_cull_proxy: Vec<[f32; 2]>,
+    /// Per-splat `(world_radius_max, sigmoid_opacity)`. Arc-wrapped so the
+    /// pipelined async cull can share the slice with rayon workers without
+    /// blocking the main thread.
+    cpu_cull_proxy: Arc<Vec<[f32; 2]>>,
     gbuf: wgpu::Buffer,
-    /// World-space positions kept on CPU for the per-frame depth-sort. Owning
-    /// them lets the caller drop the parsed `Gaussians` once `build_splats_resources`
-    /// returns — sh_rest / rotation / scale / sh_dc / opacity no longer need to
-    /// stay resident.
-    positions: Vec<Vec3>,
+    /// World-space positions kept on CPU for the per-frame depth-sort.
+    /// Arc-wrapped so [`start_async_cull`] can hand a cheap reference to
+    /// rayon workers.
+    positions: Arc<Vec<Vec3>>,
     sh_degree: u8,
     sh_rest_buf: wgpu::Buffer,
     /// Inverse of the scene rotation that was baked into positions+rotations
@@ -179,7 +176,7 @@ pub struct SplatsResources {
     gpu_cull_stuff: Option<GpuCullStuff>,
     /// Tile-raster per-scene state. `Some` iff `Renderer.tile_raster` is on.
     /// Native-only. Storage texture is sized to the *last* viewport rendered;
-    /// `render_splats_to_view_inner` re-creates it on resize.
+    /// `render_splats_encode_inner` re-creates it on resize.
     #[cfg(not(target_arch = "wasm32"))]
     tile_raster_stuff: Option<std::cell::RefCell<TileRasterStuff>>,
     /// LOD per-scene state. `Some` iff `Renderer.lod` is enabled.
@@ -257,6 +254,14 @@ impl SplatsResources {
         &self.positions
     }
 
+    pub fn positions_arc(&self) -> Arc<Vec<Vec3>> {
+        Arc::clone(&self.positions)
+    }
+
+    pub fn cull_proxy_arc(&self) -> Arc<Vec<[f32; 2]>> {
+        Arc::clone(&self.cpu_cull_proxy)
+    }
+
     pub const fn count(&self) -> u32 {
         self.count
     }
@@ -290,6 +295,13 @@ pub struct RenderTimings {
     /// uploaded for drawing. The GPU's own importance / NDC / det cull runs
     /// on this count and may discard more.
     pub visible_count: u32,
+}
+
+/// Pre-computed CPU cull + sort output: depth-sorted splat indices ready
+/// for direct upload to `sort_buf`. Produced by [`cpu_cull_and_sort`] /
+/// [`start_async_cull`], consumed by [`Renderer::render_splats_encode_with_cull`].
+pub struct CullResult {
+    pub sort_idx: Vec<u32>,
 }
 
 impl Renderer {
@@ -718,7 +730,7 @@ impl Renderer {
         SplatsResources {
             bind_group,
             count: count as u32,
-            cpu_cull_proxy,
+            cpu_cull_proxy: Arc::new(cpu_cull_proxy),
             foveated_strength: 0.0,
             gbuf,
             gpu_sort_stuff,
@@ -728,7 +740,7 @@ impl Renderer {
             tile_raster_stuff,
             #[cfg(not(target_arch = "wasm32"))]
             lod_stuff,
-            positions: gaussians.positions.clone(),
+            positions: Arc::new(gaussians.positions.clone()),
             sh_degree: gaussians.sh_degree.get(),
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
@@ -819,11 +831,11 @@ impl Renderer {
         SplatsResources {
             bind_group,
             count: n0 as u32,
-            cpu_cull_proxy,
+            cpu_cull_proxy: Arc::new(cpu_cull_proxy),
             foveated_strength: 0.0,
             gbuf,
             gpu_sort_stuff,
-            positions,
+            positions: Arc::new(positions),
             sh_degree: first.sh_degree.get(),
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
@@ -852,8 +864,8 @@ impl Renderer {
             (offset * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
             bytemuck::cast_slice(&packed),
         );
-        resources.positions.extend_from_slice(&tier.positions);
-        resources.cpu_cull_proxy.extend_from_slice(&cull_proxy);
+        Arc::make_mut(&mut resources.positions).extend_from_slice(&tier.positions);
+        Arc::make_mut(&mut resources.cpu_cull_proxy).extend_from_slice(&cull_proxy);
         resources.count += tier.count() as u32;
     }
 
@@ -876,19 +888,50 @@ impl Renderer {
         camera: &Camera,
         viewport: (u32, u32),
     ) -> RenderTimings {
-        self.render_splats_to_view_inner(view, resources, camera, viewport)
+        let (cb, mut timings) =
+            self.render_splats_encode_inner(view, resources, camera, viewport, None);
+        let submit_start = web_time::Instant::now();
+        self.queue.submit(std::iter::once(cb));
+        let submit_ns = submit_start.elapsed().as_nanos() as u64;
+        timings.submit_ns = submit_ns;
+        timings.total_ns += submit_ns;
+        timings
     }
 
-    #[vor::profile]
-    fn render_splats_to_view_inner(
+    pub fn render_splats_encode(
         &self,
         view: &wgpu::TextureView,
         resources: &SplatsResources,
         camera: &Camera,
         viewport: (u32, u32),
-    ) -> RenderTimings {
+    ) -> (wgpu::CommandBuffer, RenderTimings) {
+        self.render_splats_encode_inner(view, resources, camera, viewport, None)
+    }
+
+    /// Encode splats using a pre-computed [`CullResult`] from
+    /// [`start_async_cull`]. Skips the CPU cull entirely — the caller
+    /// already ran it on a rayon worker.
+    pub fn render_splats_encode_with_cull(
+        &self,
+        view: &wgpu::TextureView,
+        resources: &SplatsResources,
+        camera: &Camera,
+        viewport: (u32, u32),
+        cull: CullResult,
+    ) -> (wgpu::CommandBuffer, RenderTimings) {
+        self.render_splats_encode_inner(view, resources, camera, viewport, Some(cull))
+    }
+
+    #[vor::profile]
+    fn render_splats_encode_inner(
+        &self,
+        view: &wgpu::TextureView,
+        resources: &SplatsResources,
+        camera: &Camera,
+        viewport: (u32, u32),
+        precomputed_cull: Option<CullResult>,
+    ) -> (wgpu::CommandBuffer, RenderTimings) {
         use web_time::Instant;
-        let total_start = Instant::now();
         let positions: &[Vec3] = &resources.positions;
         let (width, height) = viewport;
 
@@ -908,31 +951,16 @@ impl Renderer {
         let _use_tile_raster: bool = false;
 
         let view_m = camera.view;
-        // Importance pre-cull (matches splats.wgsl GPU `radius_px * opacity < 1.75`).
-        // The CPU estimate over-counts splats GPU would draw — actual screen radius
-        // ≤ world-radius * focal / |view_z|, plus the GPU's ~1.64-px baseline from the
-        // 0.3 cov2D floor. We compare against the *minimum* GPU radius (1.64) when the
-        // proxy is small; otherwise the proxy itself. Splats whose worst-case
-        // `radius * opacity < 1.75` are guaranteed to be culled by the GPU.
-        // CPU pre-cull is conservative — GPU's actual radius bound includes
-        // off-axis projection effects we can't easily reproduce. A 1.0-px
-        // threshold (well under the GPU's 1.75 import cull) only cuts splats
-        // that are unambiguously below the visibility floor.
         const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167; // 3 * sqrt(0.3)
         let proj00 = camera.proj.x_axis.x;
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
         let cull_proxy = &resources.cpu_cull_proxy;
         let sort_start = Instant::now();
-        // Path A: GPU radix sort via vendored wgpu_sort. CPU does the cull
-        // (still 2-3 ms on garden) and produces parallel keys + values arrays;
-        // GPU does the actual sort + copies the sorted indices into sort_buf.
-        // Activated by `GSPLAT_GPU_SORT=1` at Renderer init (Renderer.gpu_sorter
-        // is Some). Path B (the historical CPU pdqsort) is unchanged.
         let use_gpu_sort = self.gpu_sorter.is_some() && resources.gpu_sort_stuff.is_some();
         let cull_u64 = |(i, p): (usize, &glam::Vec3)| -> Option<u64> {
             cull_pack_opt(
-                view_m * p.extend(1.0),
+                (view_m * p.extend(1.0)).z,
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
@@ -942,7 +970,7 @@ impl Renderer {
         };
         let cull_split = |(i, p): (usize, &glam::Vec3)| -> Option<(u32, u32)> {
             cull_split_opt(
-                view_m * p.extend(1.0),
+                (view_m * p.extend(1.0)).z,
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
@@ -950,7 +978,10 @@ impl Renderer {
                 i as u32,
             )
         };
-        let (sort_idx, gpu_keys_values, visible) = if use_gpu_cull {
+        let (sort_idx, gpu_keys_values, visible) = if let Some(cull) = precomputed_cull {
+            let v = cull.sort_idx.len();
+            (cull.sort_idx, None, v)
+        } else if use_gpu_cull {
             // CPU stays idle; cull dispatch will write keys+values directly.
             (Vec::<u32>::new(), None, 0usize)
         } else if use_gpu_sort {
@@ -1327,25 +1358,23 @@ impl Renderer {
             pass.draw(0..6, 0..visible as u32);
         }
         let encode_elapsed = encode_start.elapsed();
-        let submit_start = Instant::now();
-        self.queue.submit(std::iter::once(encoder.finish()));
-        let submit_elapsed = submit_start.elapsed();
-        // With GPU cull, the CPU never learns the real visible count without
-        // a readback (which would defeat the throughput win). Report the
-        // total splat count fed to the cull so bench dashboards have a stable
-        // number; `cpu_cull_pct` shown by bench will read 0% in this mode.
         let reported_visible = if use_gpu_cull {
             resources.count
         } else {
             visible as u32
         };
-        RenderTimings {
-            encode_ns: encode_elapsed.as_nanos() as u64,
-            sort_ns: sort_elapsed.as_nanos() as u64,
-            submit_ns: submit_elapsed.as_nanos() as u64,
-            total_ns: total_start.elapsed().as_nanos() as u64,
-            visible_count: reported_visible,
-        }
+        let sort_ns = sort_elapsed.as_nanos() as u64;
+        let encode_ns = encode_elapsed.as_nanos() as u64;
+        (
+            encoder.finish(),
+            RenderTimings {
+                encode_ns,
+                sort_ns,
+                submit_ns: 0,
+                total_ns: sort_ns + encode_ns,
+                visible_count: reported_visible,
+            },
+        )
     }
 
     /// `true` if the device supports VS atomic counters (and thus
@@ -1393,7 +1422,7 @@ impl Renderer {
         let cull_proxy = &resources.cpu_cull_proxy;
         let cull = |(i, p): (usize, &Vec3)| -> Option<u64> {
             cull_pack_opt(
-                view_m * p.extend(1.0),
+                (view_m * p.extend(1.0)).z,
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
@@ -2678,6 +2707,76 @@ fn rebuild_tile_render_target(
     stuff.init_workgroups = num_tiles.div_ceil(TILE_BLOCK);
 }
 
+/// Run the CPU importance cull + depth sort. Returns sorted splat indices
+/// ready for direct upload to the GPU sort buffer.
+pub fn cpu_cull_and_sort(
+    positions: &[Vec3],
+    cull_proxy: &[[f32; 2]],
+    view_m: Mat4,
+    focal_x: f32,
+) -> CullResult {
+    use rayon::prelude::*;
+    const GPU_IMPORTANCE_CULL: f32 = 1.85;
+    const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
+    let cull_fn = |(i, p): (usize, &Vec3)| -> Option<u64> {
+        cull_pack_opt(
+            (view_m * p.extend(1.0)).z,
+            cull_proxy[i],
+            focal_x,
+            GPU_RADIUS_FLOOR_PX,
+            GPU_IMPORTANCE_CULL,
+            i as u32,
+        )
+    };
+    let (sort_idx, _v) = if positions.len() < 100_000 {
+        let mut pairs: Vec<u64> = positions.iter().enumerate().filter_map(cull_fn).collect();
+        pairs.sort_unstable();
+        let v = pairs.len();
+        let idx: Vec<u32> = pairs.iter().map(|p| *p as u32).collect();
+        (idx, v)
+    } else {
+        let mut pairs: Vec<u64> = positions
+            .par_iter()
+            .enumerate()
+            .filter_map(cull_fn)
+            .collect();
+        let v = pairs.len();
+        if v < 100_000 {
+            pairs.sort_unstable();
+        } else {
+            pairs.par_sort_unstable();
+        }
+        let idx: Vec<u32> = if v < 200_000 {
+            pairs.iter().map(|p| *p as u32).collect()
+        } else {
+            pairs.par_iter().map(|p| *p as u32).collect()
+        };
+        (idx, v)
+    };
+    CullResult { sort_idx }
+}
+
+/// Spawn a CPU cull + sort on the rayon thread pool and return immediately.
+/// The receiver delivers the [`CullResult`] once the workers finish.
+/// Frame N draws with frame N-1's result while the current cull runs in
+/// the background.
+pub fn start_async_cull(
+    positions: Arc<Vec<Vec3>>,
+    cull_proxy: Arc<Vec<[f32; 2]>>,
+    view_m: Mat4,
+    focal_x: f32,
+) -> mpsc::Receiver<CullResult> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    rayon::spawn(move || {
+        let result = cpu_cull_and_sort(&positions, &cull_proxy, view_m, focal_x);
+        match tx.send(result) {
+            Ok(()) => {}
+            Err(_e) => log::warn!("async cull receiver dropped"),
+        }
+    });
+    rx
+}
+
 fn build_per_splat_arrays(gaussians: &Gaussians) -> (Vec<GaussianGpu>, Vec<[f32; 2]>) {
     let count = gaussians.count();
     use rayon::prelude::*;
@@ -2728,53 +2827,53 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
 
 /// Same as [`cull_pack_opt`] but returns `(depth_key_u32, idx_u32)` instead of
 /// a packed `u64`. The GPU radix sort path wants the two arrays split.
+/// Division-free importance cull. The original test is:
+///   `max(world_radius * focal / (-z) * safety, floor) * opacity >= threshold`
+/// Rearranged into two branch tests — no division, no `max`:
+///   `floor * opacity >= threshold`  (z-independent fast path for opaque splats)
+///   OR  `world_radius * focal * safety * opacity >= threshold * (-z)`
+/// Depth key: z < -0.01 guarantees the sign bit is set, so
+/// `depth_bits_to_sortable_u32` always takes the `!bits` branch — inlined.
 fn cull_split_opt(
-    view_pos: glam::Vec4,
+    view_z: f32,
     cull_proxy: [f32; 2],
     focal_x: f32,
     gpu_radius_floor_px: f32,
     importance_cull: f32,
     idx: u32,
 ) -> Option<(u32, u32)> {
-    let z = view_pos.z;
-    if z >= -0.01 {
+    if view_z >= -0.01 {
         return None;
     }
     let [world_radius_max, opacity] = cull_proxy;
-    const OFF_AXIS_SAFETY: f32 = 1.75;
-    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z) * OFF_AXIS_SAFETY;
-    let upper_importance = proxy_screen_radius.max(gpu_radius_floor_px) * opacity;
-    if upper_importance < importance_cull {
-        return None;
+    if gpu_radius_floor_px * opacity < importance_cull {
+        const OFF_AXIS_SAFETY: f32 = 1.75;
+        if world_radius_max * focal_x * OFF_AXIS_SAFETY * opacity < importance_cull * (-view_z) {
+            return None;
+        }
     }
-    Some((depth_bits_to_sortable_u32(z.to_bits()), idx))
+    Some((!view_z.to_bits(), idx))
 }
 
 fn cull_pack_opt(
-    view_pos: glam::Vec4,
+    view_z: f32,
     cull_proxy: [f32; 2],
     focal_x: f32,
     gpu_radius_floor_px: f32,
     importance_cull: f32,
     idx: u32,
 ) -> Option<u64> {
-    let z = view_pos.z;
-    if z >= -0.01 {
+    if view_z >= -0.01 {
         return None;
     }
     let [world_radius_max, opacity] = cull_proxy;
-    // The base proxy is `world_radius_max * focal_x / |z|`, which assumes an
-    // on-axis Jacobian. Off-axis splats see additional shear: |J|_op grows by
-    // up to sqrt(1 + (x/z)² + (y/z)²). For splats inside the coarse-NDC slack
-    // (±1.5·w), that factor is ≤ sqrt(1 + 2·2.25) ≈ 2.35; a 1.5× multiplier
-    // is enough to be a safe upper bound for the typical visible cone.
-    const OFF_AXIS_SAFETY: f32 = 1.75;
-    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z) * OFF_AXIS_SAFETY;
-    let upper_importance = proxy_screen_radius.max(gpu_radius_floor_px) * opacity;
-    if upper_importance < importance_cull {
-        return None;
+    if gpu_radius_floor_px * opacity < importance_cull {
+        const OFF_AXIS_SAFETY: f32 = 1.75;
+        if world_radius_max * focal_x * OFF_AXIS_SAFETY * opacity < importance_cull * (-view_z) {
+            return None;
+        }
     }
-    Some(pack_depth_idx(z, idx))
+    Some(pack_depth_idx(view_z, idx))
 }
 
 /// Pack (depth: f32, idx: u32) into a u64 whose natural ordering matches

@@ -419,6 +419,7 @@ struct State {
     /// Last value set on `resources.foveated_strength`; rendered in HUD.
     foveated_strength: f32,
     frame_history: VecDeque<FrameRecord>,
+    last_visible: u32,
     frame_stats: FrameStats,
     gaussians: Gaussians,
     /// Wall-time measurements captured during `App::resumed` — surfaced in
@@ -798,6 +799,7 @@ async fn build_state(
         foveated_strength: 0.0,
         frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
         frame_stats: FrameStats::new(),
+        last_visible: 0,
         gaussians,
         io_timings,
         bench: bench.map(|spec| BenchState::new(spec, orbit.yaw)),
@@ -1283,51 +1285,10 @@ fn redraw(state: &mut State) {
         .set_foveated_strength(state.foveated_strength);
 
     let render_start = Instant::now();
-    let timings = state
+    let (splat_cb, mut timings) = state
         .renderer
-        .render_splats_to_view(&view, &state.resources, &camera, (w, h));
-    let render_total_ns = render_start.elapsed().as_nanos() as u64;
-
-    if !state.flame.is_paused() {
-        state.flame.tick();
-        let record = FrameRecord {
-            encode_ms: timings.encode_ns as f64 / 1e6,
-            sh_degree: state.gaussians.sh_degree.get(),
-            sort_ms: timings.sort_ns as f64 / 1e6,
-            submit_ms: timings.submit_ns as f64 / 1e6,
-            visible: timings.visible_count,
-        };
-        if state.frame_history.len() >= FRAME_HISTORY_LEN {
-            state.frame_history.pop_front();
-        }
-        state.frame_history.push_back(record);
-    }
-
-    // Bench mode: record timed-range frames + emit stats once we hit the
-    // target count. We sample `render_total_ns` (CPU wall-time around
-    // `render_splats_to_view`) since that captures both the encode + the
-    // synchronous part of submit; vsync gating shows up only in
-    // `frame_ms`, which the egui sidebar already exposes.
-    if let Some(bench) = state.bench.as_mut()
-        && !bench.done
-    {
-        let warmup = bench.spec.warmup;
-        let timed = bench.spec.timed;
-        if bench.frame_idx >= warmup && bench.frame_idx < warmup + timed {
-            bench.samples.push(BenchSample {
-                total_ms: render_total_ns as f64 / 1e6,
-                sort_ms: timings.sort_ns as f64 / 1e6,
-                encode_ms: timings.encode_ns as f64 / 1e6,
-                submit_ms: timings.submit_ns as f64 / 1e6,
-                visible: timings.visible_count,
-            });
-        }
-        bench.frame_idx += 1;
-        if bench.frame_idx >= warmup + timed {
-            emit_bench_results(bench);
-            bench.done = true;
-        }
-    }
+        .render_splats_encode(&view, &state.resources, &camera, (w, h));
+    state.last_visible = timings.visible_count;
 
     let raw_input = state.egui_state.take_egui_input(state.window.as_ref());
     let full_output = state.egui_ctx.clone().run_ui(raw_input, |ui| {
@@ -1389,11 +1350,51 @@ fn redraw(state: &mut State) {
     for id in &full_output.textures_delta.free {
         state.egui_renderer.free_texture(id);
     }
+    let submit_start = Instant::now();
     state
         .renderer
         .queue()
-        .submit(std::iter::once(encoder.finish()));
+        .submit([splat_cb, encoder.finish()]);
+    timings.submit_ns = submit_start.elapsed().as_nanos() as u64;
+    let render_total_ns = render_start.elapsed().as_nanos() as u64;
+    timings.total_ns = render_total_ns;
     frame.present();
+
+    if !state.flame.is_paused() {
+        state.flame.tick();
+        let record = FrameRecord {
+            encode_ms: timings.encode_ns as f64 / 1e6,
+            sh_degree: state.gaussians.sh_degree.get(),
+            sort_ms: timings.sort_ns as f64 / 1e6,
+            submit_ms: timings.submit_ns as f64 / 1e6,
+            visible: timings.visible_count,
+        };
+        if state.frame_history.len() >= FRAME_HISTORY_LEN {
+            state.frame_history.pop_front();
+        }
+        state.frame_history.push_back(record);
+    }
+
+    if let Some(bench) = state.bench.as_mut()
+        && !bench.done
+    {
+        let warmup = bench.spec.warmup;
+        let timed = bench.spec.timed;
+        if bench.frame_idx >= warmup && bench.frame_idx < warmup + timed {
+            bench.samples.push(BenchSample {
+                total_ms: render_total_ns as f64 / 1e6,
+                sort_ms: timings.sort_ns as f64 / 1e6,
+                encode_ms: timings.encode_ns as f64 / 1e6,
+                submit_ms: timings.submit_ns as f64 / 1e6,
+                visible: timings.visible_count,
+            });
+        }
+        bench.frame_idx += 1;
+        if bench.frame_idx >= warmup + timed {
+            emit_bench_results(bench);
+            bench.done = true;
+        }
+    }
 
     log_on_glass(state);
 
@@ -1473,7 +1474,8 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
             ui.label(egui::RichText::new(format!("{fps:5.1} FPS")).strong());
             ui.label(format!("frame {frame_ms:5.2} ms"));
             ui.label(format!(
-                "splats {:.2}M",
+                "splats ({:.2}M/{:.2}M)",
+                state.last_visible as f64 / 1e6,
                 state.resources.count() as f64 / 1e6,
             ));
             ui.label(format!("sh{}", state.gaussians.sh_degree.get()));
