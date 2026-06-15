@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
@@ -57,6 +57,22 @@ pub struct Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     lod: Option<LodPipelines>,
     output_format: wgpu::TextureFormat,
+    #[cfg(target_arch = "wasm32")]
+    blit_layout: wgpu::BindGroupLayout,
+    #[cfg(target_arch = "wasm32")]
+    blit_pipeline: wgpu::RenderPipeline,
+    #[cfg(target_arch = "wasm32")]
+    blit_sampler: wgpu::Sampler,
+    /// Compute pre-pass: projects per-instance data (covariance, SH, conic) once
+    /// instead of 6× per quad vertex. The thin VS reads from the prepass buffer.
+    #[cfg(target_arch = "wasm32")]
+    prepass_compute_layout: wgpu::BindGroupLayout,
+    #[cfg(target_arch = "wasm32")]
+    prepass_compute_pipeline: wgpu::ComputePipeline,
+    #[cfg(target_arch = "wasm32")]
+    prepass_render_layout: wgpu::BindGroupLayout,
+    #[cfg(target_arch = "wasm32")]
+    prepass_render_pipeline: wgpu::RenderPipeline,
     /// `Some` when the device has `VERTEX_WRITABLE_STORAGE`; required to write
     /// atomic counters from VS. Viewers running on browsers without that feature
     /// (WebGPU base spec doesn't include it) keep this as `None` and call sites
@@ -140,18 +156,15 @@ pub struct ProfileCounters {
 pub struct SplatsResources {
     bind_group: wgpu::BindGroup,
     count: u32,
-    /// Per-splat `(world_radius_max, sigmoid_opacity)`. world_radius_max is
-    /// `3 · max(exp(scale))` — an upper bound on the splat's screen radius
-    /// scaled by `focal_x / |view_z|`. Used at frame time to safely pre-cull
-    /// splats the GPU would have rejected via its importance test (accounting
-    /// for the GPU's 0.3 cov2D floor that imposes a ~1.64-px baseline radius).
-    cpu_cull_proxy: Vec<[f32; 2]>,
+    /// Per-splat `(world_radius_max, sigmoid_opacity)`. Arc-wrapped so the
+    /// pipelined async cull can share the slice with rayon workers without
+    /// blocking the main thread.
+    cpu_cull_proxy: Arc<Vec<[f32; 2]>>,
     gbuf: wgpu::Buffer,
-    /// World-space positions kept on CPU for the per-frame depth-sort. Owning
-    /// them lets the caller drop the parsed `Gaussians` once `build_splats_resources`
-    /// returns — sh_rest / rotation / scale / sh_dc / opacity no longer need to
-    /// stay resident.
-    positions: Vec<Vec3>,
+    /// World-space positions kept on CPU for the per-frame depth-sort.
+    /// Arc-wrapped so [`start_async_cull`] can hand a cheap reference to
+    /// rayon workers.
+    positions: Arc<Vec<Vec3>>,
     sh_degree: u8,
     sh_rest_buf: wgpu::Buffer,
     /// Inverse of the scene rotation that was baked into positions+rotations
@@ -179,12 +192,25 @@ pub struct SplatsResources {
     gpu_cull_stuff: Option<GpuCullStuff>,
     /// Tile-raster per-scene state. `Some` iff `Renderer.tile_raster` is on.
     /// Native-only. Storage texture is sized to the *last* viewport rendered;
-    /// `render_splats_to_view_inner` re-creates it on resize.
+    /// `render_splats_encode_inner` re-creates it on resize.
     #[cfg(not(target_arch = "wasm32"))]
     tile_raster_stuff: Option<std::cell::RefCell<TileRasterStuff>>,
     /// LOD per-scene state. `Some` iff `Renderer.lod` is enabled.
     #[cfg(not(target_arch = "wasm32"))]
     lod_stuff: Option<LodStuff>,
+    /// Double-buffered compute pre-pass (64 B/splat). Alternating frames use
+    /// slot 0 vs 1 to avoid a write-after-read stall between the compute pass
+    /// (writes prepass_buf) and the previous frame's render pass (reads it).
+    #[cfg(target_arch = "wasm32")]
+    prepass_bufs: [wgpu::Buffer; 2],
+    #[cfg(target_arch = "wasm32")]
+    prepass_compute_bgs: [wgpu::BindGroup; 2],
+    #[cfg(target_arch = "wasm32")]
+    prepass_frame: std::cell::Cell<u32>,
+    #[cfg(target_arch = "wasm32")]
+    prepass_params_buf: wgpu::Buffer,
+    #[cfg(target_arch = "wasm32")]
+    prepass_render_bgs: [wgpu::BindGroup; 2],
     sort_buf: wgpu::Buffer,
     ubo: wgpu::Buffer,
 }
@@ -257,6 +283,14 @@ impl SplatsResources {
         &self.positions
     }
 
+    pub fn positions_arc(&self) -> Arc<Vec<Vec3>> {
+        Arc::clone(&self.positions)
+    }
+
+    pub fn cull_proxy_arc(&self) -> Arc<Vec<[f32; 2]>> {
+        Arc::clone(&self.cpu_cull_proxy)
+    }
+
     pub const fn count(&self) -> u32 {
         self.count
     }
@@ -290,6 +324,14 @@ pub struct RenderTimings {
     /// uploaded for drawing. The GPU's own importance / NDC / det cull runs
     /// on this count and may discard more.
     pub visible_count: u32,
+}
+
+/// Pre-computed CPU cull + sort output: depth-sorted splat indices ready
+/// for direct upload to `sort_buf`. Produced by [`cpu_cull_and_sort`] /
+/// [`start_async_cull`], consumed by [`Renderer::render_splats_encode_with_cull`].
+#[derive(Clone)]
+pub struct CullResult {
+    pub sort_idx: Arc<Vec<u32>>,
 }
 
 impl Renderer {
@@ -519,6 +561,18 @@ impl Renderer {
         let lod = (gpu_cull.is_some() && cfg!(feature = "lod"))
             .then(|| build_lod_pipelines(&device, output_format_for_pipeline));
 
+        #[cfg(target_arch = "wasm32")]
+        let (blit_layout, blit_pipeline, blit_sampler) =
+            build_blit_pipeline(&device, output_format_for_pipeline);
+
+        #[cfg(target_arch = "wasm32")]
+        let (
+            prepass_compute_layout,
+            prepass_compute_pipeline,
+            prepass_render_layout,
+            prepass_render_pipeline,
+        ) = build_prepass_pipelines(&device, output_format_for_pipeline);
+
         Self {
             centers_pipeline,
             centers_uniform_layout,
@@ -531,11 +585,48 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             lod,
             output_format,
+            #[cfg(target_arch = "wasm32")]
+            blit_layout,
+            #[cfg(target_arch = "wasm32")]
+            blit_pipeline,
+            #[cfg(target_arch = "wasm32")]
+            blit_sampler,
+            #[cfg(target_arch = "wasm32")]
+            prepass_compute_layout,
+            #[cfg(target_arch = "wasm32")]
+            prepass_compute_pipeline,
+            #[cfg(target_arch = "wasm32")]
+            prepass_render_layout,
+            #[cfg(target_arch = "wasm32")]
+            prepass_render_pipeline,
             profile,
             queue,
             splats_layout,
             splats_pipeline,
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn create_blit_bind_group(&self, src_view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit.bind_group"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+            ],
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn blit_pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.blit_pipeline
     }
 
     /// Streaming-load fast path: replace just the `sh_rest_buf` (and
@@ -587,6 +678,22 @@ impl Renderer {
                 },
             ],
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (compute_bgs, render_bgs) = build_prepass_bind_groups(
+                &self.device,
+                &self.prepass_compute_layout,
+                &self.prepass_render_layout,
+                &resources.ubo,
+                &resources.gbuf,
+                &resources.sort_buf,
+                &resources.sh_rest_buf,
+                &resources.prepass_bufs,
+                &resources.prepass_params_buf,
+            );
+            resources.prepass_compute_bgs = compute_bgs;
+            resources.prepass_render_bgs = render_bgs;
+        }
         resources.sh_degree = sh_degree.get();
     }
 
@@ -715,10 +822,43 @@ impl Renderer {
             _ => None,
         };
 
+        #[cfg(target_arch = "wasm32")]
+        let prepass_bufs = std::array::from_fn(|i| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if i == 0 {
+                    "prepass.buf.0"
+                } else {
+                    "prepass.buf.1"
+                }),
+                size: (count as u64) * 64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
+        #[cfg(target_arch = "wasm32")]
+        let prepass_params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("prepass.params"),
+            size: std::mem::size_of::<PrepassParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        #[cfg(target_arch = "wasm32")]
+        let (prepass_compute_bgs, prepass_render_bgs) = build_prepass_bind_groups(
+            &self.device,
+            &self.prepass_compute_layout,
+            &self.prepass_render_layout,
+            &ubo,
+            &gbuf,
+            &sort_buf,
+            &sh_rest_buf,
+            &prepass_bufs,
+            &prepass_params_buf,
+        );
+
         SplatsResources {
             bind_group,
             count: count as u32,
-            cpu_cull_proxy,
+            cpu_cull_proxy: Arc::new(cpu_cull_proxy),
             foveated_strength: 0.0,
             gbuf,
             gpu_sort_stuff,
@@ -728,7 +868,17 @@ impl Renderer {
             tile_raster_stuff,
             #[cfg(not(target_arch = "wasm32"))]
             lod_stuff,
-            positions: gaussians.positions.clone(),
+            positions: Arc::new(gaussians.positions.clone()),
+            #[cfg(target_arch = "wasm32")]
+            prepass_bufs,
+            #[cfg(target_arch = "wasm32")]
+            prepass_compute_bgs,
+            #[cfg(target_arch = "wasm32")]
+            prepass_frame: std::cell::Cell::new(0),
+            #[cfg(target_arch = "wasm32")]
+            prepass_params_buf,
+            #[cfg(target_arch = "wasm32")]
+            prepass_render_bgs,
             sh_degree: gaussians.sh_degree.get(),
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
@@ -814,16 +964,50 @@ impl Renderer {
             .gpu_sorter
             .as_ref()
             .map(|s| s.create_sort_stuff(&self.device, capacity));
+        let prepass_bufs = std::array::from_fn(|i| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if i == 0 {
+                    "prepass.buf.0"
+                } else {
+                    "prepass.buf.1"
+                }),
+                size: (capacity as u64) * 64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
+        let prepass_params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("prepass.params"),
+            size: std::mem::size_of::<PrepassParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (prepass_compute_bgs, prepass_render_bgs) = build_prepass_bind_groups(
+            &self.device,
+            &self.prepass_compute_layout,
+            &self.prepass_render_layout,
+            &ubo,
+            &gbuf,
+            &sort_buf,
+            &sh_rest_buf,
+            &prepass_bufs,
+            &prepass_params_buf,
+        );
         let mut positions = Vec::with_capacity(capacity);
         positions.extend_from_slice(&first.positions);
         SplatsResources {
             bind_group,
             count: n0 as u32,
-            cpu_cull_proxy,
+            cpu_cull_proxy: Arc::new(cpu_cull_proxy),
             foveated_strength: 0.0,
             gbuf,
             gpu_sort_stuff,
-            positions,
+            positions: Arc::new(positions),
+            prepass_bufs,
+            prepass_compute_bgs,
+            prepass_frame: std::cell::Cell::new(0),
+            prepass_params_buf,
+            prepass_render_bgs,
             sh_degree: first.sh_degree.get(),
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
@@ -852,8 +1036,8 @@ impl Renderer {
             (offset * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
             bytemuck::cast_slice(&packed),
         );
-        resources.positions.extend_from_slice(&tier.positions);
-        resources.cpu_cull_proxy.extend_from_slice(&cull_proxy);
+        Arc::make_mut(&mut resources.positions).extend_from_slice(&tier.positions);
+        Arc::make_mut(&mut resources.cpu_cull_proxy).extend_from_slice(&cull_proxy);
         resources.count += tier.count() as u32;
     }
 
@@ -876,19 +1060,49 @@ impl Renderer {
         camera: &Camera,
         viewport: (u32, u32),
     ) -> RenderTimings {
-        self.render_splats_to_view_inner(view, resources, camera, viewport)
+        let (cb, mut timings) =
+            self.render_splats_encode_inner(view, resources, camera, viewport, None, true);
+        let submit_start = web_time::Instant::now();
+        self.queue.submit(std::iter::once(cb));
+        let submit_ns = submit_start.elapsed().as_nanos() as u64;
+        timings.submit_ns = submit_ns;
+        timings.total_ns += submit_ns;
+        timings
     }
 
-    #[vor::profile]
-    fn render_splats_to_view_inner(
+    pub fn render_splats_encode(
         &self,
         view: &wgpu::TextureView,
         resources: &SplatsResources,
         camera: &Camera,
         viewport: (u32, u32),
-    ) -> RenderTimings {
+    ) -> (wgpu::CommandBuffer, RenderTimings) {
+        self.render_splats_encode_inner(view, resources, camera, viewport, None, true)
+    }
+
+    pub fn render_splats_encode_with_cull(
+        &self,
+        view: &wgpu::TextureView,
+        resources: &SplatsResources,
+        camera: &Camera,
+        viewport: (u32, u32),
+        cull: &CullResult,
+        sort_dirty: bool,
+    ) -> (wgpu::CommandBuffer, RenderTimings) {
+        self.render_splats_encode_inner(view, resources, camera, viewport, Some(cull), sort_dirty)
+    }
+
+    #[vor::profile]
+    fn render_splats_encode_inner(
+        &self,
+        view: &wgpu::TextureView,
+        resources: &SplatsResources,
+        camera: &Camera,
+        viewport: (u32, u32),
+        precomputed_cull: Option<&CullResult>,
+        sort_dirty: bool,
+    ) -> (wgpu::CommandBuffer, RenderTimings) {
         use web_time::Instant;
-        let total_start = Instant::now();
         let positions: &[Vec3] = &resources.positions;
         let (width, height) = viewport;
 
@@ -908,49 +1122,40 @@ impl Renderer {
         let _use_tile_raster: bool = false;
 
         let view_m = camera.view;
-        // Importance pre-cull (matches splats.wgsl GPU `radius_px * opacity < 1.75`).
-        // The CPU estimate over-counts splats GPU would draw — actual screen radius
-        // ≤ world-radius * focal / |view_z|, plus the GPU's ~1.64-px baseline from the
-        // 0.3 cov2D floor. We compare against the *minimum* GPU radius (1.64) when the
-        // proxy is small; otherwise the proxy itself. Splats whose worst-case
-        // `radius * opacity < 1.75` are guaranteed to be culled by the GPU.
-        // CPU pre-cull is conservative — GPU's actual radius bound includes
-        // off-axis projection effects we can't easily reproduce. A 1.0-px
-        // threshold (well under the GPU's 1.75 import cull) only cuts splats
-        // that are unambiguously below the visibility floor.
         const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167; // 3 * sqrt(0.3)
         let proj00 = camera.proj.x_axis.x;
+        let proj11 = camera.proj.y_axis.y;
+        let frustum = (proj00, proj11);
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
         let cull_proxy = &resources.cpu_cull_proxy;
         let sort_start = Instant::now();
-        // Path A: GPU radix sort via vendored wgpu_sort. CPU does the cull
-        // (still 2-3 ms on garden) and produces parallel keys + values arrays;
-        // GPU does the actual sort + copies the sorted indices into sort_buf.
-        // Activated by `GSPLAT_GPU_SORT=1` at Renderer init (Renderer.gpu_sorter
-        // is Some). Path B (the historical CPU pdqsort) is unchanged.
         let use_gpu_sort = self.gpu_sorter.is_some() && resources.gpu_sort_stuff.is_some();
         let cull_u64 = |(i, p): (usize, &glam::Vec3)| -> Option<u64> {
             cull_pack_opt(
-                view_m * p.extend(1.0),
+                (view_m * p.extend(1.0)).truncate(),
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
                 GPU_IMPORTANCE_CULL,
+                frustum,
                 i as u32,
             )
         };
         let cull_split = |(i, p): (usize, &glam::Vec3)| -> Option<(u32, u32)> {
             cull_split_opt(
-                view_m * p.extend(1.0),
+                (view_m * p.extend(1.0)).truncate(),
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
                 GPU_IMPORTANCE_CULL,
+                frustum,
                 i as u32,
             )
         };
-        let (sort_idx, gpu_keys_values, visible) = if use_gpu_cull {
+        let (sort_idx, gpu_keys_values, visible) = if let Some(cull) = precomputed_cull {
+            (Vec::<u32>::new(), None, cull.sort_idx.len())
+        } else if use_gpu_cull {
             // CPU stays idle; cull dispatch will write keys+values directly.
             (Vec::<u32>::new(), None, 0usize)
         } else if use_gpu_sort {
@@ -1040,6 +1245,14 @@ impl Renderer {
                     &sort_stuff.sorter_uni,
                     0,
                     bytemuck::bytes_of(&(visible as u32)),
+                );
+            }
+        } else if let Some(cull) = precomputed_cull {
+            if sort_dirty {
+                self.queue.write_buffer(
+                    &resources.sort_buf,
+                    0,
+                    bytemuck::cast_slice(&cull.sort_idx),
                 );
             }
         } else {
@@ -1306,46 +1519,83 @@ impl Renderer {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("splats"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(BG),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.splats_pipeline);
-            pass.set_bind_group(0, &resources.bind_group, &[]);
-            pass.draw(0..6, 0..visible as u32);
+            if visible > 0 {
+                let slot = (resources.prepass_frame.get() & 1) as usize;
+                resources
+                    .prepass_frame
+                    .set(resources.prepass_frame.get().wrapping_add(1));
+                self.queue.write_buffer(
+                    &resources.prepass_params_buf,
+                    0,
+                    bytemuck::bytes_of(&PrepassParams {
+                        visible: visible as u32,
+                    }),
+                );
+                {
+                    let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("prepass"),
+                        timestamp_writes: None,
+                    });
+                    cp.set_pipeline(&self.prepass_compute_pipeline);
+                    cp.set_bind_group(0, &resources.prepass_compute_bgs[slot], &[]);
+                    cp.dispatch_workgroups((visible as u32).div_ceil(256), 1, 1);
+                }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("splats_prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(BG),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.prepass_render_pipeline);
+                pass.set_bind_group(0, &resources.prepass_render_bgs[slot], &[]);
+                pass.draw(0..6, 0..visible as u32);
+            } else {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("splats_clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(BG),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
         }
         let encode_elapsed = encode_start.elapsed();
-        let submit_start = Instant::now();
-        self.queue.submit(std::iter::once(encoder.finish()));
-        let submit_elapsed = submit_start.elapsed();
-        // With GPU cull, the CPU never learns the real visible count without
-        // a readback (which would defeat the throughput win). Report the
-        // total splat count fed to the cull so bench dashboards have a stable
-        // number; `cpu_cull_pct` shown by bench will read 0% in this mode.
         let reported_visible = if use_gpu_cull {
             resources.count
         } else {
             visible as u32
         };
-        RenderTimings {
-            encode_ns: encode_elapsed.as_nanos() as u64,
-            sort_ns: sort_elapsed.as_nanos() as u64,
-            submit_ns: submit_elapsed.as_nanos() as u64,
-            total_ns: total_start.elapsed().as_nanos() as u64,
-            visible_count: reported_visible,
-        }
+        let sort_ns = sort_elapsed.as_nanos() as u64;
+        let encode_ns = encode_elapsed.as_nanos() as u64;
+        (
+            encoder.finish(),
+            RenderTimings {
+                encode_ns,
+                sort_ns,
+                submit_ns: 0,
+                total_ns: sort_ns + encode_ns,
+                visible_count: reported_visible,
+            },
+        )
     }
 
     /// `true` if the device supports VS atomic counters (and thus
@@ -1387,17 +1637,20 @@ impl Renderer {
         let (width, height) = viewport;
         let view_m = camera.view;
         let proj00 = camera.proj.x_axis.x;
+        let proj11 = camera.proj.y_axis.y;
+        let frustum = (proj00, proj11);
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
         const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
         let cull_proxy = &resources.cpu_cull_proxy;
         let cull = |(i, p): (usize, &Vec3)| -> Option<u64> {
             cull_pack_opt(
-                view_m * p.extend(1.0),
+                (view_m * p.extend(1.0)).truncate(),
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
                 GPU_IMPORTANCE_CULL,
+                frustum,
                 i as u32,
             )
         };
@@ -1830,6 +2083,280 @@ impl From<(&Camera, [f32; 2], u8, Mat4, f32)> for SplatsCameraUbo {
             foveated_strength,
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_blit_pipeline(
+    device: &wgpu::Device,
+    output_format: wgpu::TextureFormat,
+) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline, wgpu::Sampler) {
+    let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/blit.wgsl"));
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("blit.layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("blit.pipeline_layout"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("blit"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: output_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        cache: None,
+        multiview_mask: None,
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("blit.sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    (layout, pipeline, sampler)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PrepassParams {
+    visible: u32,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_prepass_pipelines(
+    device: &wgpu::Device,
+    output_format: wgpu::TextureFormat,
+) -> (
+    wgpu::BindGroupLayout,
+    wgpu::ComputePipeline,
+    wgpu::BindGroupLayout,
+    wgpu::RenderPipeline,
+) {
+    let storage_ro = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let uniform = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("prepass.compute.bgl"),
+        entries: &[
+            uniform(0),
+            storage_ro(1),
+            storage_ro(2),
+            storage_ro(3),
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            uniform(5),
+        ],
+    });
+    let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("prepass.compute"),
+        layout: Some(
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("prepass.compute.pl"),
+                bind_group_layouts: &[Some(&compute_layout)],
+                immediate_size: 0,
+            }),
+        ),
+        module: &device.create_shader_module(wgpu::include_wgsl!("shaders/prepass.wgsl")),
+        entry_point: Some("main"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+
+    let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("prepass.render.bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let render_shader =
+        device.create_shader_module(wgpu::include_wgsl!("shaders/splats_prepass.wgsl"));
+    let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("splats_prepass"),
+        layout: Some(
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("prepass.render.pl"),
+                bind_group_layouts: &[Some(&render_layout)],
+                immediate_size: 0,
+            }),
+        ),
+        vertex: wgpu::VertexState {
+            module: &render_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &render_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: output_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        cache: None,
+        multiview_mask: None,
+    });
+    (
+        compute_layout,
+        compute_pipeline,
+        render_layout,
+        render_pipeline,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_prepass_bind_groups(
+    device: &wgpu::Device,
+    compute_layout: &wgpu::BindGroupLayout,
+    render_layout: &wgpu::BindGroupLayout,
+    ubo: &wgpu::Buffer,
+    gbuf: &wgpu::Buffer,
+    sort_buf: &wgpu::Buffer,
+    sh_rest_buf: &wgpu::Buffer,
+    prepass_bufs: &[wgpu::Buffer; 2],
+    params_buf: &wgpu::Buffer,
+) -> ([wgpu::BindGroup; 2], [wgpu::BindGroup; 2]) {
+    let mk = |i: usize| {
+        let compute_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("prepass.compute.bg"),
+            layout: compute_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: sort_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: sh_rest_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: prepass_bufs[i].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("prepass.render.bg"),
+            layout: render_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: prepass_bufs[i].as_entire_binding(),
+            }],
+        });
+        (compute_bg, render_bg)
+    };
+    let (c0, r0) = mk(0);
+    let (c1, r1) = mk(1);
+    ([c0, c1], [r0, r1])
 }
 
 fn build_profile_pipeline(
@@ -2678,6 +3205,89 @@ fn rebuild_tile_render_target(
     stuff.init_workgroups = num_tiles.div_ceil(TILE_BLOCK);
 }
 
+/// Run the CPU importance cull + depth sort. Returns sorted splat indices
+/// ready for direct upload to the GPU sort buffer.
+pub fn cpu_cull_and_sort(
+    positions: &[Vec3],
+    cull_proxy: &[[f32; 2]],
+    view_m: Mat4,
+    focal_x: f32,
+    importance_cull: f32,
+    frustum: (f32, f32),
+) -> CullResult {
+    use rayon::prelude::*;
+    const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
+    let cull_fn = |(i, p): (usize, &Vec3)| -> Option<u64> {
+        cull_pack_opt(
+            (view_m * p.extend(1.0)).truncate(),
+            cull_proxy[i],
+            focal_x,
+            GPU_RADIUS_FLOOR_PX,
+            importance_cull,
+            frustum,
+            i as u32,
+        )
+    };
+    let (sort_idx, _v) = if positions.len() < 100_000 {
+        let mut pairs: Vec<u64> = positions.iter().enumerate().filter_map(cull_fn).collect();
+        pairs.sort_unstable();
+        let v = pairs.len();
+        let idx: Vec<u32> = pairs.iter().map(|p| *p as u32).collect();
+        (idx, v)
+    } else {
+        let mut pairs: Vec<u64> = positions
+            .par_iter()
+            .enumerate()
+            .filter_map(cull_fn)
+            .collect();
+        let v = pairs.len();
+        if v < 100_000 {
+            pairs.sort_unstable();
+        } else {
+            pairs.par_sort_unstable();
+        }
+        let idx: Vec<u32> = if v < 200_000 {
+            pairs.iter().map(|p| *p as u32).collect()
+        } else {
+            pairs.par_iter().map(|p| *p as u32).collect()
+        };
+        (idx, v)
+    };
+    CullResult {
+        sort_idx: Arc::new(sort_idx),
+    }
+}
+
+/// Spawn a CPU cull + sort on the rayon thread pool and return immediately.
+/// The receiver delivers the [`CullResult`] once the workers finish.
+/// Frame N draws with frame N-1's result while the current cull runs in
+/// the background.
+pub fn start_async_cull(
+    positions: Arc<Vec<Vec3>>,
+    cull_proxy: Arc<Vec<[f32; 2]>>,
+    view_m: Mat4,
+    focal_x: f32,
+    importance_cull: f32,
+    frustum: (f32, f32),
+) -> mpsc::Receiver<CullResult> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    rayon::spawn(move || {
+        let result = cpu_cull_and_sort(
+            &positions,
+            &cull_proxy,
+            view_m,
+            focal_x,
+            importance_cull,
+            frustum,
+        );
+        match tx.send(result) {
+            Ok(()) => {}
+            Err(_e) => log::warn!("async cull receiver dropped"),
+        }
+    });
+    rx
+}
+
 fn build_per_splat_arrays(gaussians: &Gaussians) -> (Vec<GaussianGpu>, Vec<[f32; 2]>) {
     let count = gaussians.count();
     use rayon::prelude::*;
@@ -2728,53 +3338,83 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
 
 /// Same as [`cull_pack_opt`] but returns `(depth_key_u32, idx_u32)` instead of
 /// a packed `u64`. The GPU radix sort path wants the two arrays split.
+/// Division-free importance cull. The original test is:
+///   `max(world_radius * focal / (-z) * safety, floor) * opacity >= threshold`
+/// Rearranged into two branch tests — no division, no `max`:
+///   `floor * opacity >= threshold`  (z-independent fast path for opaque splats)
+///   OR  `world_radius * focal * safety * opacity >= threshold * (-z)`
+/// Depth key: z < -0.01 guarantees the sign bit is set, so
+/// `depth_bits_to_sortable_u32` always takes the `!bits` branch — inlined.
 fn cull_split_opt(
-    view_pos: glam::Vec4,
+    view_xyz: Vec3,
     cull_proxy: [f32; 2],
     focal_x: f32,
     gpu_radius_floor_px: f32,
     importance_cull: f32,
+    frustum: (f32, f32),
     idx: u32,
 ) -> Option<(u32, u32)> {
-    let z = view_pos.z;
-    if z >= -0.01 {
+    let Vec3 {
+        x: vx,
+        y: vy,
+        z: view_z,
+    } = view_xyz;
+    if view_z >= -0.01 {
         return None;
     }
     let [world_radius_max, opacity] = cull_proxy;
-    const OFF_AXIS_SAFETY: f32 = 1.75;
-    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z) * OFF_AXIS_SAFETY;
-    let upper_importance = proxy_screen_radius.max(gpu_radius_floor_px) * opacity;
-    if upper_importance < importance_cull {
+    let neg_vz = -view_z;
+    let (proj00, proj11) = frustum;
+    if (vx - world_radius_max) * proj00 > neg_vz
+        || (vx + world_radius_max) * proj00 < -neg_vz
+        || (vy - world_radius_max) * proj11 > neg_vz
+        || (vy + world_radius_max) * proj11 < -neg_vz
+    {
         return None;
     }
-    Some((depth_bits_to_sortable_u32(z.to_bits()), idx))
+    if gpu_radius_floor_px * opacity < importance_cull {
+        const OFF_AXIS_SAFETY: f32 = 1.75;
+        if world_radius_max * focal_x * OFF_AXIS_SAFETY * opacity < importance_cull * neg_vz {
+            return None;
+        }
+    }
+    Some((!view_z.to_bits(), idx))
 }
 
 fn cull_pack_opt(
-    view_pos: glam::Vec4,
+    view_xyz: Vec3,
     cull_proxy: [f32; 2],
     focal_x: f32,
     gpu_radius_floor_px: f32,
     importance_cull: f32,
+    frustum: (f32, f32),
     idx: u32,
 ) -> Option<u64> {
-    let z = view_pos.z;
-    if z >= -0.01 {
+    let Vec3 {
+        x: vx,
+        y: vy,
+        z: view_z,
+    } = view_xyz;
+    if view_z >= -0.01 {
         return None;
     }
     let [world_radius_max, opacity] = cull_proxy;
-    // The base proxy is `world_radius_max * focal_x / |z|`, which assumes an
-    // on-axis Jacobian. Off-axis splats see additional shear: |J|_op grows by
-    // up to sqrt(1 + (x/z)² + (y/z)²). For splats inside the coarse-NDC slack
-    // (±1.5·w), that factor is ≤ sqrt(1 + 2·2.25) ≈ 2.35; a 1.5× multiplier
-    // is enough to be a safe upper bound for the typical visible cone.
-    const OFF_AXIS_SAFETY: f32 = 1.75;
-    let proxy_screen_radius = world_radius_max * focal_x * (1.0 / -z) * OFF_AXIS_SAFETY;
-    let upper_importance = proxy_screen_radius.max(gpu_radius_floor_px) * opacity;
-    if upper_importance < importance_cull {
+    let neg_vz = -view_z;
+    let (proj00, proj11) = frustum;
+    if (vx - world_radius_max) * proj00 > neg_vz
+        || (vx + world_radius_max) * proj00 < -neg_vz
+        || (vy - world_radius_max) * proj11 > neg_vz
+        || (vy + world_radius_max) * proj11 < -neg_vz
+    {
         return None;
     }
-    Some(pack_depth_idx(z, idx))
+    if gpu_radius_floor_px * opacity < importance_cull {
+        const OFF_AXIS_SAFETY: f32 = 1.75;
+        if world_radius_max * focal_x * OFF_AXIS_SAFETY * opacity < importance_cull * neg_vz {
+            return None;
+        }
+    }
+    Some(pack_depth_idx(view_z, idx))
 }
 
 /// Pack (depth: f32, idx: u32) into a u64 whose natural ordering matches

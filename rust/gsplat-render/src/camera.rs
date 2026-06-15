@@ -49,6 +49,7 @@ impl Bbox {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub eye: Vec3,
     pub proj: Mat4,

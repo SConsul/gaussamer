@@ -7,7 +7,7 @@ use web_time::Instant;
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use glam::{Mat4, Vec3};
-use gsplat_render::{Bbox, Camera, Renderer, SplatsResources};
+use gsplat_render::{Bbox, Camera, CullResult, Renderer, SplatsResources};
 use gsplat_types::Gaussians;
 use vor::FrameStats;
 use winit::application::ApplicationHandler;
@@ -419,7 +419,12 @@ struct State {
     /// Last value set on `resources.foveated_strength`; rendered in HUD.
     foveated_strength: f32,
     frame_history: VecDeque<FrameRecord>,
+    last_cull: Option<CullResult>,
+    last_cull_importance: f32,
+    last_cull_view: Option<Mat4>,
+    last_visible: u32,
     frame_stats: FrameStats,
+    pending_cull: Option<std::sync::mpsc::Receiver<CullResult>>,
     gaussians: Gaussians,
     /// Wall-time measurements captured during `App::resumed` — surfaced in
     /// the IO tab so users can see where startup time went.
@@ -432,6 +437,7 @@ struct State {
     initial_orbit: Orbit,
     last_anim_at: Instant,
     last_frame_at: Instant,
+    last_motion_at: Option<Instant>,
     /// Timestamp of the most recent left mouse press. Two presses within
     /// the double-click window reset the orbit to `initial_orbit`.
     last_left_press: Option<Instant>,
@@ -453,6 +459,8 @@ struct State {
     /// `viewer.*_frame_ms`. Drives the one-shot on-glass console markers
     /// the web streaming bench scrapes.
     #[cfg(target_arch = "wasm32")]
+    motion_render: Option<MotionRender>,
+    #[cfg(target_arch = "wasm32")]
     presented_first: bool,
     #[cfg(target_arch = "wasm32")]
     presented_sh_degree: u8,
@@ -466,6 +474,15 @@ struct State {
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
     window: Arc<Window>,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct MotionRender {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
+    width: u32,
+    height: u32,
 }
 
 pub struct App {
@@ -798,18 +815,26 @@ async fn build_state(
         foveated_strength: 0.0,
         frame_history: VecDeque::with_capacity(FRAME_HISTORY_LEN),
         frame_stats: FrameStats::new(),
+        last_cull: None,
+        last_cull_importance: 0.0,
+        last_cull_view: None,
+        last_visible: 0,
+        pending_cull: None,
         gaussians,
         io_timings,
         bench: bench.map(|spec| BenchState::new(spec, orbit.yaw)),
         initial_orbit,
         last_anim_at: now,
         last_frame_at: now,
+        last_motion_at: None,
         last_left_press: None,
         last_mouse: None,
         modifiers: ModifiersState::empty(),
         occluded: false,
         orbit,
         pending_scene,
+        #[cfg(target_arch = "wasm32")]
+        motion_render: None,
         #[cfg(target_arch = "wasm32")]
         presented_first: false,
         #[cfg(target_arch = "wasm32")]
@@ -1162,6 +1187,24 @@ fn print_camera_sidecar(state: &State) {
 fn redraw(state: &mut State) {
     let frame_start = Instant::now();
 
+    // On ≥120 Hz displays, GPU work between one and two vsync periods
+    // causes alternating 1-vsync / 2-vsync presentation — perceived as
+    // judder. Skip every other rAF during motion to lock a consistent
+    // 60 Hz cadence (every-other-vsync on 120 Hz, every-vsync on 60 Hz).
+    #[cfg(target_arch = "wasm32")]
+    {
+        let benching = state.bench.as_ref().is_some_and(|b| !b.done);
+        let motion = (state.auto_spin || state.drag || state.right_drag) && !benching;
+        if motion
+            && frame_start
+                .saturating_duration_since(state.last_anim_at)
+                .as_millis()
+                < 12
+        {
+            return;
+        }
+    }
+
     // Streaming load: drain any scene the launcher pushed since the
     // last frame. If the new scene differs from the current only in
     // SH-rest (positions/rotations/etc are identical — true for the
@@ -1178,6 +1221,9 @@ fn redraw(state: &mut State) {
             // stays the first tier; the loaded count lives on `resources`.
             SceneOp::AppendTier(g) => {
                 state.renderer.append_tier(&mut state.resources, &g);
+                state.last_cull = None;
+                state.last_cull_importance = 0.0;
+                state.last_cull_view = None;
                 boot_log(&format!(
                     "tier_append_ms={:.1} loaded={}",
                     t.elapsed().as_secs_f64() * 1e3,
@@ -1203,6 +1249,9 @@ fn redraw(state: &mut State) {
                     state.resources = new_resources;
                 }
                 state.gaussians = new_gaussians;
+                state.last_cull = None;
+                state.last_cull_importance = 0.0;
+                state.last_cull_view = None;
                 boot_log(&format!(
                     "scene_swap_ms={:.1} path={}",
                     t.elapsed().as_secs_f64() * 1e3,
@@ -1282,51 +1331,133 @@ fn redraw(state: &mut State) {
         .resources
         .set_foveated_strength(state.foveated_strength);
 
-    let render_start = Instant::now();
-    let timings = state
-        .renderer
-        .render_splats_to_view(&view, &state.resources, &camera, (w, h));
-    let render_total_ns = render_start.elapsed().as_nanos() as u64;
-
-    if !state.flame.is_paused() {
-        state.flame.tick();
-        let record = FrameRecord {
-            encode_ms: timings.encode_ns as f64 / 1e6,
-            sh_degree: state.gaussians.sh_degree.get(),
-            sort_ms: timings.sort_ns as f64 / 1e6,
-            submit_ms: timings.submit_ns as f64 / 1e6,
-            visible: timings.visible_count,
-        };
-        if state.frame_history.len() >= FRAME_HISTORY_LEN {
-            state.frame_history.pop_front();
+    // Drain the previous async cull if it finished.
+    let mut cull_fresh = false;
+    if let Some(rx) = state.pending_cull.as_ref() {
+        match rx.try_recv() {
+            Ok(cull) => {
+                state.last_cull = Some(cull);
+                state.pending_cull = None;
+                cull_fresh = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.pending_cull = None;
+            }
         }
-        state.frame_history.push_back(record);
     }
 
-    // Bench mode: record timed-range frames + emit stats once we hit the
-    // target count. We sample `render_total_ns` (CPU wall-time around
-    // `render_splats_to_view`) since that captures both the encode + the
-    // synchronous part of submit; vsync gating shows up only in
-    // `frame_ms`, which the egui sidebar already exposes.
-    if let Some(bench) = state.bench.as_mut()
-        && !bench.done
-    {
-        let warmup = bench.spec.warmup;
-        let timed = bench.spec.timed;
-        if bench.frame_idx >= warmup && bench.frame_idx < warmup + timed {
-            bench.samples.push(BenchSample {
-                total_ms: render_total_ns as f64 / 1e6,
-                sort_ms: timings.sort_ns as f64 / 1e6,
-                encode_ms: timings.encode_ns as f64 / 1e6,
-                submit_ms: timings.submit_ns as f64 / 1e6,
-                visible: timings.visible_count,
+    // Motion downscale disabled: benchmarks show the bottleneck is the
+    // compute prepass (per-instance covariance projection), not the
+    // fragment/blend stage. 0.75× saves no GPU time but degrades visual
+    // quality during rotation.
+    #[cfg(target_arch = "wasm32")]
+    let motion_active = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let _motion_active = false;
+    #[cfg(target_arch = "wasm32")]
+    if motion_active {
+        const MOTION_SCALE: f32 = 0.75;
+        let mw = ((w as f32 * MOTION_SCALE) as u32).max(1);
+        let mh = ((h as f32 * MOTION_SCALE) as u32).max(1);
+        let needs_recreate = state
+            .motion_render
+            .as_ref()
+            .map_or(true, |mr| mr.width != mw || mr.height != mh);
+        if needs_recreate {
+            let texture = state
+                .renderer
+                .device()
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("motion_render"),
+                    size: wgpu::Extent3d {
+                        width: mw,
+                        height: mh,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: state.surface_config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+            let tex_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let blit_bg = state.renderer.create_blit_bind_group(&tex_view);
+            state.motion_render = Some(MotionRender {
+                _texture: texture,
+                view: tex_view,
+                blit_bg,
+                width: mw,
+                height: mh,
             });
         }
-        bench.frame_idx += 1;
-        if bench.frame_idx >= warmup + timed {
-            emit_bench_results(bench);
-            bench.done = true;
+    }
+
+    let render_start = Instant::now();
+    let (splat_cb, mut timings) = {
+        #[cfg(target_arch = "wasm32")]
+        let (rv, rw, rh) = if motion_active {
+            let mr = state.motion_render.as_ref().unwrap();
+            (&mr.view, mr.width, mr.height)
+        } else {
+            (&view, w, h)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (rv, rw, rh) = (&view, w, h);
+        if let Some(cull) = state.last_cull.as_ref() {
+            state.renderer.render_splats_encode_with_cull(
+                rv,
+                &state.resources,
+                &camera,
+                (rw, rh),
+                cull,
+                cull_fresh,
+            )
+        } else {
+            state
+                .renderer
+                .render_splats_encode(rv, &state.resources, &camera, (rw, rh))
         }
+    };
+    state.last_visible = timings.visible_count;
+
+    // Kick off the next async cull — skip when a cull is in-flight or
+    // the view matrix hasn't changed since the last cull was dispatched.
+    // During auto_spin, predict the next frame's camera so the cull result
+    // arrives pre-sorted for the view we'll actually render.
+    const IMPORTANCE_STATIC: f32 = 1.85;
+    const IMPORTANCE_MOVING: f32 = 12.0;
+    let view_changed = state.last_cull_view != Some(camera.view);
+    let needs_refine = !view_changed && state.last_cull_importance > IMPORTANCE_STATIC;
+    if state.pending_cull.is_none() && (view_changed || needs_refine) {
+        let importance = if view_changed {
+            IMPORTANCE_MOVING
+        } else {
+            IMPORTANCE_STATIC
+        };
+        let cull_camera = if state.auto_spin && view_changed {
+            let mut predicted = state.orbit;
+            predicted.yaw += AUTO_SPIN_RAD_PER_S * dt_anim;
+            predicted.camera(w as f32 / h as f32)
+        } else {
+            camera
+        };
+        let proj00 = cull_camera.proj.x_axis.x;
+        let proj11 = cull_camera.proj.y_axis.y;
+        let focal_x = w as f32 * 0.5 * proj00;
+        let rx = gsplat_render::start_async_cull(
+            state.resources.positions_arc(),
+            state.resources.cull_proxy_arc(),
+            cull_camera.view,
+            focal_x,
+            importance,
+            (proj00, proj11),
+        );
+        state.pending_cull = Some(rx);
+        state.last_cull_view = Some(camera.view);
+        state.last_cull_importance = importance;
     }
 
     let raw_input = state.egui_state.take_egui_input(state.window.as_ref());
@@ -1365,6 +1496,30 @@ fn redraw(state: &mut State) {
         &primitives,
         &screen_descriptor,
     );
+    // Blit the off-screen motion texture up to the swapchain.
+    #[cfg(target_arch = "wasm32")]
+    if motion_active {
+        let mr = state.motion_render.as_ref().unwrap();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(state.renderer.blit_pipeline());
+        pass.set_bind_group(0, &mr.blit_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
     {
         let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("egui.pass"),
@@ -1389,17 +1544,62 @@ fn redraw(state: &mut State) {
     for id in &full_output.textures_delta.free {
         state.egui_renderer.free_texture(id);
     }
-    state
-        .renderer
-        .queue()
-        .submit(std::iter::once(encoder.finish()));
+    let submit_start = Instant::now();
+    state.renderer.queue().submit([splat_cb, encoder.finish()]);
+    timings.submit_ns = submit_start.elapsed().as_nanos() as u64;
+    let render_total_ns = render_start.elapsed().as_nanos() as u64;
+    timings.total_ns = render_total_ns;
     frame.present();
+
+    if !state.flame.is_paused() {
+        state.flame.tick();
+        let record = FrameRecord {
+            encode_ms: timings.encode_ns as f64 / 1e6,
+            sh_degree: state.gaussians.sh_degree.get(),
+            sort_ms: timings.sort_ns as f64 / 1e6,
+            submit_ms: timings.submit_ns as f64 / 1e6,
+            visible: timings.visible_count,
+        };
+        if state.frame_history.len() >= FRAME_HISTORY_LEN {
+            state.frame_history.pop_front();
+        }
+        state.frame_history.push_back(record);
+    }
+
+    if let Some(bench) = state.bench.as_mut()
+        && !bench.done
+    {
+        let warmup = bench.spec.warmup;
+        let timed = bench.spec.timed;
+        if bench.frame_idx >= warmup && bench.frame_idx < warmup + timed {
+            bench.samples.push(BenchSample {
+                total_ms: render_total_ns as f64 / 1e6,
+                sort_ms: timings.sort_ns as f64 / 1e6,
+                encode_ms: timings.encode_ns as f64 / 1e6,
+                submit_ms: timings.submit_ns as f64 / 1e6,
+                visible: timings.visible_count,
+            });
+        }
+        bench.frame_idx += 1;
+        if bench.frame_idx >= warmup + timed {
+            emit_bench_results(bench);
+            bench.done = true;
+        }
+    }
 
     log_on_glass(state);
 
-    // Keep the redraw loop running while auto-orbiting (the event loop is
-    // otherwise `Wait`-driven and would idle after one frame).
-    if state.auto_spin {
+    // Keep the redraw loop running during motion. After motion stops, a
+    // 2s cooldown keeps the GPU clock warm (avoids DVFS ramp-up transient
+    // when rotation resumes).
+    let in_motion = state.auto_spin || state.drag || state.right_drag;
+    if in_motion {
+        state.last_motion_at = Some(frame_start);
+        state.window.request_redraw();
+    } else if state
+        .last_motion_at
+        .is_some_and(|t| frame_start.saturating_duration_since(t).as_secs() < 2)
+    {
         state.window.request_redraw();
     }
 }
@@ -1473,7 +1673,8 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
             ui.label(egui::RichText::new(format!("{fps:5.1} FPS")).strong());
             ui.label(format!("frame {frame_ms:5.2} ms"));
             ui.label(format!(
-                "splats {:.2}M",
+                "splats ({:.2}M/{:.2}M)",
+                state.last_visible as f64 / 1e6,
                 state.resources.count() as f64 / 1e6,
             ));
             ui.label(format!("sh{}", state.gaussians.sh_degree.get()));
