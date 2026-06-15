@@ -5,15 +5,53 @@ fn main() {
 
     use gsplat_viewer::IoTimings;
 
-    let scene_path: PathBuf = env::args().nth(1).unwrap().into();
-    let (gaussians, pose) = gsplat_io::read_scene_with_pose(&scene_path);
+    let args: Vec<String> = env::args().collect();
+    let listen_idx = args.iter().position(|a| a == "--listen");
+    let listen_addr = listen_idx.map(|i| args[i + 1].clone());
+
+    let scene_args: Vec<&str> = args[1..]
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| {
+            let abs = i + 1;
+            listen_idx.is_none_or(|li| abs != li && abs != li + 1)
+        })
+        .map(|(_, s)| s.as_str())
+        .collect();
+
+    let (gaussians, sh_rot_inv, camera) = if let Some(path_str) = scene_args.first() {
+        let scene_path: PathBuf = (*path_str).into();
+        let (g, pose) = gsplat_io::read_scene_with_pose(&scene_path);
+        (g, pose.t_standard_dataset.inverse(), pose.camera)
+    } else {
+        assert!(
+            listen_addr.is_some(),
+            "usage: gsplat-viewer <scene> [--listen <addr>]"
+        );
+        let empty = gsplat_types::Gaussians::new(
+            vec![0.0],
+            vec![glam::Vec3::ZERO],
+            vec![[1.0, 0.0, 0.0, 0.0]],
+            vec![glam::Vec3::splat(0.001)],
+            vec![glam::Vec3::ZERO],
+            gsplat_types::ShDegree::new(0),
+            vec![],
+        );
+        (empty, glam::Mat4::IDENTITY, None)
+    };
+
+    let scene_update = gsplat_viewer::SceneUpdate::new();
+    if let Some(addr) = listen_addr {
+        gsplat_viewer::listen::spawn_listener(&addr, scene_update.clone());
+    }
+
     gsplat_viewer::run_app_with_options(
         gaussians,
-        pose.t_standard_dataset.inverse(),
+        sh_rot_inv,
         IoTimings::default(),
         None,
-        pose.camera,
-        None,
+        camera,
+        Some(scene_update),
     );
 }
 

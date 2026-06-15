@@ -21,6 +21,9 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 pub use crate::io_timings::IoTimings;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod listen;
+
 mod axis_indicator;
 mod io_timings;
 
