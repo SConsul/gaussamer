@@ -437,6 +437,7 @@ struct State {
     initial_orbit: Orbit,
     last_anim_at: Instant,
     last_frame_at: Instant,
+    last_motion_at: Option<Instant>,
     /// Timestamp of the most recent left mouse press. Two presses within
     /// the double-click window reset the orbit to `initial_orbit`.
     last_left_press: Option<Instant>,
@@ -825,6 +826,7 @@ async fn build_state(
         initial_orbit,
         last_anim_at: now,
         last_frame_at: now,
+        last_motion_at: None,
         last_left_press: None,
         last_mouse: None,
         modifiers: ModifiersState::empty(),
@@ -1345,14 +1347,12 @@ fn redraw(state: &mut State) {
         }
     }
 
-    // During continuous camera motion, render splats at 0.75× resolution
-    // into an off-screen texture and blit up to the swapchain — cuts
-    // fragment/alpha-blend cost by ~44%.
+    // Motion downscale disabled: benchmarks show the bottleneck is the
+    // compute prepass (per-instance covariance projection), not the
+    // fragment/blend stage. 0.75× saves no GPU time but degrades visual
+    // quality during rotation.
     #[cfg(target_arch = "wasm32")]
-    let motion_active = {
-        let benching = state.bench.as_ref().is_some_and(|b| !b.done);
-        (state.auto_spin || state.drag || state.right_drag) && !benching
-    };
+    let motion_active = false;
     #[cfg(not(target_arch = "wasm32"))]
     let _motion_active = false;
     #[cfg(target_arch = "wasm32")]
@@ -1425,23 +1425,32 @@ fn redraw(state: &mut State) {
 
     // Kick off the next async cull — skip when a cull is in-flight or
     // the view matrix hasn't changed since the last cull was dispatched.
+    // During auto_spin, predict the next frame's camera so the cull result
+    // arrives pre-sorted for the view we'll actually render.
     const IMPORTANCE_STATIC: f32 = 1.85;
     const IMPORTANCE_MOVING: f32 = 12.0;
     let view_changed = state.last_cull_view.map_or(true, |v| v != camera.view);
     let needs_refine = !view_changed && state.last_cull_importance > IMPORTANCE_STATIC;
     if state.pending_cull.is_none() && (view_changed || needs_refine) {
-        let proj00 = camera.proj.x_axis.x;
-        let proj11 = camera.proj.y_axis.y;
-        let focal_x = w as f32 * 0.5 * proj00;
         let importance = if view_changed {
             IMPORTANCE_MOVING
         } else {
             IMPORTANCE_STATIC
         };
+        let cull_camera = if state.auto_spin && view_changed {
+            let mut predicted = state.orbit;
+            predicted.yaw += AUTO_SPIN_RAD_PER_S * dt_anim;
+            predicted.camera(w as f32 / h as f32)
+        } else {
+            camera
+        };
+        let proj00 = cull_camera.proj.x_axis.x;
+        let proj11 = cull_camera.proj.y_axis.y;
+        let focal_x = w as f32 * 0.5 * proj00;
         let rx = gsplat_render::start_async_cull(
             state.resources.positions_arc(),
             state.resources.cull_proxy_arc(),
-            camera.view,
+            cull_camera.view,
             focal_x,
             importance,
             (proj00, proj11),
@@ -1580,9 +1589,17 @@ fn redraw(state: &mut State) {
 
     log_on_glass(state);
 
-    // Keep the redraw loop running while auto-orbiting (the event loop is
-    // otherwise `Wait`-driven and would idle after one frame).
-    if state.auto_spin {
+    // Keep the redraw loop running during motion. After motion stops, a
+    // 2s cooldown keeps the GPU clock warm (avoids DVFS ramp-up transient
+    // when rotation resumes).
+    let in_motion = state.auto_spin || state.drag || state.right_drag;
+    if in_motion {
+        state.last_motion_at = Some(frame_start);
+        state.window.request_redraw();
+    } else if state
+        .last_motion_at
+        .is_some_and(|t| frame_start.saturating_duration_since(t).as_secs() < 2)
+    {
         state.window.request_redraw();
     }
 }
