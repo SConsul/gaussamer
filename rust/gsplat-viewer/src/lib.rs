@@ -12,7 +12,7 @@ use gsplat_types::Gaussians;
 use vor::FrameStats;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -439,6 +439,9 @@ struct State {
     /// the double-click window reset the orbit to `initial_orbit`.
     last_left_press: Option<Instant>,
     last_mouse: Option<(f64, f64)>,
+    /// ID of the first active touch contact used for orbit drag. Cleared on
+    /// lift; subsequent fingers are ignored so two-finger gestures don't jerk.
+    primary_touch: Option<u64>,
     /// Live keyboard modifier state (for Ctrl+click to set the orbit pivot).
     modifiers: ModifiersState,
     /// Window fully hidden (minimized / other space / covered). While
@@ -826,6 +829,7 @@ async fn build_state(
         last_motion_at: None,
         last_left_press: None,
         last_mouse: None,
+        primary_touch: None,
         modifiers: ModifiersState::empty(),
         occluded: false,
         orbit,
@@ -1129,6 +1133,37 @@ impl ApplicationHandler for App {
             WindowEvent::PinchGesture { delta, .. } => {
                 state.orbit.radius *= (-(delta as f32)).exp();
                 state.window.request_redraw();
+            }
+            // Single-finger touch: orbit (same sensitivity as mouse drag).
+            // Multi-finger contacts are ignored so a second finger starting
+            // doesn't jerk the camera; the primary finger keeps control until
+            // it lifts. Pinch-to-zoom on mobile is not yet handled.
+            WindowEvent::Touch(Touch { id, phase, location, .. }) => {
+                match phase {
+                    TouchPhase::Started => {
+                        if state.primary_touch.is_none() {
+                            state.primary_touch = Some(id);
+                            state.last_mouse = Some((location.x, location.y));
+                        }
+                    }
+                    TouchPhase::Moved => {
+                        if state.primary_touch == Some(id) {
+                            let (x, y) = (location.x, location.y);
+                            if let Some((px, py)) = state.last_mouse {
+                                state.orbit.yaw -= (x - px) as f32 * 0.005;
+                                state.orbit.pitch += (y - py) as f32 * 0.005;
+                                state.window.request_redraw();
+                            }
+                            state.last_mouse = Some((x, y));
+                        }
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        if state.primary_touch == Some(id) {
+                            state.primary_touch = None;
+                            state.last_mouse = None;
+                        }
+                    }
+                }
             }
             // Park the continuous redraw loop while the window is fully
             // hidden; resume it the moment it's shown again. Under the
