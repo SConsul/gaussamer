@@ -4,6 +4,8 @@
 // newer pyo3 releases.
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod viewer;
+
 use std::sync::Mutex;
 
 use glam::Vec3;
@@ -254,5 +256,6 @@ impl Scene {
 #[pymodule]
 fn gsplat_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scene>()?;
+    m.add_class::<viewer::Viewer>()?;
     Ok(())
 }
