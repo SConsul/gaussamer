@@ -146,15 +146,12 @@ impl Orbit {
     fn camera(&self, aspect: f32) -> Camera {
         let (forward, _right, up) = self.local_basis();
         let eye = self.target - forward * self.radius;
-        Camera::look_at(
-            eye,
-            self.target,
-            up,
-            self.fov_y,
-            aspect,
-            self.near,
-            self.far,
-        )
+        let fov_y = if aspect < 1.0 {
+            2.0 * ((self.fov_y * 0.5).tan() / aspect).atan()
+        } else {
+            self.fov_y
+        };
+        Camera::look_at(eye, self.target, up, fov_y, aspect, self.near, self.far)
     }
 
     /// Camera-local orthonormal basis (Z-up standard frame).
