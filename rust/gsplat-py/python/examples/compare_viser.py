@@ -63,13 +63,12 @@ def render_ours(scene_path: str, w: int, h: int, eye, target, up, frames: int):
     scene.render(eye=eye, target=target, up=up,
                  fov_y_deg=60.0, width=w, height=h)
     times_ms: list[float] = []
-    pixels = b""
+    arr = np.empty(0, dtype=np.uint8)
     for _ in range(frames):
         t0 = time.perf_counter()
-        pixels = scene.render(eye=eye, target=target, up=up,
-                              fov_y_deg=60.0, width=w, height=h)
+        arr = scene.render(eye=eye, target=target, up=up,
+                           fov_y_deg=60.0, width=w, height=h)
         times_ms.append((time.perf_counter() - t0) * 1e3)
-    arr = np.frombuffer(pixels, dtype=np.uint8).reshape(h, w, 4)
     return arr, times_ms
 
 

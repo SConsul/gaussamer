@@ -18,8 +18,10 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 glam.workspace = true
+bytemuck.workspace = true
 gsplat-io.workspace = true
 gsplat-render.workspace = true
 gsplat-types.workspace = true
+numpy.workspace = true
 pyo3.workspace = true
 wgpu.workspace = true

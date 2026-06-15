@@ -27,7 +27,7 @@ def main(scene_path: str, out_path: str) -> None:
     eye = center + np.array([0.0, 0.2, 1.0]) * (diag * 1.5)
 
     w, h = 1280, 720
-    pixels = scene.render(
+    img = scene.render(
         eye=eye.tolist(),
         target=center.tolist(),
         up=[0.0, 1.0, 0.0],
@@ -35,8 +35,7 @@ def main(scene_path: str, out_path: str) -> None:
         width=w,
         height=h,
     )
-    img = Image.frombytes("RGBA", (w, h), pixels)
-    img.save(out_path)
+    Image.fromarray(img).save(out_path)
     print(f"wrote {out_path}")
 
 

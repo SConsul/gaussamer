@@ -4,26 +4,15 @@
 // newer pyo3 releases.
 #![allow(unsafe_op_in_unsafe_fn)]
 
-//! Python bindings for the gsplat_rs renderer, exposed as the `gsplat_rs`
-//! module. Built with maturin; see `pyproject.toml` for build config and
-//! `python/examples/` for usage / a Viser comparison harness.
-//!
-//! Minimal API:
-//!   gsplat_rs.Scene.from_path("data/luigi.ply")   → Scene
-//!   scene.count                                   → int
-//!   scene.sh_degree                               → int
-//!   scene.bbox_min  / scene.bbox_max              → list[float]
-//!   scene.render(eye, target, up, fov_y_deg, w, h, foveated_strength=0)
-//!                                                  → bytes (RGBA8, length 4*w*h)
-
 use std::sync::Mutex;
 
 use glam::Vec3;
 use gsplat_render::{Camera, Renderer, SplatsResources};
+use gsplat_types::{Gaussians, ShDegree};
+use numpy::ndarray::Array3;
+use numpy::{PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
 
-/// Output texture cached per (width, height). Re-allocated on viewport change.
 struct CachedTarget {
     width: u32,
     height: u32,
@@ -31,11 +20,6 @@ struct CachedTarget {
     view: wgpu::TextureView,
 }
 
-/// All of the wgpu state we don't want to reconstruct per-frame.
-/// Holds the renderer (device + pipelines), the per-scene resources
-/// (GPU buffers + bind group), and the cached output texture for the
-/// most recent viewport size. One Mutex because pyo3 methods take
-/// `&self`.
 struct Inner {
     renderer: Renderer,
     resources: SplatsResources,
@@ -44,36 +28,84 @@ struct Inner {
 
 #[pyclass]
 struct Scene {
-    bbox_min: Vec3,
     bbox_max: Vec3,
-    splat_count: usize,
-    sh_deg: u8,
+    bbox_min: Vec3,
     inner: Mutex<Inner>,
+    sh_deg: u8,
+    splat_count: usize,
+}
+
+fn numpy_to_gaussians(
+    positions: PyReadonlyArray2<'_, f32>,
+    rotations: PyReadonlyArray2<'_, f32>,
+    scales: PyReadonlyArray2<'_, f32>,
+    sh_dc: PyReadonlyArray2<'_, f32>,
+    opacity: PyReadonlyArray1<'_, f32>,
+    sh_degree: u8,
+    sh_rest: Option<PyReadonlyArray2<'_, f32>>,
+) -> Gaussians {
+    let n = positions.shape()[0];
+    assert_eq!(positions.shape(), [n, 3]);
+    assert_eq!(rotations.shape(), [n, 4]);
+    assert_eq!(scales.shape(), [n, 3]);
+    assert_eq!(sh_dc.shape(), [n, 3]);
+    assert_eq!(opacity.shape(), [n]);
+
+    let pos_raw = positions.as_slice().unwrap();
+    let positions_vec: Vec<Vec3> = bytemuck::cast_slice::<f32, Vec3>(pos_raw).to_vec();
+
+    let rot_raw = rotations.as_slice().unwrap();
+    let rotations_vec: Vec<[f32; 4]> = bytemuck::cast_slice::<f32, [f32; 4]>(rot_raw).to_vec();
+
+    let sc_raw = scales.as_slice().unwrap();
+    let scales_vec: Vec<Vec3> = bytemuck::cast_slice::<f32, Vec3>(sc_raw).to_vec();
+
+    let dc_raw = sh_dc.as_slice().unwrap();
+    let sh_dc_vec: Vec<Vec3> = bytemuck::cast_slice::<f32, Vec3>(dc_raw).to_vec();
+
+    let opacity_vec = opacity.as_slice().unwrap().to_vec();
+
+    let sh_rest_vec = match sh_rest {
+        Some(arr) => arr.as_slice().unwrap().to_vec(),
+        None => vec![],
+    };
+
+    Gaussians::new(
+        opacity_vec,
+        positions_vec,
+        rotations_vec,
+        scales_vec,
+        sh_dc_vec,
+        ShDegree::new(sh_degree),
+        sh_rest_vec,
+    )
+}
+
+fn compute_bbox(positions: &[Vec3]) -> (Vec3, Vec3) {
+    let mut bbox_min = Vec3::splat(f32::INFINITY);
+    let mut bbox_max = Vec3::splat(f32::NEG_INFINITY);
+    for p in positions {
+        bbox_min = bbox_min.min(*p);
+        bbox_max = bbox_max.max(*p);
+    }
+    (bbox_min, bbox_max)
 }
 
 #[pymethods]
 impl Scene {
-    /// Load a scene from disk, applying `<path>.transform.txt` if present.
-    /// Builds the GPU resources (gbuf, sh_rest_buf, sort_buf, bind_group)
-    /// once here; subsequent `render()` calls reuse them.
     #[staticmethod]
     fn from_path(path: &str) -> Self {
         let (gaussians, transform) =
             gsplat_io::read_scene_with_transform(std::path::Path::new(path));
-        let mut bbox_min = Vec3::splat(f32::INFINITY);
-        let mut bbox_max = Vec3::splat(f32::NEG_INFINITY);
-        for p in &gaussians.positions {
-            bbox_min = bbox_min.min(*p);
-            bbox_max = bbox_max.max(*p);
-        }
+        let (bbox_min, bbox_max) = compute_bbox(&gaussians.positions);
         let splat_count = gaussians.count();
         let sh_deg = gaussians.sh_degree.get();
         let renderer = Renderer::new();
         let mut resources = renderer.build_splats_resources(&gaussians);
         resources.set_sh_rot_inv(transform.inverse());
         Self {
-            bbox_min,
             bbox_max,
+            bbox_min,
             splat_count,
             sh_deg,
             inner: Mutex::new(Inner {
@@ -82,6 +114,62 @@ impl Scene {
                 target: None,
             }),
         }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (positions, rotations, scales, sh_dc, opacity, sh_degree=0, sh_rest=None))]
+    fn from_numpy(
+        positions: PyReadonlyArray2<'_, f32>,
+        rotations: PyReadonlyArray2<'_, f32>,
+        scales: PyReadonlyArray2<'_, f32>,
+        sh_dc: PyReadonlyArray2<'_, f32>,
+        opacity: PyReadonlyArray1<'_, f32>,
+        sh_degree: u8,
+        sh_rest: Option<PyReadonlyArray2<'_, f32>>,
+    ) -> Self {
+        let gaussians = numpy_to_gaussians(
+            positions, rotations, scales, sh_dc, opacity, sh_degree, sh_rest,
+        );
+        let (bbox_min, bbox_max) = compute_bbox(&gaussians.positions);
+        let splat_count = gaussians.count();
+        let sh_deg = gaussians.sh_degree.get();
+        let renderer = Renderer::new();
+        let resources = renderer.build_splats_resources(&gaussians);
+        Self {
+            bbox_max,
+            bbox_min,
+            splat_count,
+            sh_deg,
+            inner: Mutex::new(Inner {
+                renderer,
+                resources,
+                target: None,
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (positions, rotations, scales, sh_dc, opacity, sh_degree=0, sh_rest=None))]
+    fn update(
+        &mut self,
+        positions: PyReadonlyArray2<'_, f32>,
+        rotations: PyReadonlyArray2<'_, f32>,
+        scales: PyReadonlyArray2<'_, f32>,
+        sh_dc: PyReadonlyArray2<'_, f32>,
+        opacity: PyReadonlyArray1<'_, f32>,
+        sh_degree: u8,
+        sh_rest: Option<PyReadonlyArray2<'_, f32>>,
+    ) {
+        let gaussians = numpy_to_gaussians(
+            positions, rotations, scales, sh_dc, opacity, sh_degree, sh_rest,
+        );
+        let (bbox_min, bbox_max) = compute_bbox(&gaussians.positions);
+        self.bbox_min = bbox_min;
+        self.bbox_max = bbox_max;
+        self.splat_count = gaussians.count();
+        self.sh_deg = gaussians.sh_degree.get();
+        let mut inner = self.inner.lock().unwrap();
+        inner.resources = inner.renderer.build_splats_resources(&gaussians);
     }
 
     #[getter]
@@ -104,21 +192,13 @@ impl Scene {
         self.bbox_max.into()
     }
 
-    /// Render the scene from a look-at camera. Returns raw RGBA8 bytes,
-    /// length `4 * width * height`. Decode with PIL / numpy:
-    ///
-    /// ```python
-    /// import numpy as np
-    /// pixels = scene.render([3,2,5], [0,0,0], [0,1,0], 60.0, 1280, 720)
-    /// img = np.frombuffer(pixels, dtype=np.uint8).reshape(720, 1280, 4)
-    /// ```
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         eye, target, up, fov_y_deg, width, height, foveated_strength = 0.0,
     ))]
-    fn render(
+    fn render<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         eye: [f32; 3],
         target: [f32; 3],
         up: [f32; 3],
@@ -126,7 +206,7 @@ impl Scene {
         width: u32,
         height: u32,
         foveated_strength: f32,
-    ) -> PyObject {
+    ) -> Bound<'py, PyArray3<u8>> {
         let aspect = (width as f32) / (height as f32);
         let diag = (Vec3::from(eye) - Vec3::from(target)).length().max(1e-3);
         let camera = Camera::look_at(
@@ -155,9 +235,6 @@ impl Scene {
                     view,
                 });
             }
-            // Split borrows: we need `renderer` and `target` simultaneously
-            // (one calls into the other). Take them as immutable refs after
-            // the mutable mutation above.
             let target = inner.target.as_ref().unwrap();
             inner.renderer.render_splats_to_view(
                 &target.view,
@@ -169,7 +246,8 @@ impl Scene {
                 .renderer
                 .read_back_texture(width, height, &target.texture)
         });
-        PyBytes::new_bound(py, &pixels).into()
+        let arr = Array3::from_shape_vec((height as usize, width as usize, 4), pixels).unwrap();
+        PyArray3::from_owned_array_bound(py, arr)
     }
 }
 

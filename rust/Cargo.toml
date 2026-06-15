@@ -49,6 +49,7 @@ hdrhistogram = "7"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 memmap2 = "0.9"
+numpy = { version = "0.22", default-features = false }
 memory-stats = "1"
 ply-rs = "0.1"
 pollster = "0.4"
