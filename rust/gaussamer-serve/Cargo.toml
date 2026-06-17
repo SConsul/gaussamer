@@ -1,0 +1,20 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "gaussamer-serve"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "gaussamer-serve"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+flate2.workspace = true
+tiny_http.workspace = true

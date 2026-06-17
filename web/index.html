@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>gsplat-viewer</title>
+  <title>gaussamer-viewer</title>
   <style>
     html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; color: #ddd; font: 13px/1.4 system-ui, -apple-system, sans-serif; }
-    canvas#gsplat-canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+    canvas#gaussamer-canvas { display: block; width: 100vw; height: 100vh; outline: none; }
     #status {
       position: fixed; top: 12px; left: 12px;
       background: rgba(0,0,0,0.55); padding: 8px 12px; border-radius: 4px;
@@ -17,12 +17,12 @@
   </style>
 </head>
 <body>
-  <canvas id="gsplat-canvas" tabindex="0"></canvas>
+  <canvas id="gaussamer-canvas" tabindex="0"></canvas>
   <div id="status"></div>
   <script type="module">
-    import init from './pkg/gsplat_web.js';
+    import init from './pkg/gaussamer_web.js';
 
-    const canvas = document.getElementById('gsplat-canvas');
+    const canvas = document.getElementById('gaussamer-canvas');
     const status = document.getElementById('status');
     const params = new URLSearchParams(window.location.search);
     const scene = params.get('scene') || 'scene.ply';

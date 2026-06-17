@@ -1,0 +1,62 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "gaussamer-web"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Passthrough to gaussamer-render's renderer-path features. Built into the
+# wasm bundle at compile time, so the browser sees whichever paths the
+# build script enabled.
+[features]
+default = []
+gpu-sort = ["gaussamer-render/gpu-sort", "gaussamer-viewer/gpu-sort"]
+gpu-cull = ["gaussamer-render/gpu-cull", "gaussamer-viewer/gpu-cull"]
+tile-raster = ["gaussamer-render/tile-raster", "gaussamer-viewer/tile-raster"]
+lod = ["gaussamer-render/lod", "gaussamer-viewer/lod"]
+
+[dependencies]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook.workspace = true
+futures-channel.workspace = true
+glam.workspace = true
+gaussamer-io.workspace = true
+# gaussamer-render listed as a direct dep (in addition to its transitive
+# pull-in via gaussamer-viewer) so that the `[features]` passthrough below
+# can target it — Cargo features can only forward to direct dependencies.
+gaussamer-render.workspace = true
+gaussamer-types.workspace = true
+gaussamer-viewer.workspace = true
+js-sys.workspace = true
+vor = { workspace = true, features = ["web"] }
+# wasm-bindgen-rayon provides `init_thread_pool` — the host-side handshake
+# that spins up Web Workers backed by SharedArrayBuffer so the same `rayon`
+# we use natively can parallelize on wasm. Requires nightly Rust to rebuild
+# std with the atomics target feature; see `web/build.sh`.
+rayon.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+wasm-bindgen-rayon = "1"
+web-time.workspace = true
+web-sys = { workspace = true, features = [
+  "console",
+  "Document",
+  "Location",
+  "Navigator",
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "Request",
+  "RequestInit",
+  "RequestMode",
+  "Response",
+  "Window",
+] }

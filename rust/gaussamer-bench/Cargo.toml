@@ -1,0 +1,44 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "gaussamer-bench"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+# Passthrough to gaussamer-render's renderer-path features so users can
+# `cargo run -p gaussamer-bench --features gpu-cull` without quoting the
+# `gaussamer-render/` namespace.
+[features]
+default = []
+gpu-sort = ["gaussamer-render/gpu-sort"]
+gpu-cull = ["gaussamer-render/gpu-cull"]
+tile-raster = ["gaussamer-render/tile-raster"]
+lod = ["gaussamer-render/lod"]
+
+[[bin]]
+name = "gaussamer-bench"
+path = "src/main.rs"
+
+[[bin]]
+name = "tier0-compare"
+path = "src/bin/tier0_compare.rs"
+
+[[bin]]
+name = "tier-quality"
+path = "src/bin/tier_quality.rs"
+
+[dependencies]
+clap.workspace = true
+glam.workspace = true
+gaussamer-io.workspace = true
+gaussamer-render.workspace = true
+gaussamer-types.workspace = true
+image.workspace = true
+memory-stats.workspace = true
+web-time.workspace = true
+wgpu.workspace = true

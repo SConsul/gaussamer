@@ -1,14 +1,14 @@
 [workspace]
 members = [
-  "gsplat-bench",
-  "gsplat-gpu-sort",
-  "gsplat-io",
-  "gsplat-py",
-  "gsplat-render",
-  "gsplat-serve",
-  "gsplat-types",
-  "gsplat-viewer",
-  "gsplat-web",
+  "gaussamer-bench",
+  "gaussamer-gpu-sort",
+  "gaussamer-io",
+  "gaussamer-py",
+  "gaussamer-render",
+  "gaussamer-serve",
+  "gaussamer-types",
+  "gaussamer-viewer",
+  "gaussamer-web",
 ]
 resolver = "2"
 
@@ -16,7 +16,7 @@ resolver = "2"
 authors = ["Sarthak <sarthak@maticrobots.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/SConsul/gsplat_rs"
+repository = "https://github.com/SConsul/gaussamer"
 rust-version = "1.88"
 version = "0.1.0"
 
@@ -39,11 +39,11 @@ futures-channel = { version = "0.3", default-features = false, features = [
   "std",
 ] }
 glam = { version = "0.29", features = ["bytemuck"] }
-gsplat-gpu-sort = { path = "gsplat-gpu-sort", version = "0.1.0" }
-gsplat-io = { path = "gsplat-io", version = "0.1.0" }
-gsplat-render = { path = "gsplat-render", version = "0.1.0" }
-gsplat-types = { path = "gsplat-types", version = "0.1.0" }
-gsplat-viewer = { path = "gsplat-viewer", version = "0.1.0" }
+gaussamer-gpu-sort = { path = "gaussamer-gpu-sort", version = "0.1.0" }
+gaussamer-io = { path = "gaussamer-io", version = "0.1.0" }
+gaussamer-render = { path = "gaussamer-render", version = "0.1.0" }
+gaussamer-types = { path = "gaussamer-types", version = "0.1.0" }
+gaussamer-viewer = { path = "gaussamer-viewer", version = "0.1.0" }
 half = "2"
 hdrhistogram = "7"
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -904,6 +904,144 @@ dependencies = [
 ]
 
 [[package]]
+name = "gaussamer-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "gaussamer-io",
+ "gaussamer-render",
+ "gaussamer-types",
+ "glam",
+ "image",
+ "memory-stats",
+ "web-time",
+ "wgpu",
+]
+
+[[package]]
+name = "gaussamer-gpu-sort"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "log",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
+name = "gaussamer-io"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.1",
+ "bytemuck",
+ "clap",
+ "flate2",
+ "gaussamer-types",
+ "glam",
+ "memmap2",
+ "ply-rs",
+ "rayon",
+ "ruzstd",
+ "vor",
+ "web-time",
+ "zstd",
+]
+
+[[package]]
+name = "gaussamer-py"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "gaussamer-io",
+ "gaussamer-render",
+ "gaussamer-types",
+ "glam",
+ "numpy",
+ "pyo3",
+ "wgpu",
+]
+
+[[package]]
+name = "gaussamer-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "gaussamer-gpu-sort",
+ "gaussamer-io",
+ "gaussamer-types",
+ "glam",
+ "half",
+ "image",
+ "log",
+ "pollster",
+ "rayon",
+ "vor",
+ "web-time",
+ "wgpu",
+]
+
+[[package]]
+name = "gaussamer-serve"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "tiny_http",
+]
+
+[[package]]
+name = "gaussamer-types"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "tokio",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "gaussamer-viewer"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "gaussamer-io",
+ "gaussamer-render",
+ "gaussamer-types",
+ "glam",
+ "pollster",
+ "vor",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "gaussamer-web"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "futures-channel",
+ "gaussamer-io",
+ "gaussamer-render",
+ "gaussamer-types",
+ "gaussamer-viewer",
+ "glam",
+ "js-sys",
+ "rayon",
+ "vor",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-rayon",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
 name = "gethostname"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1017,144 +1155,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fdf242682df893b86f33a73828fb09ca4b2d3bb6cc95249707fc684d27484b91"
 dependencies = [
  "bitflags 2.11.1",
-]
-
-[[package]]
-name = "gsplat-bench"
-version = "0.1.0"
-dependencies = [
- "clap",
- "glam",
- "gsplat-io",
- "gsplat-render",
- "gsplat-types",
- "image",
- "memory-stats",
- "web-time",
- "wgpu",
-]
-
-[[package]]
-name = "gsplat-gpu-sort"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "log",
- "pollster",
- "wgpu",
-]
-
-[[package]]
-name = "gsplat-io"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.11.1",
- "bytemuck",
- "clap",
- "flate2",
- "glam",
- "gsplat-types",
- "memmap2",
- "ply-rs",
- "rayon",
- "ruzstd",
- "vor",
- "web-time",
- "zstd",
-]
-
-[[package]]
-name = "gsplat-py"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "gsplat-io",
- "gsplat-render",
- "gsplat-types",
- "numpy",
- "pyo3",
- "wgpu",
-]
-
-[[package]]
-name = "gsplat-render"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "gsplat-gpu-sort",
- "gsplat-io",
- "gsplat-types",
- "half",
- "image",
- "log",
- "pollster",
- "rayon",
- "vor",
- "web-time",
- "wgpu",
-]
-
-[[package]]
-name = "gsplat-serve"
-version = "0.1.0"
-dependencies = [
- "clap",
- "flate2",
- "tiny_http",
-]
-
-[[package]]
-name = "gsplat-types"
-version = "0.1.0"
-dependencies = [
- "glam",
- "tokio",
- "wasm-bindgen-futures",
-]
-
-[[package]]
-name = "gsplat-viewer"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "glam",
- "gsplat-io",
- "gsplat-render",
- "gsplat-types",
- "pollster",
- "vor",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "gsplat-web"
-version = "0.1.0"
-dependencies = [
- "console_error_panic_hook",
- "futures-channel",
- "glam",
- "gsplat-io",
- "gsplat-render",
- "gsplat-types",
- "gsplat-viewer",
- "js-sys",
- "rayon",
- "vor",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-bindgen-rayon",
- "web-sys",
- "web-time",
 ]
 
 [[package]]

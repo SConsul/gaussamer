@@ -1,0 +1,43 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "gaussamer-io"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bitflags.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+flate2.workspace = true
+glam.workspace = true
+gaussamer-types.workspace = true
+ply-rs.workspace = true
+# rayon works on wasm32 only when the build enables the atomics target
+# feature + rebuilds std (see web/build.sh). On a stock wasm build the
+# `rayon::*::par_iter` calls compile to single-threaded fallbacks anyway,
+# so it's safe to depend on rayon everywhere.
+rayon.workspace = true
+web-time.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+memmap2.workspace = true
+vor = { workspace = true, features = ["mac"] }
+# Native: C-bindgen zstd — fast encode + decode.
+zstd.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vor = { workspace = true, features = ["web"] }
+# Wasm: pure-Rust zstd. Decode-only — encoding (`to_spz` CLI) runs
+# natively. zstd-sys's C bindings can't cross-compile to wasm32.
+ruzstd.workspace = true
+
+[[bin]]
+name = "to_spz"
+path = "src/bin/to_spz.rs"
+required-features = []

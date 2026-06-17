@@ -1,0 +1,27 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "gaussamer-py"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+# Python extension module: cdylib for the .so/.pyd, rlib so tests/examples can
+# still link the crate normally.
+[lib]
+name = "gaussamer"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+glam.workspace = true
+bytemuck.workspace = true
+gaussamer-io.workspace = true
+gaussamer-render.workspace = true
+gaussamer-types.workspace = true
+numpy.workspace = true
+pyo3.workspace = true
+wgpu.workspace = true

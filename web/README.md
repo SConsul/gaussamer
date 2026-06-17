@@ -1,4 +1,4 @@
-# gsplat-viewer in the browser
+# gaussamer-viewer in the browser
 
 WebGPU-only. Tested in Chrome 113+ / Edge 113+ / Safari Tech Preview / Firefox Nightly with `dom.webgpu.enabled`.
 
@@ -22,7 +22,7 @@ brew install binaryen            # optional: provides `wasm-opt`
 
 ```sh
 ./web/build.sh
-cd rust && cargo run -p gsplat-serve -r -- ../data/luigi.ply
+cd rust && cargo run -p gaussamer-serve -r -- ../data/luigi.ply
 ```
 
 ### Renderer-path feature flags
@@ -42,8 +42,8 @@ GSPLAT_FEATURES="gpu-cull lod"   ./web/build.sh   # +LOD (only wins on sh3 scene
 Native builds use the same feature names directly:
 
 ```sh
-cd rust && cargo run -p gsplat-bench --release --features gpu-cull -- <scenes>
-cd rust && cargo run -p gsplat-viewer --release --features gpu-cull -- <scene>
+cd rust && cargo run -p gaussamer-bench --release --features gpu-cull -- <scenes>
+cd rust && cargo run -p gaussamer-viewer --release --features gpu-cull -- <scene>
 ```
 
 Numeric tuning knobs that can't be expressed as features stay as env
@@ -58,12 +58,12 @@ wherever you point it; nothing gets copied.
 Custom port:
 
 ```sh
-cargo run -p gsplat-serve -r -- ../data/luigi.ply --port 9000
+cargo run -p gaussamer-serve -r -- ../data/luigi.ply --port 9000
 ```
 
 ## URL parameters
 
-- `?scene=<filename>` — picks the file to fetch. `gsplat-serve` auto-redirects
+- `?scene=<filename>` — picks the file to fetch. `gaussamer-serve` auto-redirects
   `/` to this query with the basename of the file it was launched with, so you
   don't normally type this.
 
@@ -85,13 +85,13 @@ cargo run -p gsplat-serve -r -- ../data/luigi.ply --port 9000
 
 ```
 web/
-  index.html         — entry page (loads pkg/gsplat_web.js, has #gsplat-canvas)
+  index.html         — entry page (loads pkg/gaussamer_web.js, has #gaussamer-canvas)
   build.sh           — cargo build --target wasm32 + wasm-bindgen
   pkg/               — generated; the wasm + JS glue (gitignored)
 data/                — scene .ply / .splat files (gitignored, served read-only)
 ```
 
-`gsplat-serve` (the workspace's `cargo run -p gsplat-serve`) sets
+`gaussamer-serve` (the workspace's `cargo run -p gaussamer-serve`) sets
 `Cross-Origin-Opener-Policy: same-origin` +
 `Cross-Origin-Embedder-Policy: require-corp` on every response, which
 unlocks `SharedArrayBuffer` — required by `wasm-bindgen-rayon` to share
@@ -100,13 +100,13 @@ the wasm linear memory across the Web Workers in its thread pool.
 ## Threading
 
 The bundle ships a `wasm-bindgen-rayon` thread pool sized from
-`navigator.hardwareConcurrency` (capped at 8). `gsplat-web::start()` awaits
+`navigator.hardwareConcurrency` (capped at 8). `gaussamer-web::start()` awaits
 `initThreadPool(...)` before doing any rayon work, so the per-frame cull +
 depth sort and the load-time PLY/splat parse all parallelize across
 workers. With COOP/COEP misconfigured the pool init will throw a
 `SharedArrayBuffer is not defined` — that's the symptom to look for.
 
 Each load logs IO timings to the browser console as
-`gsplat-web: io.<key>=<value>` (pool size, pool init ms, fetch ms,
+`gaussamer-web: io.<key>=<value>` (pool size, pool init ms, fetch ms,
 parse ms, scene file MB, fetch MB/s). The viewer's "IO" sidebar tab (toggle
 with TAB) shows the same plus `renderer_init_ms` and `build_resources_ms`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build gsplat-web for wasm + run wasm-bindgen + (optional) wasm-opt.
+# Build gaussamer-web for wasm + run wasm-bindgen + (optional) wasm-opt.
 #
 # Threading: this build uses wasm-bindgen-rayon. That requires:
 #   1. The wasm `atomics` target feature, which means rebuilding std with
@@ -11,7 +11,7 @@ set -euo pipefail
 #      wasm-bindgen needs to inject per-worker thread-id glue.
 #   3. A post-bindgen patch that rewrites the `import('../../..')` in
 #      `workerHelpers.js` (which only resolves with a bundler) to the
-#      explicit `../../../gsplat_web.js` so workers reach the main module
+#      explicit `../../../gaussamer_web.js` so workers reach the main module
 #      in a bundler-less / `--target web` setup.
 #
 # Required toolchain:
@@ -76,7 +76,7 @@ fi
 cargo +nightly build \
   --target wasm32-unknown-unknown \
   -Z build-std=panic_abort,std \
-  -p gsplat-web \
+  -p gaussamer-web \
   "${FEATURE_FLAG[@]}" \
   --release
 
@@ -94,7 +94,7 @@ fi
   --split-linked-modules \
   --out-dir "$ROOT/web/pkg" \
   --no-typescript \
-  "target/wasm32-unknown-unknown/release/gsplat_web.wasm"
+  "target/wasm32-unknown-unknown/release/gaussamer_web.wasm"
 
 # Post-bindgen patch: `workerHelpers.js` ships with `import('../../..')`,
 # which only resolves correctly via a bundler that maps the package root
@@ -103,7 +103,7 @@ fi
 # "Failed to fetch dynamically imported module". Rewriting it to the
 # explicit filename is enough.
 for f in "$ROOT"/web/pkg/snippets/wasm-bindgen-rayon-*/src/workerHelpers.js; do
-  sed -i.bak "s|import('../../..')|import('../../../gsplat_web.js')|" "$f"
+  sed -i.bak "s|import('../../..')|import('../../../gaussamer_web.js')|" "$f"
   rm -f "$f.bak"
 done
 
@@ -111,7 +111,7 @@ done
 # feature live through the optimization passes; without it wasm-opt would
 # strip the shared-memory imports.
 WASM_OPT="$(command -v wasm-opt || true)"
-WASM_OUT="$ROOT/web/pkg/gsplat_web_bg.wasm"
+WASM_OUT="$ROOT/web/pkg/gaussamer_web_bg.wasm"
 if [[ -n "$WASM_OPT" ]]; then
   before=$(stat -f %z "$WASM_OUT" 2>/dev/null || stat -c %s "$WASM_OUT")
   "$WASM_OPT" -O3 \
@@ -129,8 +129,8 @@ fi
 
 echo
 echo "Build complete. Run the viewer with any local scene file:"
-echo "  cd $ROOT/rust && cargo run -p gsplat-serve -r -- $ROOT/data/luigi.ply"
-echo "  cd $ROOT/rust && cargo run -p gsplat-serve -r -- $ROOT/data/luigi.ply --port 9000"
+echo "  cd $ROOT/rust && cargo run -p gaussamer-serve -r -- $ROOT/data/luigi.ply"
+echo "  cd $ROOT/rust && cargo run -p gaussamer-serve -r -- $ROOT/data/luigi.ply --port 9000"
 echo "Then open http://localhost:8000/ -- it auto-redirects to ?scene=<file>."
-echo "Threaded path needs COOP+COEP (gsplat-serve already sends them)."
+echo "Threaded path needs COOP+COEP (gaussamer-serve already sends them)."
 echo "Add ?threads=N (1..16) to override the auto-detected pool size."
