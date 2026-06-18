@@ -529,7 +529,8 @@ fn importance_order(g: &Gaussians, camera_eye: Option<Vec3>, dist_weight: f32) -
     let log_score = |i: usize| -> f32 {
         let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
         let s = g.scale[i];
-        let base = p.ln() + s.x + s.y + s.z;
+        let min_scale = s.x.min(s.y).min(s.z);
+        let base = p.ln() + s.x + s.y + s.z - min_scale;
         match camera_eye {
             Some(eye) => {
                 let dist = (g.positions[i] - eye).length().max(0.01);
@@ -608,7 +609,8 @@ fn spatial_importance_order(g: &Gaussians, camera: &ViewCamera, mode: &SpatialMo
     let base_score = |i: usize| -> f32 {
         let p = 1.0 / (1.0 + (-g.opacity[i]).exp());
         let s = g.scale[i];
-        p.ln() + s.x + s.y + s.z
+        let min_scale = s.x.min(s.y).min(s.z);
+        p.ln() + s.x + s.y + s.z - min_scale
     };
     let spatial_score = |i: usize, weight: f32| -> f32 {
         let base = base_score(i);
