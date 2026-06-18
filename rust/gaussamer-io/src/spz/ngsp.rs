@@ -337,7 +337,8 @@ pub(super) fn encode(gaussians: &Gaussians) -> Vec<u8> {
     let colors = encode_colors(&gaussians.sh_dc);
     let scales = encode_scales(&gaussians.scale);
     let rotations = encode_rotations(&gaussians.rotation);
-    let sh = encode_sh(&gaussians.sh_rest);
+    let sh_sparse = sparsify_sh(&gaussians.sh_rest);
+    let sh = encode_sh(&sh_sparse);
     assert_eq!(positions.len(), count * 9);
     assert_eq!(alphas.len(), count);
     assert_eq!(colors.len(), count * 3);
@@ -472,6 +473,15 @@ fn encode_rotations(rotations: &[[f32; 4]]) -> Vec<u8> {
         out.push(((packed >> 24) & 0xff) as u8);
     }
     out
+}
+
+const SH_SPARSIFY_THRESHOLD: f32 = 0.05;
+
+fn sparsify_sh(sh_rest: &[f32]) -> Vec<f32> {
+    sh_rest
+        .iter()
+        .map(|&s| if s.abs() < SH_SPARSIFY_THRESHOLD { 0.0 } else { s })
+        .collect()
 }
 
 fn encode_sh(sh_rest: &[f32]) -> Vec<u8> {
@@ -700,7 +710,8 @@ fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
         raw.extend_from_slice(&encode_colors(&g.sh_dc[s..e]));
         raw.extend_from_slice(&encode_scales(&g.scale[s..e]));
         raw.extend_from_slice(&encode_rotations(&g.rotation[s..e]));
-        raw.extend_from_slice(&encode_sh(&g.sh_rest[s * rest_per..e * rest_per]));
+        let sh_sparse = sparsify_sh(&g.sh_rest[s * rest_per..e * rest_per]);
+        raw.extend_from_slice(&encode_sh(&sh_sparse));
         let comp = zstd_compress(&raw);
         tiers.push((e - s, raw.len(), comp));
     }
@@ -947,9 +958,13 @@ mod tests {
         let back = read_bytes(&bytes);
         assert_eq!(back.sh_rest.len(), 45);
         for (i, (orig, decoded)) in rest.iter().zip(back.sh_rest.iter()).enumerate() {
-            // Step is 1/128 ≈ 0.0078; error ≤ half a step.
+            let tol = if orig.abs() < SH_SPARSIFY_THRESHOLD {
+                SH_SPARSIFY_THRESHOLD
+            } else {
+                0.01
+            };
             assert!(
-                (orig - decoded).abs() < 0.01,
+                (orig - decoded).abs() < tol,
                 "sh_rest[{i}] {orig} ≉ {decoded}",
             );
         }
