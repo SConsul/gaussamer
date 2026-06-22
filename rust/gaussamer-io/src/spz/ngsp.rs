@@ -516,6 +516,7 @@ fn quantize_scale(s: f32) -> u8 {
     v.round().clamp(0.0, 255.0) as u8
 }
 
+#[cfg(test)]
 fn encode_rotations(rotations: &[[f32; 4]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rotations.len() * 4);
     for q in rotations {
@@ -553,6 +554,64 @@ fn encode_rotations(rotations: &[[f32; 4]]) -> Vec<u8> {
         out.push(((packed >> 24) & 0xff) as u8);
     }
     out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_rotations_compact(rotations: &[[f32; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rotations.len() * 4);
+    for q in rotations {
+        let inv = 1.0 / (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        let n = [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv];
+        let largest_idx = (0..4)
+            .max_by(|&a, &b| n[a].abs().partial_cmp(&n[b].abs()).unwrap())
+            .unwrap();
+        let sign = if n[largest_idx] < 0.0 { -1.0 } else { 1.0 };
+        let mut three = [0.0f32; 3];
+        let mut j = 0;
+        for (i, &c) in n.iter().enumerate() {
+            if i == largest_idx {
+                continue;
+            }
+            three[j] = c * sign;
+            j += 1;
+        }
+        let scale = std::f32::consts::SQRT_2 * 127.0;
+        out.push(largest_idx as u8);
+        for &v in &three {
+            let q = (v * scale).round().clamp(-128.0, 127.0) as i8;
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+fn decode_rotations_compact(bytes: &[u8], count: usize) -> Vec<[f32; 4]> {
+    use rayon::prelude::*;
+    assert_eq!(bytes.len(), count * 4);
+    bytes
+        .par_chunks_exact(4)
+        .map(|b| {
+            let largest_idx = b[0] as usize;
+            let scale = 1.0 / std::f32::consts::SQRT_2 / 127.0;
+            let c0 = b[1] as i8 as f32 * scale;
+            let c1 = b[2] as i8 as f32 * scale;
+            let c2 = b[3] as i8 as f32 * scale;
+            let sum_sq = (c0 * c0 + c1 * c1 + c2 * c2).min(1.0);
+            let largest = (1.0 - sum_sq).sqrt();
+            let mut q = [0.0f32; 4];
+            let three = [c0, c1, c2];
+            let mut j = 0usize;
+            for (i, slot) in q.iter_mut().enumerate() {
+                if i == largest_idx {
+                    *slot = largest;
+                } else {
+                    *slot = three[j];
+                    j += 1;
+                }
+            }
+            q
+        })
+        .collect()
 }
 
 const SH_SPARSIFY_THRESHOLD: f32 = 0.05;
@@ -809,7 +868,7 @@ fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
         raw.extend_from_slice(&encode_alphas(&opacity));
         raw.extend_from_slice(&byte_shuffle(&encode_colors(&sh_dc), 3));
         raw.extend_from_slice(&byte_shuffle(&encode_scales(&scale), 3));
-        raw.extend_from_slice(&encode_rotations(&rotation));
+        raw.extend_from_slice(&byte_shuffle(&encode_rotations_compact(&rotation), 4));
         raw.extend_from_slice(&encode_sh(&sh_sparse));
         let comp = zstd_compress(&raw);
         tiers.push((e - s, raw.len(), comp));
@@ -921,12 +980,13 @@ pub fn decode_tier_into(
         let pos_us = byte_unshuffle(&raw[pos], 9);
         let color_us = byte_unshuffle(&raw[color], 3);
         let scale_us = byte_unshuffle(&raw[scale], 3);
+        let rot_us = byte_unshuffle(&raw[rot], 4);
         acc.positions
             .extend(decode_positions(&pos_us, tc, fixed_scale));
         acc.opacity.extend(decode_alphas(&raw[alpha], tc));
         acc.sh_dc.extend(decode_colors(&color_us, tc));
         acc.scale.extend(decode_scales(&scale_us, tc));
-        acc.rotation.extend(decode_rotations(&raw[rot], tc));
+        acc.rotation.extend(decode_rotations_compact(&rot_us, tc));
         acc.sh_rest.extend(decode_sh(&raw[sh], tc, rest_per));
     } else {
         acc.positions
