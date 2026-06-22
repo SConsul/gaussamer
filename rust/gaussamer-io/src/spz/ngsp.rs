@@ -432,7 +432,7 @@ const fn expand_bits(v: u32) -> u64 {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn zstd_compress(data: &[u8]) -> Vec<u8> {
-    zstd::encode_all(data, 19).unwrap()
+    zstd::encode_all(data, 22).unwrap()
 }
 
 fn byte_shuffle(data: &[u8], elem_size: usize) -> Vec<u8> {
