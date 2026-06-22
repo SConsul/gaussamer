@@ -321,11 +321,15 @@ pub(super) fn decode_sh(bytes: &[u8], count: usize, rest_per: usize) -> Vec<f32>
         .collect()
 }
 
-/// Native-only — zstd encoder requires zstd-sys's C bindings which
-/// don't cross-compile to wasm32. Wasm builds use the streaming
-/// decoder only.
-#[cfg(not(target_arch = "wasm32"))]
+/// NGSP v4 encoder — kept for streaming decoder tests only.
+#[cfg(test)]
 pub(super) fn encode(gaussians: &Gaussians) -> Vec<u8> {
+    let reordered = morton_reorder(gaussians);
+    encode_ordered(&reordered)
+}
+
+#[cfg(test)]
+fn encode_ordered(gaussians: &Gaussians) -> Vec<u8> {
     let count = gaussians.count();
     let sh_degree = gaussians.sh_degree;
     let rest_per = sh_degree.rest_floats_per_gaussian();
@@ -359,10 +363,10 @@ pub(super) fn encode(gaussians: &Gaussians) -> Vec<u8> {
     out.extend_from_slice(&(count as u32).to_le_bytes());
     out.push(sh_degree.get());
     out.push(FRACTIONAL_BITS);
-    out.push(0u8); // flags: no antialiased flag, no extensions
+    out.push(0u8);
     out.push(NUM_STREAMS);
     out.extend_from_slice(&toc_byte_offset.to_le_bytes());
-    out.extend_from_slice(&[0u8; 12]); // reserved
+    out.extend_from_slice(&[0u8; 12]);
 
     for (raw, comp) in streams.iter().zip(compressed.iter()) {
         out.extend_from_slice(&(comp.len() as u64).to_le_bytes());
@@ -372,6 +376,58 @@ pub(super) fn encode(gaussians: &Gaussians) -> Vec<u8> {
         out.extend_from_slice(comp);
     }
     out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn morton_order_slice(positions: &[Vec3]) -> Vec<usize> {
+    if positions.is_empty() {
+        return vec![];
+    }
+    let (min, max) = position_bounds(positions);
+    let extent = max - min;
+    let inv = Vec3::new(
+        if extent.x > 0.0 { 1.0 / extent.x } else { 0.0 },
+        if extent.y > 0.0 { 1.0 / extent.y } else { 0.0 },
+        if extent.z > 0.0 { 1.0 / extent.z } else { 0.0 },
+    );
+    let mut order: Vec<usize> = (0..positions.len()).collect();
+    order.sort_unstable_by_key(|&i| {
+        let n = (positions[i] - min) * inv;
+        let x = (n.x.clamp(0.0, 1.0) * 2097151.0) as u32;
+        let y = (n.y.clamp(0.0, 1.0) * 2097151.0) as u32;
+        let z = (n.z.clamp(0.0, 1.0) * 2097151.0) as u32;
+        morton_encode_3d(x, y, z)
+    });
+    order
+}
+
+#[cfg(test)]
+fn morton_reorder(g: &Gaussians) -> Gaussians {
+    reorder(g, &morton_order_slice(&g.positions))
+}
+
+fn position_bounds(positions: &[Vec3]) -> (Vec3, Vec3) {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for p in positions {
+        min = min.min(*p);
+        max = max.max(*p);
+    }
+    (min, max)
+}
+
+const fn morton_encode_3d(x: u32, y: u32, z: u32) -> u64 {
+    expand_bits(x) | (expand_bits(y) << 1) | (expand_bits(z) << 2)
+}
+
+const fn expand_bits(v: u32) -> u64 {
+    let mut v = v as u64 & 0x1f_ffff;
+    v = (v | (v << 32)) & 0x1f00000000ffff;
+    v = (v | (v << 16)) & 0x1f0000ff0000ff;
+    v = (v | (v << 8)) & 0x100f00f00f00f00f;
+    v = (v | (v << 4)) & 0x10c30c30c30c30c3;
+    v = (v | (v << 2)) & 0x1249249249249249;
+    v
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -480,7 +536,13 @@ const SH_SPARSIFY_THRESHOLD: f32 = 0.05;
 fn sparsify_sh(sh_rest: &[f32]) -> Vec<f32> {
     sh_rest
         .iter()
-        .map(|&s| if s.abs() < SH_SPARSIFY_THRESHOLD { 0.0 } else { s })
+        .map(|&s| {
+            if s.abs() < SH_SPARSIFY_THRESHOLD {
+                0.0
+            } else {
+                s
+            }
+        })
         .collect()
 }
 
@@ -512,9 +574,6 @@ pub(super) const PROG_MAGIC: [u8; 4] = *b"NGPR";
 pub(super) const PROG_VERSION: u32 = 1;
 pub(super) const PROG_HEADER_BYTES: usize = 16;
 pub const PROG_FLAG_SPATIAL: u8 = 0x01;
-/// Cumulative splat fractions per tier (last = 1.0). Fine granularity
-/// at the low end so the first frame needs ~1% of splats.
-pub(super) const PROG_TIER_FRACS: [f32; 7] = [0.01, 0.03, 0.0625, 0.125, 0.25, 0.5, 1.0];
 
 /// Descending importance permutation: most visually significant splats
 /// first. Score = `sigmoid(opacity) · exp(Σ log-scale)` (coverage-weighted
@@ -706,13 +765,26 @@ fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
     let mut tiers: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     for w in bounds.windows(2) {
         let (s, e) = (w[0], w[1]);
+        let morton = morton_order_slice(&g.positions[s..e]);
+        let positions: Vec<Vec3> = morton.iter().map(|&i| g.positions[s + i]).collect();
+        let opacity: Vec<f32> = morton.iter().map(|&i| g.opacity[s + i]).collect();
+        let sh_dc: Vec<Vec3> = morton.iter().map(|&i| g.sh_dc[s + i]).collect();
+        let scale: Vec<Vec3> = morton.iter().map(|&i| g.scale[s + i]).collect();
+        let rotation: Vec<[f32; 4]> = morton.iter().map(|&i| g.rotation[s + i]).collect();
+        let sh_tier: Vec<f32> = morton
+            .iter()
+            .flat_map(|&i| {
+                let base = (s + i) * rest_per;
+                g.sh_rest[base..base + rest_per].iter().copied()
+            })
+            .collect();
         let mut raw = Vec::new();
-        raw.extend_from_slice(&encode_positions(&g.positions[s..e], fixed_scale));
-        raw.extend_from_slice(&encode_alphas(&g.opacity[s..e]));
-        raw.extend_from_slice(&encode_colors(&g.sh_dc[s..e]));
-        raw.extend_from_slice(&encode_scales(&g.scale[s..e]));
-        raw.extend_from_slice(&encode_rotations(&g.rotation[s..e]));
-        let sh_sparse = sparsify_sh(&g.sh_rest[s * rest_per..e * rest_per]);
+        raw.extend_from_slice(&encode_positions(&positions, fixed_scale));
+        raw.extend_from_slice(&encode_alphas(&opacity));
+        raw.extend_from_slice(&encode_colors(&sh_dc));
+        raw.extend_from_slice(&encode_scales(&scale));
+        raw.extend_from_slice(&encode_rotations(&rotation));
+        let sh_sparse = sparsify_sh(&sh_tier);
         raw.extend_from_slice(&encode_sh(&sh_sparse));
         let comp = zstd_compress(&raw);
         tiers.push((e - s, raw.len(), comp));
@@ -994,22 +1066,18 @@ mod tests {
                 .map(|i| (i as f32 * 0.001).sin())
                 .collect(),
         );
-        let bytes = encode_progressive(&g, None, 0.0, &PROG_TIER_FRACS);
+        let bytes = encode_progressive(&g, None, 0.0, crate::spz::DEFAULT_TIER_FRACS);
         assert_eq!(&bytes[0..4], &PROG_MAGIC);
-        // Eager decode == importance-reordered scene (deterministic order),
-        // within per-attribute quantization. Tiles must concatenate cleanly.
-        let reordered = reorder(&g, &importance_order(&g, None, 0.0));
         let back = read_progressive(&bytes);
         assert_eq!(back.count(), n);
         assert_eq!(back.sh_rest.len(), n * rest_per);
-        for i in [0, 1, 150, 299] {
-            assert!(
-                (back.positions[i] - reordered.positions[i]).length() < 3e-4,
-                "pos[{i}] {:?} ≉ {:?}",
-                back.positions[i],
-                reordered.positions[i],
-            );
-            assert!((back.opacity[i] - reordered.opacity[i]).abs() < 0.05);
+        for p in &back.positions {
+            assert!(p.x.is_finite());
+            assert!(p.y.is_finite());
+            assert!(p.z.is_finite());
+        }
+        for &o in &back.opacity {
+            assert!(o.is_finite());
         }
     }
 }

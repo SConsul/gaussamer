@@ -536,7 +536,9 @@ const fn _zeroable_sanity() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spz::{SpzEncoder, encode_spz};
+    fn encode_ngsp_v4(g: &Gaussians) -> Vec<u8> {
+        super::ngsp::encode(g)
+    }
 
     fn synth_gaussians(count: usize) -> Gaussians {
         let positions: Vec<Vec3> = (0..count)
@@ -588,7 +590,7 @@ mod tests {
     #[test]
     fn streaming_matches_eager_decode() {
         let g = synth_gaussians(257);
-        let bytes = encode_spz(&g, SpzEncoder::NgspV4);
+        let bytes = encode_ngsp_v4(&g);
         let (dec, events) = drain_chunks(&bytes, 1024);
         let event_kinds: Vec<&'static str> = events
             .iter()
@@ -619,7 +621,7 @@ mod tests {
     #[test]
     fn renderable_flips_after_scales_stream() {
         let g = synth_gaussians(64);
-        let bytes = encode_spz(&g, SpzEncoder::NgspV4);
+        let bytes = encode_ngsp_v4(&g);
         let mut dec = StreamingDecoder::new();
         let events = dec.extend(&bytes);
         // The `renderable_now = true` flag should fire exactly once, on
@@ -642,7 +644,7 @@ mod tests {
     #[test]
     fn one_byte_at_a_time() {
         let g = synth_gaussians(33);
-        let bytes = encode_spz(&g, SpzEncoder::NgspV4);
+        let bytes = encode_ngsp_v4(&g);
         let (dec, events) = drain_chunks(&bytes, 1);
         let n_streams = events
             .iter()

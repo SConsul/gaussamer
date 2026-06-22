@@ -3,60 +3,40 @@ use std::path::PathBuf;
 use clap::Parser;
 use gaussamer_io::{
     ply, splat,
-    spz::{self, SpatialMode, SpzEncoder, ViewCamera},
+    spz::{self, Ordering, SpatialMode, ViewCamera},
 };
 use glam::Vec3;
 
 #[derive(Parser)]
-#[command(about = "Convert a .ply / .splat / .spz / .gspz scene to a compact .spz or .gspz")]
+#[command(about = "Convert a .ply / .splat / .spz scene to gaussamer progressive format (.spzp)")]
 struct Cli {
-    /// Input scene (.ply, .splat, .spz, or .gspz).
+    /// Input scene (.ply, .splat, .spz, .spzp, or .spzps).
     input: PathBuf,
-    /// Output path. Defaults to the input with the extension replaced.
+    /// Output path. Defaults to the input with `.spzp` extension.
     output: Option<PathBuf>,
-    /// Wire format.
-    #[arg(long, value_enum, default_value_t = Encoder::Gspz)]
-    format: Encoder,
-    /// (prog only) Weight tier ordering by projected screen coverage
+    /// Weight tier ordering by projected screen coverage
     /// from the sidecar's initial camera. 0 = pure importance,
-    /// 2 = full projected-area model (∝ 1/dist²).
+    /// 2 = full projected-area model (proportional to 1/dist squared).
     #[arg(long, default_value_t = 0.0)]
     dist_weight: f32,
-    /// (prog only) Frustum cone spatial weight. In-cone splats get
-    /// `base + weight - 2·ln(dist)`, out-of-cone keep `base`.
+    /// Frustum cone spatial weight. In-cone splats get
+    /// `base + weight - 2*ln(dist)`, out-of-cone keep `base`.
     #[arg(long, default_value_t = 0.0)]
     spatial_weight: f32,
-    /// (prog only) Smooth projected-contribution spatial weight.
-    /// Front splats: `base + weight·cos(angle) - 2·ln(dist)`.
+    /// Smooth projected-contribution spatial weight.
+    /// Front splats: `base + weight*cos(angle) - 2*ln(dist)`.
     /// Behind splats: `base - weight`.
     #[arg(long, default_value_t = 0.0)]
     projected_weight: f32,
-    /// (prog only) Fraction of splats that get spatial ordering;
+    /// Fraction of splats that get spatial ordering;
     /// the rest use pure importance. Used with --spatial-weight
     /// to create Hybrid mode. E.g., 0.0625 = spatial for tier 0.
     #[arg(long, default_value_t = 1.0)]
     spatial_budget: f32,
-    /// (prog only) Comma-separated cumulative tier fractions.
+    /// Comma-separated cumulative tier fractions.
     /// Default: "0.01,0.03,0.0625,0.125,0.25,0.5,1.0"
     #[arg(long)]
     tier_fracs: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
-enum Encoder {
-    Gspz,
-    Ngsp,
-    Prog,
-}
-
-impl From<Encoder> for SpzEncoder {
-    fn from(e: Encoder) -> Self {
-        match e {
-            Encoder::Gspz => SpzEncoder::Gspz,
-            Encoder::Ngsp => SpzEncoder::NgspV4,
-            Encoder::Prog => SpzEncoder::NgspProgressive,
-        }
-    }
 }
 
 fn camera_eye_raw(pose: &gaussamer_io::ScenePose) -> Option<Vec3> {
@@ -117,7 +97,7 @@ fn main() {
     let gaussians = match cli.input.extension().and_then(|s| s.to_str()) {
         Some("ply") => ply::read_ply_file(&cli.input),
         Some("splat") => splat::read_splat_file(&cli.input),
-        Some("spz" | "gspz" | "spzps") => spz::read_spz_file(&cli.input),
+        Some("spz" | "spzp" | "spzps") => spz::read_spz_file(&cli.input),
         Some(ext) => panic!("unsupported scene extension: {ext}"),
         None => panic!("scene path has no extension: {}", cli.input.display()),
     };
@@ -127,51 +107,43 @@ fn main() {
     let pose =
         gaussamer_io::load_pose_sidecar(&cli.input).unwrap_or(gaussamer_io::ScenePose::IDENTITY);
 
-    struct EncodeResult {
-        bytes: Vec<u8>,
-        spatial: bool,
-    }
-
-    let result = match (cli.format, cli.dist_weight != 0.0, has_spatial) {
-        (Encoder::Prog, _, true) => {
-            let camera = view_camera_raw(&pose);
-            let mode = if cli.projected_weight != 0.0 {
-                SpatialMode::Projected {
-                    weight: cli.projected_weight,
-                }
-            } else if cli.spatial_budget < 1.0 {
-                SpatialMode::Hybrid {
-                    weight: cli.spatial_weight,
-                    budget: cli.spatial_budget,
-                }
-            } else {
-                SpatialMode::Cone {
-                    weight: cli.spatial_weight,
-                }
-            };
-            eprintln!(
-                "spatial ordering: eye={:?} forward={:?} cos_half_fov={:.3} mode={mode:?}",
-                camera.eye, camera.forward, camera.cos_half_fov,
-            );
-            eprintln!("tier_fracs={tier_fracs_ref:?}");
-            EncodeResult {
-                bytes: spz::encode_progressive_spatial(&gaussians, &camera, &mode, tier_fracs_ref),
-                spatial: true,
+    let (ordering, spatial) = if has_spatial {
+        let camera = view_camera_raw(&pose);
+        let mode = if cli.projected_weight != 0.0 {
+            SpatialMode::Projected {
+                weight: cli.projected_weight,
             }
-        }
-        (Encoder::Prog, true, false) => {
-            let eye = camera_eye_raw(&pose)
-                .unwrap_or_else(|| panic!("--dist-weight requires sidecar with camera_radius"));
-            eprintln!(
-                "view-dependent ordering: camera_eye_raw={eye:?} dist_weight={}",
-                cli.dist_weight
-            );
-            EncodeResult {
-                bytes: spz::encode_progressive_view_dependent(&gaussians, eye, cli.dist_weight),
-                spatial: false,
+        } else if cli.spatial_budget < 1.0 {
+            SpatialMode::Hybrid {
+                weight: cli.spatial_weight,
+                budget: cli.spatial_budget,
             }
-        }
-        (Encoder::Prog, false, false) => match pose.camera.and_then(|c| c.radius) {
+        } else {
+            SpatialMode::Cone {
+                weight: cli.spatial_weight,
+            }
+        };
+        eprintln!(
+            "spatial ordering: eye={:?} forward={:?} cos_half_fov={:.3} mode={mode:?}",
+            camera.eye, camera.forward, camera.cos_half_fov,
+        );
+        (Ordering::Spatial { camera, mode }, true)
+    } else if cli.dist_weight != 0.0 {
+        let eye = camera_eye_raw(&pose)
+            .unwrap_or_else(|| panic!("--dist-weight requires sidecar with camera_radius"));
+        eprintln!(
+            "view-dependent ordering: camera_eye_raw={eye:?} dist_weight={}",
+            cli.dist_weight
+        );
+        (
+            Ordering::ViewDependent {
+                camera_eye: eye,
+                dist_weight: cli.dist_weight,
+            },
+            false,
+        )
+    } else {
+        match pose.camera.and_then(|c| c.radius) {
             Some(_) => {
                 let camera = view_camera_raw(&pose);
                 let mode = SpatialMode::Cone { weight: 15.0 };
@@ -179,48 +151,27 @@ fn main() {
                     "auto spatial ordering: eye={:?} forward={:?} cos_half_fov={:.3}",
                     camera.eye, camera.forward, camera.cos_half_fov,
                 );
-                eprintln!("tier_fracs={tier_fracs_ref:?}");
-                EncodeResult {
-                    bytes: spz::encode_progressive_spatial(
-                        &gaussians,
-                        &camera,
-                        &mode,
-                        tier_fracs_ref,
-                    ),
-                    spatial: true,
-                }
+                (Ordering::Spatial { camera, mode }, true)
             }
             None => {
                 eprintln!("no sidecar camera, using importance ordering");
-                eprintln!("tier_fracs={tier_fracs_ref:?}");
-                EncodeResult {
-                    bytes: spz::encode_progressive_with_tiers(&gaussians, tier_fracs_ref),
-                    spatial: false,
-                }
+                (Ordering::Importance, false)
             }
-        },
-        (Encoder::Gspz | Encoder::Ngsp, _, _) => EncodeResult {
-            bytes: spz::encode_spz(&gaussians, cli.format.into()),
-            spatial: false,
-        },
+        }
     };
-    let EncodeResult { bytes, spatial } = result;
+    eprintln!("tier_fracs={tier_fracs_ref:?}");
+
+    let bytes = spz::encode(&gaussians, tier_fracs_ref, &ordering);
     let output = cli.output.unwrap_or_else(|| {
-        let ext = match (cli.format, spatial) {
-            (Encoder::Gspz, _) => "gspz",
-            (Encoder::Ngsp, _) => "spz",
-            (Encoder::Prog, true) => "spzps",
-            (Encoder::Prog, false) => "spzp",
-        };
+        let ext = if spatial { "spzps" } else { "spzp" };
         cli.input.with_extension(ext)
     });
     std::fs::write(&output, &bytes).unwrap();
     eprintln!(
-        "wrote {}: {} gaussians, sh_degree {}, {} bytes ({:?})",
+        "wrote {}: {} gaussians, sh_degree {}, {} bytes",
         output.display(),
         gaussians.count(),
         gaussians.sh_degree.get(),
         std::fs::metadata(&output).unwrap().len(),
-        cli.format,
     );
 }
