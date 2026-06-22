@@ -527,6 +527,7 @@ async fn launch_progressive(
     let header = gaussamer_io::spz::parse_progressive_header(&buf);
     let sh_degree = header.sh_degree;
     let num_points = header.num_points;
+    let flags = header.flags;
     let tiers = header.tiers;
 
     // Tier 0 — the coarse first frame (delta = just this tier's splats;
@@ -545,6 +546,7 @@ async fn launch_progressive(
         &buf[t0.file_offset..t0.file_offset + t0.compressed_size],
         &t0,
         sh_degree,
+        flags,
         &mut acc0,
     );
     let mut g0 = acc0.into_gaussians(sh_degree);
@@ -595,6 +597,7 @@ async fn launch_progressive(
                 &buf[t.file_offset..t.file_offset + t.compressed_size],
                 &t,
                 sh_degree,
+                flags,
                 &mut acc,
             );
             let mut g = acc.into_gaussians(sh_degree);

@@ -435,6 +435,30 @@ fn zstd_compress(data: &[u8]) -> Vec<u8> {
     zstd::encode_all(data, 19).unwrap()
 }
 
+fn byte_shuffle(data: &[u8], elem_size: usize) -> Vec<u8> {
+    assert_eq!(data.len() % elem_size, 0);
+    let n = data.len() / elem_size;
+    let mut out = vec![0u8; data.len()];
+    for i in 0..n {
+        for j in 0..elem_size {
+            out[j * n + i] = data[i * elem_size + j];
+        }
+    }
+    out
+}
+
+fn byte_unshuffle(data: &[u8], elem_size: usize) -> Vec<u8> {
+    assert_eq!(data.len() % elem_size, 0);
+    let n = data.len() / elem_size;
+    let mut out = vec![0u8; data.len()];
+    for i in 0..n {
+        for j in 0..elem_size {
+            out[i * elem_size + j] = data[j * n + i];
+        }
+    }
+    out
+}
+
 fn encode_positions(positions: &[Vec3], fixed_scale: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(positions.len() * 9);
     for p in positions {
@@ -573,6 +597,7 @@ fn encode_sh(sh_rest: &[f32]) -> Vec<u8> {
 pub(super) const PROG_MAGIC: [u8; 4] = *b"NGPR";
 pub(super) const PROG_VERSION: u32 = 1;
 pub(super) const PROG_HEADER_BYTES: usize = 16;
+pub const PROG_FLAG_SHUFFLE: u8 = 0x02;
 pub const PROG_FLAG_SPATIAL: u8 = 0x01;
 
 /// Descending importance permutation: most visually significant splats
@@ -737,7 +762,7 @@ pub(super) fn encode_progressive(
         gaussians,
         &importance_order(gaussians, camera_eye, dist_weight),
     );
-    write_progressive_tiers(&g, tier_fracs, 0)
+    write_progressive_tiers(&g, tier_fracs, PROG_FLAG_SHUFFLE)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -751,7 +776,7 @@ pub(super) fn encode_progressive_spatial(
         gaussians,
         &spatial_importance_order(gaussians, camera, mode),
     );
-    write_progressive_tiers(&g, tier_fracs, PROG_FLAG_SPATIAL)
+    write_progressive_tiers(&g, tier_fracs, PROG_FLAG_SHUFFLE | PROG_FLAG_SPATIAL)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -778,13 +803,13 @@ fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
                 g.sh_rest[base..base + rest_per].iter().copied()
             })
             .collect();
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&encode_positions(&positions, fixed_scale));
-        raw.extend_from_slice(&encode_alphas(&opacity));
-        raw.extend_from_slice(&encode_colors(&sh_dc));
-        raw.extend_from_slice(&encode_scales(&scale));
-        raw.extend_from_slice(&encode_rotations(&rotation));
         let sh_sparse = sparsify_sh(&sh_tier);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&byte_shuffle(&encode_positions(&positions, fixed_scale), 9));
+        raw.extend_from_slice(&encode_alphas(&opacity));
+        raw.extend_from_slice(&byte_shuffle(&encode_colors(&sh_dc), 3));
+        raw.extend_from_slice(&byte_shuffle(&encode_scales(&scale), 3));
+        raw.extend_from_slice(&encode_rotations(&rotation));
         raw.extend_from_slice(&encode_sh(&sh_sparse));
         let comp = zstd_compress(&raw);
         tiers.push((e - s, raw.len(), comp));
@@ -870,7 +895,13 @@ pub fn parse_progressive_header(bytes: &[u8]) -> ProgHeader {
 /// Decode one decompressed tier blob (attribute-major) and append its
 /// splats to the accumulators. Shared by the eager reader and the
 /// streaming web path.
-pub fn decode_tier_into(raw: &[u8], tier: &ProgTier, sh_degree: ShDegree, acc: &mut ProgAccum) {
+pub fn decode_tier_into(
+    raw: &[u8],
+    tier: &ProgTier,
+    sh_degree: ShDegree,
+    flags: u8,
+    acc: &mut ProgAccum,
+) {
     let tc = tier.count;
     let rest_per = sh_degree.rest_floats_per_gaussian();
     let fixed_scale = 1.0 / (1u32 << FRACTIONAL_BITS) as f32;
@@ -886,13 +917,26 @@ pub fn decode_tier_into(raw: &[u8], tier: &ProgTier, sh_degree: ShDegree, acc: &
     let rot = take(&mut o, tc * 4);
     let sh = take(&mut o, tc * rest_per);
     assert_eq!(o, raw.len(), "NGPR tier blob size mismatch");
-    acc.positions
-        .extend(decode_positions(&raw[pos], tc, fixed_scale));
-    acc.opacity.extend(decode_alphas(&raw[alpha], tc));
-    acc.sh_dc.extend(decode_colors(&raw[color], tc));
-    acc.scale.extend(decode_scales(&raw[scale], tc));
-    acc.rotation.extend(decode_rotations(&raw[rot], tc));
-    acc.sh_rest.extend(decode_sh(&raw[sh], tc, rest_per));
+    if flags & PROG_FLAG_SHUFFLE != 0 {
+        let pos_us = byte_unshuffle(&raw[pos], 9);
+        let color_us = byte_unshuffle(&raw[color], 3);
+        let scale_us = byte_unshuffle(&raw[scale], 3);
+        acc.positions
+            .extend(decode_positions(&pos_us, tc, fixed_scale));
+        acc.opacity.extend(decode_alphas(&raw[alpha], tc));
+        acc.sh_dc.extend(decode_colors(&color_us, tc));
+        acc.scale.extend(decode_scales(&scale_us, tc));
+        acc.rotation.extend(decode_rotations(&raw[rot], tc));
+        acc.sh_rest.extend(decode_sh(&raw[sh], tc, rest_per));
+    } else {
+        acc.positions
+            .extend(decode_positions(&raw[pos], tc, fixed_scale));
+        acc.opacity.extend(decode_alphas(&raw[alpha], tc));
+        acc.sh_dc.extend(decode_colors(&raw[color], tc));
+        acc.scale.extend(decode_scales(&raw[scale], tc));
+        acc.rotation.extend(decode_rotations(&raw[rot], tc));
+        acc.sh_rest.extend(decode_sh(&raw[sh], tc, rest_per));
+    }
 }
 
 /// Growing per-attribute accumulators for progressive decode.
@@ -939,9 +983,15 @@ impl ProgAccum {
 /// Decompress one tier's compressed blob and append its splats to `acc`.
 /// The streaming web path calls this once per tier as bytes arrive,
 /// pushing the growing `acc` to the viewer between calls.
-pub fn decode_tier(compressed: &[u8], tier: &ProgTier, sh_degree: ShDegree, acc: &mut ProgAccum) {
+pub fn decode_tier(
+    compressed: &[u8],
+    tier: &ProgTier,
+    sh_degree: ShDegree,
+    flags: u8,
+    acc: &mut ProgAccum,
+) {
     let raw = decompress(compressed, tier.uncompressed_size);
-    decode_tier_into(&raw, tier, sh_degree, acc);
+    decode_tier_into(&raw, tier, sh_degree, flags, acc);
 }
 
 /// Eager full decode of an `NGPR` file (all tiers concatenated). Native
@@ -954,7 +1004,7 @@ pub(super) fn read_progressive(bytes: &[u8]) -> Gaussians {
             &bytes[tier.file_offset..tier.file_offset + tier.compressed_size],
             tier.uncompressed_size,
         );
-        decode_tier_into(&raw, tier, header.sh_degree, &mut acc);
+        decode_tier_into(&raw, tier, header.sh_degree, header.flags, &mut acc);
     }
     assert_eq!(
         acc.positions.len(),

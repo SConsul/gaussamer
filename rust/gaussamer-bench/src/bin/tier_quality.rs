@@ -93,6 +93,7 @@ fn main() {
             &bytes[tier.file_offset..tier.file_offset + tier.compressed_size],
             tier,
             header.sh_degree,
+            header.flags,
             &mut acc,
         );
         cum_bytes += tier.compressed_size;

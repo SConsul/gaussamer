@@ -98,6 +98,7 @@ fn main() {
             &bytes[t0.file_offset..t0.file_offset + t0.compressed_size],
             &t0,
             header.sh_degree,
+            header.flags,
             &mut acc,
         );
         let mut g = acc.into_gaussians(header.sh_degree);

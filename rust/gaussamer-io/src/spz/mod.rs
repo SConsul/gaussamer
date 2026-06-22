@@ -17,8 +17,8 @@ mod ngsp;
 mod ngsp_stream;
 
 pub use ngsp::{
-    PROG_FLAG_SPATIAL, ProgAccum, ProgHeader, ProgTier, decode_tier, decode_tier_into,
-    parse_progressive_header,
+    PROG_FLAG_SHUFFLE, PROG_FLAG_SPATIAL, ProgAccum, ProgHeader, ProgTier, decode_tier,
+    decode_tier_into, parse_progressive_header,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use ngsp::{SpatialMode, ViewCamera};
