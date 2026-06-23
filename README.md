@@ -1,0 +1,211 @@
+# Gaussamer
+
+A gaussian splat renderer written in Rust. Runs natively on macOS/Windows/Linux and in the browser via WebGPU. Also ships as a Python package for headless rendering and live training-loop visualization.
+
+Built on wgpu, so a single codebase covers Metal, Vulkan, DX12, and WebGPU with no platform-specific shader code.
+
+## What it does
+
+- Loads PLY, .splat, SPZ v4, and NGPR files
+- Renders with full SH-3 view-dependent color, alpha blending, and 4-tier SH LOD
+- CPU importance pre-cull + GPU cull via compute shader, indirect-dispatch radix sort
+- Interactive viewer with orbit/fly cameras, egui profiler overlay
+- Web viewer with wasm threads, streaming decode, progressive first-frame loading
+- Python bindings for headless batch rendering (returns numpy RGBA arrays)
+
+## Formats
+
+**Read:** PLY, .splat, [SPZ v4](https://github.com/nianticlabs/spz) (Niantic, `.spz`), and gaussamer's own NGPR format (`.spzp`).
+
+**Write:** NGPR only. Convert from any input format via `to_spz`:
+
+```
+cargo run -p gaussamer-io --bin to_spz -r -- scene.ply
+```
+
+### NGPR format (`.spzp`)
+
+Magic `NGPR`. Importance-sorted splats in geometric tiers, each tier a single ZSTD blob. The single encoding target for gaussamer — a flat (non-progressive) file is just a single-tier NGPR.
+
+```text
+[ Header         | 16 B ]
+[ Tier TOC       | num_tiers × 12 B ]
+[ Tier 0 (ZSTD)  | most important splats ]
+[ Tier 1 (ZSTD)  | next batch ]
+  ...
+[ Tier N (ZSTD)  | least important splats ]
+```
+
+**Header** (16 bytes, little-endian):
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 4 | Magic `b"NGPR"` |
+| 4 | 4 | Version (u32, currently 1) |
+| 8 | 4 | Total splat count (u32) |
+| 12 | 1 | SH degree (0-3) |
+| 13 | 1 | Number of tiers |
+| 14 | 1 | Flags (bit 0 = spatial ordering, bit 1 = byte-shuffle) |
+| 15 | 1 | Reserved |
+
+**Tier TOC** (12 bytes per tier):
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 4 | Splat count in this tier (u32) |
+| 4 | 4 | Compressed size in bytes (u32) |
+| 8 | 4 | Uncompressed size in bytes (u32) |
+
+**Per-tier blob** (attribute-major, then ZSTD-22 compressed):
+
+| Attribute | Encoding | Bytes/splat |
+|-----------|----------|-------------|
+| Positions | 24-bit fixed-point × 3 (fractional_bits=12), byte-shuffled | 9 |
+| Alphas | `round(sigmoid(logit) × 255)` | 1 |
+| Colors | `round((sh_dc × 0.15 + 0.5) × 255)` × 3, byte-shuffled | 3 |
+| Scales | `round((log_scale + 10) × 16)` × 3, byte-shuffled | 3 |
+| Rotations | smallest-three quaternion, 8-bit byte-aligned `[idx, v0, v1, v2]`, byte-shuffled | 4 |
+| SH rest | `round(sh × 128 + 128)` per coefficient | degree-dependent |
+
+Byte-shuffle (flag bit 1) is an HDF5-style byte transpose: an N×B array of N elements of B bytes each is transposed to B×N, grouping same-significance bytes for better ZSTD compression. Rotation encoding uses byte-aligned 8-bit components instead of the bit-packed 10-bit format in SPZ v4, trading ~0.2% precision for ~30% better compressibility under byte-shuffle.
+
+Uncompressed: 20 B/splat at SH-0, 65 B/splat at SH-3. ZSTD-22 typically achieves 8-15× on top of quantization.
+
+**Encoder options:**
+
+- **Tier fractions** — default `[0.01, 0.03, 0.0625, 0.125, 0.25, 0.5, 1.0]` for progressive streaming; `[1.0]` for a flat (non-progressive) file.
+- **Ordering** — importance (default), frustum-aware spatial, or view-dependent. Controls which splats land in early tiers.
+- **Morton reorder** — applied within each tier for spatial locality (improves ZSTD match finding).
+- **SH sparsification** — coefficients below 0.05 are zeroed before encoding, producing ZSTD-friendly runs of the zero byte.
+- **Byte-shuffle** — HDF5-style byte transpose for positions, colors, scales, and rotations.
+
+A streaming reader renders a coarse whole-scene from tier 0 (~1% of splats) and densifies as later tiers arrive — the progressive-JPEG analog for splats. On a 2M-splat scene over a typical connection, first frame in under a second instead of waiting for the full download.
+
+**Compression results** (all scenes SH degree 3, Mip-NeRF 360 + Tanks & Temples benchmarks):
+
+| Scene | Splats | PLY | NGPR | Ratio | PSNR (dB) | SSIM |
+|-------|-------:|----:|-----:|------:|----------:|-----:|
+| bicycle | 6.13M | 1,450 MB | 161.3 MB | 9.4× | 48.01 | 0.9995 |
+| bonsai | 1.24M | 295 MB | 28.5 MB | 10.8× | 55.27 | 0.9998 |
+| counter | 1.22M | 289 MB | 29.5 MB | 10.3× | 50.21 | 0.9995 |
+| kitchen | 1.85M | 438 MB | 45.0 MB | 10.2× | 54.37 | 0.9998 |
+| room | 1.59M | 377 MB | 29.7 MB | 13.3× | 47.40 | 0.9988 |
+| stump | 4.96M | 1,174 MB | 123.7 MB | 9.9× | 45.05 | 0.9995 |
+| train | 1.07M | 254 MB | 30.5 MB | 8.7× | 37.34 | 0.9961 |
+| truck | 2.54M | 601 MB | 59.9 MB | 10.5× | 48.56 | 0.9996 |
+| sutro_tower | 2.00M | 450 MB | 32.5 MB | 14.5× | 37.29 | 0.9922 |
+| | | | **geomean** | **10.7×** | | |
+
+PSNR and SSIM measure encode→decode fidelity against the original PLY, rendered from a fixed camera. The codec is lossy (8-bit quantization per attribute); PSNR > 37 dB and SSIM > 0.99 indicate the quantization is visually transparent at typical viewing distances.
+
+## Performance
+
+Measured on Apple M3, wgpu 29 / Metal, 1280x720. Frame times are p50 over 60 timed frames after 10 warmup frames.
+
+| Scene | Splats | SH | Frame p50 (ms) | Visible | CPU cull % |
+|-------|-------:|---:|---------------:|--------:|-----------:|
+| luigi.ply | 14k | 0 | 2.9 | 14,526 | 0% |
+| train_30k.ply | 1.07M | 3 | 2.4 | 29k | 97% |
+| garden.splat | 5.83M | 0 | 11.3 | 203k | 97% |
+| sutro_tower.spz | 2.00M | 3 | 7.6 | 95k | 95% |
+
+Geomean frame time: 4.9 ms across all four scenes.
+
+Loading is fast: 1M+ splat scenes load in ~270 ms including GPU buffer upload.
+
+## Install
+
+### Python (pip)
+
+```
+pip install gaussamer
+```
+
+Requires a GPU with Vulkan, Metal, or DX12 support. Pre-built wheels for Linux x86_64/aarch64, macOS arm64/x86_64, and Windows x64.
+
+### From source (Rust)
+
+```
+git clone https://github.com/SConsul/gaussamer
+cd gaussamer/rust
+cargo build -p gaussamer-viewer -r
+cargo build -p gaussamer-bench -r
+```
+
+Requires Rust 1.88+.
+
+## Usage
+
+### Native viewer
+
+```
+cargo run -p gaussamer-viewer -r -- path/to/scene.ply
+```
+
+Controls: left-drag orbit, right-drag pan, scroll zoom, WASD fly, IJKL rotate.
+
+### Headless benchmark
+
+```
+cargo run -p gaussamer-bench -r -- path/to/scene.ply path/to/scene2.splat
+```
+
+Reports frame_ms percentiles, sort/encode/gpu breakdown, cull stats, SH LOD buckets, and PSNR against golden images.
+
+### Web viewer
+
+```
+cd web && bash build.sh
+cargo run -p gaussamer-serve -r -- path/to/scene.ply
+# Open http://localhost:8080
+```
+
+### Python
+
+```python
+import gaussamer
+
+scene = gaussamer.Scene.from_path("scene.ply")
+pixels = scene.render(
+    eye=[3.0, 2.0, 5.0],
+    target=[0.0, 0.0, 0.0],
+    up=[0.0, 1.0, 0.0],
+    fov_y_deg=60.0,
+    width=1280,
+    height=720,
+)
+# pixels is a (720, 1280, 4) uint8 numpy array (RGBA)
+```
+
+For live training visualization, `gaussamer.Viewer` spawns a native window and accepts numpy array updates over TCP:
+
+```python
+viewer = gaussamer.Viewer()
+for step in training_loop:
+    viewer.update(positions, rotations, scales, sh_dc, opacity)
+viewer.close()
+```
+
+## Why this over alternatives
+
+- **vs. viser**: gaussamer renders natively on the GPU, not in a browser via three.js. Headless rendering is orders of magnitude faster for batch evaluation. viser is better suited for remote visualization where you need a web UI with widgets.
+- **vs. PlayCanvas/SuperSplat**: gaussamer has streaming progressive loading (first frame from ~1% of splats), SH LOD, importance culling, and runs as a native binary or Python library. PlayCanvas is browser-only.
+- **vs. gsplat (CUDA)**: gaussamer uses wgpu so it works on Apple Silicon and in browsers. gsplat is CUDA-only but integrates directly with PyTorch training loops.
+
+## Crate structure
+
+| Crate | Description |
+|-------|-------------|
+| gaussamer-types | Gaussian data types (SoA layout) |
+| gaussamer-io | PLY, .splat, SPZ v4 reader + NGPR progressive codec |
+| gaussamer-render | wgpu renderer, camera, culling, SH LOD |
+| gaussamer-gpu-sort | Radix sort for wgpu (Metal-safe, no subgroup ops) |
+| gaussamer-viewer | Interactive winit+egui viewer |
+| gaussamer-web | wasm+WebGPU entry point with streaming decode |
+| gaussamer-serve | Static file server with COOP/COEP headers |
+| gaussamer-bench | Headless benchmark harness |
+| gaussamer-py | Python bindings via pyo3/maturin |
+
+## License
+
+MIT or Apache-2.0, at your option.
