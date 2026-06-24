@@ -45,7 +45,7 @@ Magic `NGPR`. Importance-sorted splats in geometric tiers, each tier a single ZS
 | 8 | 4 | Total splat count (u32) |
 | 12 | 1 | SH degree (0-3) |
 | 13 | 1 | Number of tiers |
-| 14 | 1 | Flags (bit 0 = spatial ordering, bit 1 = byte-shuffle) |
+| 14 | 1 | Flags (bit 0 = spatial, bit 1 = byte-shuffle, bit 2 = adaptive PQ) |
 | 15 | 1 | Reserved |
 
 **Tier TOC** (12 bytes per tier):
@@ -77,26 +77,27 @@ Uncompressed: 20 B/splat at SH-0, 65 B/splat at SH-3. ZSTD-22 typically achieves
 - **Ordering** — importance (default), frustum-aware spatial, or view-dependent. Controls which splats land in early tiers.
 - **Morton reorder** — applied within each tier for spatial locality (improves ZSTD match finding).
 - **SH sparsification** — coefficients below 0.05 are zeroed before encoding, producing ZSTD-friendly runs of the zero byte.
+- **Adaptive PQ** — product quantization for SH rest coefficients. Splits the SH vector into 5-dimensional subspaces, clusters each into 256 centroids via k-means, and stores 1 byte per subspace per splat. Applied per tier only when the PQ-compressed size beats raw by ≥ 10% and the tier has ≥ 100K splats; otherwise falls back to raw SH. Decoder auto-detects PQ vs raw from the uncompressed size.
 - **Byte-shuffle** — HDF5-style byte transpose for positions, colors, scales, and rotations.
 
 A streaming reader renders a coarse whole-scene from tier 0 (~1% of splats) and densifies as later tiers arrive — the progressive-JPEG analog for splats. On a 2M-splat scene over a typical connection, first frame in under a second instead of waiting for the full download.
 
 **Compression results** (all scenes SH degree 3, Mip-NeRF 360 + Tanks & Temples benchmarks):
 
-| Scene | Splats | PLY | NGPR | Ratio | PSNR (dB) | SSIM |
-|-------|-------:|----:|-----:|------:|----------:|-----:|
-| bicycle | 6.13M | 1,450 MB | 161.3 MB | 9.4× | 48.01 | 0.9995 |
-| bonsai | 1.24M | 295 MB | 28.5 MB | 10.8× | 55.27 | 0.9998 |
-| counter | 1.22M | 289 MB | 29.5 MB | 10.3× | 50.21 | 0.9995 |
-| kitchen | 1.85M | 438 MB | 45.0 MB | 10.2× | 54.37 | 0.9998 |
-| room | 1.59M | 377 MB | 29.7 MB | 13.3× | 47.40 | 0.9988 |
-| stump | 4.96M | 1,174 MB | 123.7 MB | 9.9× | 45.05 | 0.9995 |
-| train | 1.07M | 254 MB | 30.5 MB | 8.7× | 37.34 | 0.9961 |
-| truck | 2.54M | 601 MB | 59.9 MB | 10.5× | 48.56 | 0.9996 |
-| sutro_tower | 2.00M | 450 MB | 32.5 MB | 14.5× | 37.29 | 0.9922 |
-| | | | **geomean** | **10.7×** | | |
+| Scene | Splats | PLY | NGPR | Ratio | PSNR (dB) | SSIM | LPIPS |
+|-------|-------:|----:|-----:|------:|----------:|-----:|------:|
+| bicycle | 6.13M | 1,450 MB | 104.4 MB | 13.9× | 48.01 | 0.9995 | 0.0013 |
+| bonsai | 1.24M | 295 MB | 20.9 MB | 14.1× | 55.27 | 0.9998 | 0.0005 |
+| counter | 1.22M | 289 MB | 21.2 MB | 13.6× | 50.21 | 0.9995 | 0.0014 |
+| kitchen | 1.85M | 438 MB | 32.1 MB | 13.6× | 54.37 | 0.9998 | 0.0007 |
+| room | 1.59M | 377 MB | 24.0 MB | 15.7× | 47.40 | 0.9988 | 0.0036 |
+| stump | 4.96M | 1,174 MB | 86.1 MB | 13.6× | 45.05 | 0.9995 | 0.0009 |
+| train | 1.07M | 254 MB | 20.7 MB | 12.3× | 37.34 | 0.9961 | 0.0049 |
+| truck | 2.54M | 601 MB | 42.4 MB | 14.2× | 48.56 | 0.9996 | 0.0007 |
+| sutro_tower | 2.00M | 450 MB | 30.3 MB | 14.9× | 37.29 | 0.9922 | 0.0202 |
+| | | | **geomean** | **14.0×** | | | |
 
-PSNR and SSIM measure encode→decode fidelity against the original PLY, rendered from a fixed camera. The codec is lossy (8-bit quantization per attribute); PSNR > 37 dB and SSIM > 0.99 indicate the quantization is visually transparent at typical viewing distances.
+PSNR, SSIM, and LPIPS measure encode→decode fidelity against the original PLY, rendered from a fixed camera. The codec is lossy (8-bit quantization per attribute); PSNR > 37 dB, SSIM > 0.99, and LPIPS < 0.01 indicate the quantization is visually transparent at typical viewing distances.
 
 ## Performance
 

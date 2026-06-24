@@ -656,6 +656,7 @@ fn encode_sh(sh_rest: &[f32]) -> Vec<u8> {
 pub(super) const PROG_MAGIC: [u8; 4] = *b"NGPR";
 pub(super) const PROG_VERSION: u32 = 1;
 pub(super) const PROG_HEADER_BYTES: usize = 16;
+pub const PROG_FLAG_PQ: u8 = 0x04;
 pub const PROG_FLAG_SHUFFLE: u8 = 0x02;
 pub const PROG_FLAG_SPATIAL: u8 = 0x01;
 
@@ -811,6 +812,16 @@ fn spatial_importance_order(g: &Gaussians, camera: &ViewCamera, mode: &SpatialMo
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const fn pq_flags(sh_degree: ShDegree) -> u8 {
+    let rest_per = sh_degree.rest_floats_per_gaussian();
+    if rest_per > 0 && rest_per.is_multiple_of(super::pq::SUBSPACE_DIM) {
+        PROG_FLAG_PQ
+    } else {
+        0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn encode_progressive(
     gaussians: &Gaussians,
     camera_eye: Option<Vec3>,
@@ -821,7 +832,7 @@ pub(super) fn encode_progressive(
         gaussians,
         &importance_order(gaussians, camera_eye, dist_weight),
     );
-    write_progressive_tiers(&g, tier_fracs, PROG_FLAG_SHUFFLE)
+    write_progressive_tiers(&g, tier_fracs, PROG_FLAG_SHUFFLE | pq_flags(g.sh_degree))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -835,7 +846,11 @@ pub(super) fn encode_progressive_spatial(
         gaussians,
         &spatial_importance_order(gaussians, camera, mode),
     );
-    write_progressive_tiers(&g, tier_fracs, PROG_FLAG_SHUFFLE | PROG_FLAG_SPATIAL)
+    write_progressive_tiers(
+        &g,
+        tier_fracs,
+        PROG_FLAG_SHUFFLE | PROG_FLAG_SPATIAL | pq_flags(g.sh_degree),
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -863,15 +878,37 @@ fn write_progressive_tiers(g: &Gaussians, fracs: &[f32], flags: u8) -> Vec<u8> {
             })
             .collect();
         let sh_sparse = sparsify_sh(&sh_tier);
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&byte_shuffle(&encode_positions(&positions, fixed_scale), 9));
-        raw.extend_from_slice(&encode_alphas(&opacity));
-        raw.extend_from_slice(&byte_shuffle(&encode_colors(&sh_dc), 3));
-        raw.extend_from_slice(&byte_shuffle(&encode_scales(&scale), 3));
-        raw.extend_from_slice(&byte_shuffle(&encode_rotations_compact(&rotation), 4));
-        raw.extend_from_slice(&encode_sh(&sh_sparse));
-        let comp = zstd_compress(&raw);
-        tiers.push((e - s, raw.len(), comp));
+        let sh_encoded = encode_sh(&sh_sparse);
+        let mut non_sh = Vec::new();
+        non_sh.extend_from_slice(&byte_shuffle(&encode_positions(&positions, fixed_scale), 9));
+        non_sh.extend_from_slice(&encode_alphas(&opacity));
+        non_sh.extend_from_slice(&byte_shuffle(&encode_colors(&sh_dc), 3));
+        non_sh.extend_from_slice(&byte_shuffle(&encode_scales(&scale), 3));
+        non_sh.extend_from_slice(&byte_shuffle(&encode_rotations_compact(&rotation), 4));
+        let tier_count = e - s;
+        let try_pq = flags & PROG_FLAG_PQ != 0 && tier_count >= 100_000;
+        let (uncomp_len, comp) = if try_pq {
+            let (codebook, indices) = super::pq::encode(&sh_encoded, rest_per);
+            let mut raw_pq = non_sh.clone();
+            raw_pq.extend_from_slice(&codebook);
+            raw_pq.extend_from_slice(&indices);
+            let comp_pq = zstd_compress(&raw_pq);
+
+            let mut raw_plain = non_sh;
+            raw_plain.extend_from_slice(&sh_encoded);
+            let comp_plain = zstd_compress(&raw_plain);
+
+            if comp_pq.len() * 10 < comp_plain.len() * 9 {
+                (raw_pq.len(), comp_pq)
+            } else {
+                (raw_plain.len(), comp_plain)
+            }
+        } else {
+            non_sh.extend_from_slice(&sh_encoded);
+            let comp = zstd_compress(&non_sh);
+            (non_sh.len(), comp)
+        };
+        tiers.push((e - s, uncomp_len, comp));
     }
 
     let num_tiers = tiers.len() as u8;
@@ -974,7 +1011,18 @@ pub fn decode_tier_into(
     let color = take(&mut o, tc * 3);
     let scale = take(&mut o, tc * 3);
     let rot = take(&mut o, tc * 4);
-    let sh = take(&mut o, tc * rest_per);
+    let non_sh_bytes = o;
+    let expected_pq =
+        non_sh_bytes + super::pq::codebook_bytes(rest_per) + super::pq::indices_bytes(tc, rest_per);
+    let use_pq = flags & PROG_FLAG_PQ != 0 && rest_per > 0 && raw.len() == expected_pq;
+    let sh = if use_pq {
+        let cb = take(&mut o, super::pq::codebook_bytes(rest_per));
+        let idx = take(&mut o, super::pq::indices_bytes(tc, rest_per));
+        (cb, idx)
+    } else {
+        let r = take(&mut o, tc * rest_per);
+        (r.clone(), r)
+    };
     assert_eq!(o, raw.len(), "NGPR tier blob size mismatch");
     if flags & PROG_FLAG_SHUFFLE != 0 {
         let pos_us = byte_unshuffle(&raw[pos], 9);
@@ -987,7 +1035,6 @@ pub fn decode_tier_into(
         acc.sh_dc.extend(decode_colors(&color_us, tc));
         acc.scale.extend(decode_scales(&scale_us, tc));
         acc.rotation.extend(decode_rotations_compact(&rot_us, tc));
-        acc.sh_rest.extend(decode_sh(&raw[sh], tc, rest_per));
     } else {
         acc.positions
             .extend(decode_positions(&raw[pos], tc, fixed_scale));
@@ -995,7 +1042,12 @@ pub fn decode_tier_into(
         acc.sh_dc.extend(decode_colors(&raw[color], tc));
         acc.scale.extend(decode_scales(&raw[scale], tc));
         acc.rotation.extend(decode_rotations(&raw[rot], tc));
-        acc.sh_rest.extend(decode_sh(&raw[sh], tc, rest_per));
+    }
+    if use_pq {
+        let sh_bytes = super::pq::decode(&raw[sh.0], &raw[sh.1], tc, rest_per);
+        acc.sh_rest.extend(decode_sh(&sh_bytes, tc, rest_per));
+    } else {
+        acc.sh_rest.extend(decode_sh(&raw[sh.0], tc, rest_per));
     }
 }
 
