@@ -16,6 +16,13 @@ workspace = true
 name = "gaussamer"
 crate-type = ["cdylib", "rlib"]
 
+# `extension-module` tells pyo3-ffi NOT to link libpython — correct for the
+# .so cdylib that Python loads at runtime, but wrong for `cargo test` which
+# needs Python symbols resolved at link time. Opt-in via this feature so
+# `cargo test --workspace` succeeds; maturin turns it on for wheel builds.
+[features]
+extension-module = ["pyo3/extension-module"]
+
 [dependencies]
 glam.workspace = true
 bytemuck.workspace = true
