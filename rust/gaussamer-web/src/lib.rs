@@ -1,8 +1,8 @@
 #![cfg(target_arch = "wasm32")]
 
-use gaussamer_io::spz::{DecodeEvent, FieldMask, StreamingDecoder};
 use gaussamer_viewer::IoTimings;
 use js_sys::Uint8Array;
+use spz4::{DecodeEvent, FieldMask, StreamingDecoder};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -132,7 +132,7 @@ pub async fn start() -> Result<(), JsValue> {
     let ext = scene_url
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase());
-    let progressive = matches!(ext.as_deref(), Some("spzp" | "spzps"));
+    let progressive = ext.as_deref() == Some("pspz");
     let streaming = ext.as_deref() == Some("spz");
 
     let bench = bench_from_query(&win);
@@ -344,7 +344,7 @@ async fn launch_streaming(
                         Vec<[f32; 4]>,
                     )>();
                     rayon::spawn(move || {
-                        let rot = gaussamer_io::spz::decode_rotations_stream(
+                        let rot = spz4::decode_rotations_stream(
                             &rot_bytes,
                             rot_uncompressed_size,
                             num_points,
@@ -428,7 +428,7 @@ async fn launch_streaming(
         let worker_start = Instant::now();
         let (tx, rx) = futures_channel::oneshot::channel::<gaussamer_types::Gaussians>();
         rayon::spawn(move || {
-            let sh_rest = gaussamer_io::spz::decode_sh_rest(
+            let sh_rest = spz4::decode_sh_rest(
                 &sh_rest_compressed,
                 sh_rest_uncompressed_size,
                 num_points,
@@ -499,7 +499,7 @@ async fn read_until(
     Ok(true)
 }
 
-/// Stream an importance-ordered progressive `NGPR` (`.spzp`) scene:
+/// Stream an importance-ordered progressive `NGPR` (`.pspz`) scene:
 /// render the first tier (~6 % of splats — a complete coarse scene) on
 /// glass, then push each later tier's cumulative scene through the
 /// [`SceneUpdate`] queue so the viewer densifies tier by tier. The
@@ -524,7 +524,7 @@ async fn launch_progressive(
     read_until(&reader, &mut buf, &mut scratch, 16).await?;
     let toc_end = 16 + buf[13] as usize * 12;
     read_until(&reader, &mut buf, &mut scratch, toc_end).await?;
-    let header = gaussamer_io::spz::parse_progressive_header(&buf);
+    let header = pspz::parse_header(&buf);
     let sh_degree = header.sh_degree;
     let num_points = header.num_points;
     let flags = header.flags;
@@ -541,8 +541,8 @@ async fn launch_progressive(
         t0.file_offset + t0.compressed_size,
     )
     .await?;
-    let mut acc0 = gaussamer_io::spz::ProgAccum::default();
-    gaussamer_io::spz::decode_tier(
+    let mut acc0 = pspz::ProgAccum::default();
+    pspz::decode_tier(
         &buf[t0.file_offset..t0.file_offset + t0.compressed_size],
         &t0,
         sh_degree,
@@ -592,8 +592,8 @@ async fn launch_progressive(
                     return;
                 }
             }
-            let mut acc = gaussamer_io::spz::ProgAccum::default();
-            gaussamer_io::spz::decode_tier(
+            let mut acc = pspz::ProgAccum::default();
+            pspz::decode_tier(
                 &buf[t.file_offset..t.file_offset + t.compressed_size],
                 &t,
                 sh_degree,

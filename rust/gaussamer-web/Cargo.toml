@@ -37,6 +37,8 @@ gaussamer-render.workspace = true
 gaussamer-types.workspace = true
 gaussamer-viewer.workspace = true
 js-sys.workspace = true
+pspz.workspace = true
+spz4.workspace = true
 vor = { workspace = true, features = ["web"] }
 # wasm-bindgen-rayon provides `init_thread_pool` — the host-side handshake
 # that spins up Web Workers backed by SharedArrayBuffer so the same `rayon`

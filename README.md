@@ -6,7 +6,7 @@ Built on wgpu, so a single codebase covers Metal, Vulkan, DX12, and WebGPU with 
 
 ## What it does
 
-- Loads PLY, .splat, SPZ v4, and NGPR files
+- Loads PLY, .splat, SPZ v4, and PSPZ files
 - Renders with full SH-3 view-dependent color, alpha blending, and 4-tier SH LOD
 - CPU importance pre-cull + GPU cull via compute shader, indirect-dispatch radix sort
 - Interactive viewer with orbit/fly cameras, egui profiler overlay
@@ -15,17 +15,17 @@ Built on wgpu, so a single codebase covers Metal, Vulkan, DX12, and WebGPU with 
 
 ## Formats
 
-**Read:** PLY, .splat, [SPZ v4](https://github.com/nianticlabs/spz) (Niantic, `.spz`), and gaussamer's own NGPR format (`.spzp`).
+**Read:** PLY, .splat, [SPZ v4](https://github.com/nianticlabs/spz) (Niantic, `.spz`), and gaussamer's own progressive PSPZ format (`.pspz`, magic `NGPR`).
 
-**Write:** NGPR only. Convert from any input format via `to_spz`:
+**Write:** PSPZ only. Convert from any input format via `to_pspz`:
 
 ```
-cargo run -p gaussamer-io --bin to_spz -r -- scene.ply
+cargo run -p gaussamer-io --bin to_pspz -r -- scene.ply
 ```
 
-### NGPR format (`.spzp`)
+### PSPZ format (`.pspz`)
 
-Magic `NGPR`. Importance-sorted splats in geometric tiers, each tier a single ZSTD blob. The single encoding target for gaussamer — a flat (non-progressive) file is just a single-tier NGPR.
+Wire magic `NGPR` (Progressive SPZ — layers geometric tiers on top of the Niantic SPZ v4 per-stream encodings). Importance-sorted splats in geometric tiers, each tier a single ZSTD blob. The single encoding target for gaussamer — a flat (non-progressive) file is just a single-tier PSPZ.
 
 ```text
 [ Header         | 16 B ]
@@ -84,7 +84,7 @@ A streaming reader renders a coarse whole-scene from tier 0 (~1% of splats) and 
 
 **Compression results** (all scenes SH degree 3, Mip-NeRF 360 + Tanks & Temples benchmarks):
 
-| Scene | Splats | PLY | NGPR | Ratio | PSNR (dB) | SSIM | LPIPS |
+| Scene | Splats | PLY | PSPZ | Ratio | PSNR (dB) | SSIM | LPIPS |
 |-------|-------:|----:|-----:|------:|----------:|-----:|------:|
 | bicycle | 6.13M | 1,450 MB | 104.4 MB | 13.9× | 48.01 | 0.9995 | 0.0013 |
 | bonsai | 1.24M | 295 MB | 20.9 MB | 14.1× | 55.27 | 0.9998 | 0.0005 |
@@ -198,7 +198,9 @@ viewer.close()
 | Crate | Description |
 |-------|-------------|
 | gaussamer-types | Gaussian data types (SoA layout) |
-| gaussamer-io | PLY, .splat, SPZ v4 reader + NGPR progressive codec |
+| spz4 | Niantic SPZ v4 codec (NGSP wire format) + streaming decoder |
+| pspz | Progressive SPZ codec (NGPR wire format, tiered) — layers on `spz4` |
+| gaussamer-io | PLY + .splat readers, `.spz`/`.pspz` dispatch, transform sidecar |
 | gaussamer-render | wgpu renderer, camera, culling, SH LOD |
 | gaussamer-gpu-sort | Radix sort for wgpu (Metal-safe, no subgroup ops) |
 | gaussamer-viewer | Interactive winit+egui viewer |

@@ -1,14 +1,13 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use gaussamer_io::spz;
 use gaussamer_render::{Bbox, Camera, Renderer};
 use glam::Vec3;
 
 #[derive(Parser)]
-#[command(about = "Render cumulative tiers of a .spzp and report PSNR at each level")]
+#[command(about = "Render cumulative tiers of a .pspz and report PSNR at each level")]
 struct Cli {
-    spzp: PathBuf,
+    pspz: PathBuf,
     #[arg(long)]
     reference: PathBuf,
     #[arg(long, default_value = "1920x1080")]
@@ -125,14 +124,14 @@ fn main() {
         img.save(out.join("reference.png")).unwrap();
     }
 
-    let bytes = std::fs::read(&cli.spzp).unwrap();
-    let header = spz::parse_progressive_header(&bytes);
-    let mut acc = spz::ProgAccum::default();
+    let bytes = std::fs::read(&cli.pspz).unwrap();
+    let header = pspz::parse_header(&bytes);
+    let mut acc = pspz::ProgAccum::default();
 
     eprintln!("tier\tcum_splats\tcum_pct\tpsnr_dB\tssim\tcum_bytes");
     let mut cum_bytes = header.tiers[0].file_offset;
     for (i, tier) in header.tiers.iter().enumerate() {
-        spz::decode_tier(
+        pspz::decode_tier(
             &bytes[tier.file_offset..tier.file_offset + tier.compressed_size],
             tier,
             header.sh_degree,

@@ -2,6 +2,12 @@
 # Rust
 target/
 
+# Codec crates live in their own repos; developers clone them into these
+# workspace-member paths locally. Gaussamer's Cargo.toml references them as
+# path deps.
+rust/spz4/
+rust/pspz/
+
 # Claude local files
 CLAUDE.md
 **/.claude

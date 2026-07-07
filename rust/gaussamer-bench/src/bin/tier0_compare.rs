@@ -1,17 +1,16 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use gaussamer_io::spz;
 use gaussamer_render::{Bbox, Camera, Renderer};
 use glam::Vec3;
 use image::RgbaImage;
 
 #[derive(Parser)]
-#[command(about = "Render tier-0 of two .spzp files from the sidecar camera and compare PSNR")]
+#[command(about = "Render tier-0 of two .pspz files from the sidecar camera and compare PSNR")]
 struct Cli {
-    /// Importance-only .spzp
+    /// Importance-only .pspz
     a: PathBuf,
-    /// View-dependent .spzp
+    /// View-dependent .pspz
     b: PathBuf,
     /// Full scene (.ply / .spz / etc) for reference render
     #[arg(long)]
@@ -88,13 +87,13 @@ fn main() {
     ref_img.save(cli.out.join("reference.png")).unwrap();
     eprintln!("rendered reference: {} splats", ref_g.count());
 
-    // Decode tier 0 from each .spzp and render
+    // Decode tier 0 from each .pspz and render
     for (label, path) in [("importance_only", &cli.a), ("view_dependent", &cli.b)] {
         let bytes = std::fs::read(path).unwrap();
-        let header = spz::parse_progressive_header(&bytes);
+        let header = pspz::parse_header(&bytes);
         let t0 = header.tiers[0];
-        let mut acc = spz::ProgAccum::default();
-        spz::decode_tier(
+        let mut acc = pspz::ProgAccum::default();
+        pspz::decode_tier(
             &bytes[t0.file_offset..t0.file_offset + t0.compressed_size],
             &t0,
             header.sh_degree,

@@ -7,7 +7,6 @@ use web_time::Instant;
 
 pub mod ply;
 pub mod splat;
-pub mod spz;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_scene(path: &Path) -> Gaussians {
@@ -78,7 +77,7 @@ fn read_scene_raw(path: &Path) -> Gaussians {
     match path.extension().and_then(|s| s.to_str()) {
         Some("ply") => ply::read_ply_file(path),
         Some("splat") => splat::read_splat_file(path),
-        Some("spz" | "spzp" | "spzps") => spz::read_spz_file(path),
+        Some("spz" | "pspz") => read_gsplat_bytes(&std::fs::read(path).unwrap()),
         Some(ext) => panic!("unsupported scene extension: {ext}"),
         None => panic!("scene path has no extension: {}", path.display()),
     }
@@ -90,12 +89,31 @@ pub fn read_scene_bytes(name: &str, bytes: &[u8]) -> Gaussians {
     let g = match ext.as_deref() {
         Some("ply") => ply::read_ply_bytes(bytes),
         Some("splat") => splat::read_splat_bytes(bytes),
-        Some("spz" | "spzp" | "spzps") => spz::read_spz_bytes(bytes),
+        Some("spz" | "pspz") => read_gsplat_bytes(bytes),
         Some(other) => panic!("unsupported scene extension: {other}"),
         None => panic!("scene name has no extension: {name}"),
     };
     vor::record_io(t.elapsed().as_nanos() as u64, bytes.len() as u64);
     g
+}
+
+/// Dispatch on the 4-byte magic between NGSP (Niantic SPZ v4) and NGPR
+/// (progressive SPZ). Extension `.spz` and `.pspz` both route through
+/// here; magic is authoritative.
+fn read_gsplat_bytes(bytes: &[u8]) -> Gaussians {
+    assert!(
+        bytes.len() >= 4,
+        "gsplat codec file truncated ({} bytes)",
+        bytes.len()
+    );
+    let magic: [u8; 4] = bytes[0..4].try_into().unwrap();
+    if magic == spz4::MAGIC {
+        spz4::read_bytes(bytes)
+    } else if magic == pspz::MAGIC {
+        pspz::read_bytes(bytes)
+    } else {
+        panic!("unknown gsplat codec magic: {magic:?}");
+    }
 }
 
 /// Look for `<scene>.transform.txt` next to the scene file. The file

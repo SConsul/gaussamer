@@ -40,5 +40,6 @@ gaussamer-render.workspace = true
 gaussamer-types.workspace = true
 image.workspace = true
 memory-stats.workspace = true
+pspz.workspace = true
 web-time.workspace = true
 wgpu.workspace = true

@@ -914,6 +914,7 @@ dependencies = [
  "glam",
  "image",
  "memory-stats",
+ "pspz",
  "web-time",
  "wgpu",
 ]
@@ -939,11 +940,11 @@ dependencies = [
  "glam",
  "memmap2",
  "ply-rs",
+ "pspz",
  "rayon",
- "ruzstd",
+ "spz4",
  "vor",
  "web-time",
- "zstd",
 ]
 
 [[package]]
@@ -1031,7 +1032,9 @@ dependencies = [
  "gaussamer-viewer",
  "glam",
  "js-sys",
+ "pspz",
  "rayon",
+ "spz4",
  "vor",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -2389,6 +2392,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "pspz"
+version = "0.1.0"
+dependencies = [
+ "gaussamer-types",
+ "glam",
+ "memmap2",
+ "rayon",
+ "spz4",
+]
+
+[[package]]
 name = "puffin"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2884,6 +2898,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags 2.11.1",
+]
+
+[[package]]
+name = "spz4"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.1",
+ "bytemuck",
+ "gaussamer-types",
+ "glam",
+ "memmap2",
+ "rayon",
+ "ruzstd",
+ "zstd",
 ]
 
 [[package]]

@@ -9,6 +9,8 @@ members = [
   "gaussamer-types",
   "gaussamer-viewer",
   "gaussamer-web",
+  "pspz",
+  "spz4",
 ]
 resolver = "2"
 
@@ -53,8 +55,10 @@ numpy = { version = "0.22", default-features = false }
 memory-stats = "1"
 ply-rs = "0.1"
 pollster = "0.4"
+pspz = { path = "pspz", version = "0.1.0" }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39"] }
 rayon = "1.10"
+spz4 = { path = "spz4", version = "0.1.0" }
 thiserror = "1"
 tokio = { version = "1", default-features = false }
 tracing = "0.1"

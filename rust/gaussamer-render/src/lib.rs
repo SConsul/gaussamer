@@ -890,7 +890,7 @@ impl Renderer {
     /// Build resources with GPU buffers pre-sized for `capacity` splats
     /// but filled with only `first`'s splats. Subsequent tiers are written
     /// into the tail via [`Self::append_tier`] — no rebuild, no re-pack of
-    /// already-loaded splats. Used by the progressive (`.spzp`) web path.
+    /// already-loaded splats. Used by the progressive (`.pspz`) web path.
     ///
     /// Wasm renders via the CPU depth-sort over `positions`, so growing
     /// `positions` + a partially-filled capacity buffer Just Works; the
@@ -1042,7 +1042,7 @@ impl Renderer {
     }
 
     /// Native fallback: progressive incremental upload is a wasm/web path
-    /// (the native bench eager-reads `.spzp`), so just build normally —
+    /// (the native bench eager-reads `.pspz`), so just build normally —
     /// `capacity` is unused. Keeps `gaussamer-viewer` compiling on native.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn build_splats_resources_capacity(
