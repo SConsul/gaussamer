@@ -183,6 +183,9 @@ pub struct SplatsResources {
     /// blocking the main thread.
     cpu_cull_proxy: Arc<Vec<[f32; 2]>>,
     gbuf: wgpu::Buffer,
+    /// World-space positions, 12 B/splat (flat f32×3), split out of `gbuf` so
+    /// the GPU-cull pass reads only positions. The VS reads both.
+    pos_buf: wgpu::Buffer,
     /// World-space positions kept on CPU for the per-frame depth-sort.
     /// Arc-wrapped so [`start_async_cull`] can hand a cheap reference to
     /// rayon workers.
@@ -534,6 +537,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let splats_pipeline_layout =
@@ -765,6 +778,10 @@ impl Renderer {
                     binding: 3,
                     resource: resources.sh_rest_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: resources.pos_buf.as_entire_binding(),
+                },
             ],
         });
         #[cfg(target_arch = "wasm32")]
@@ -775,6 +792,7 @@ impl Renderer {
                 &self.prepass_render_layout,
                 &resources.ubo,
                 &resources.gbuf,
+                &resources.pos_buf,
                 resources.sort_buf.as_ref().unwrap(),
                 &resources.sh_rest_buf,
                 &resources.prepass_bufs,
@@ -799,6 +817,14 @@ impl Renderer {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("splats.gaussians"),
                 contents: bytemuck::cast_slice(&gpu_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let positions_flat = flatten_positions(&gaussians.positions);
+        let pos_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splats.positions"),
+                contents: bytemuck::cast_slice(&positions_flat),
                 usage: wgpu::BufferUsages::STORAGE,
             });
         let sh_rest_packed = pack_sh_rest_f16(&gaussians.sh_rest, count, gaussians.sh_degree);
@@ -832,7 +858,7 @@ impl Renderer {
                 &self.device,
                 cull,
                 &ubo,
-                &gbuf,
+                &pos_buf,
                 &cpu_cull_proxy,
                 count as u32,
                 sort_stuff,
@@ -883,6 +909,10 @@ impl Renderer {
                     binding: 3,
                     resource: sh_rest_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: pos_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -899,6 +929,7 @@ impl Renderer {
                     tr,
                     &ubo,
                     &gbuf,
+                    &pos_buf,
                     &sh_rest_buf,
                     sort_stuff,
                     cull_stuff,
@@ -920,6 +951,7 @@ impl Renderer {
                 gaussians,
                 &ubo,
                 &gbuf,
+                &pos_buf,
                 &sh_rest_buf,
                 &cpu_cull_proxy,
                 sort_stuff,
@@ -956,6 +988,7 @@ impl Renderer {
             &self.prepass_render_layout,
             &ubo,
             &gbuf,
+            &pos_buf,
             sort_buf.as_ref().unwrap(),
             &sh_rest_buf,
             &prepass_bufs,
@@ -975,6 +1008,7 @@ impl Renderer {
             tile_raster_stuff,
             #[cfg(not(target_arch = "wasm32"))]
             lod_stuff,
+            pos_buf,
             positions: Arc::new(gaussians.positions.clone()),
             robust_bbox: Bbox::from_positions_robust(&gaussians.positions),
             #[cfg(target_arch = "wasm32")]
@@ -1024,6 +1058,18 @@ impl Renderer {
         self.queue
             .write_buffer(&gbuf, 0, bytemuck::cast_slice(&gpu_data));
 
+        let pos_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splats.positions.capacity"),
+            size: (capacity * std::mem::size_of::<[f32; 3]>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(
+            &pos_buf,
+            0,
+            bytemuck::cast_slice(&flatten_positions(&first.positions)),
+        );
+
         let sh_rest_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splats.sh_rest.capacity"),
             size: (capacity * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
@@ -1066,6 +1112,10 @@ impl Renderer {
                     binding: 3,
                     resource: sh_rest_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: pos_buf.as_entire_binding(),
+                },
             ],
         });
         let gpu_sort_stuff = self
@@ -1096,6 +1146,7 @@ impl Renderer {
             &self.prepass_render_layout,
             &ubo,
             &gbuf,
+            &pos_buf,
             &sort_buf,
             &sh_rest_buf,
             &prepass_bufs,
@@ -1111,6 +1162,7 @@ impl Renderer {
             foveated_strength: 0.0,
             gbuf,
             gpu_sort_stuff,
+            pos_buf,
             positions: Arc::new(positions),
             robust_bbox,
             prepass_bufs,
@@ -1139,6 +1191,11 @@ impl Renderer {
             &resources.gbuf,
             (offset * std::mem::size_of::<GaussianGpu>()) as u64,
             bytemuck::cast_slice(&gpu_data),
+        );
+        self.queue.write_buffer(
+            &resources.pos_buf,
+            (offset * std::mem::size_of::<[f32; 3]>()) as u64,
+            bytemuck::cast_slice(&flatten_positions(&tier.positions)),
         );
         let packed = pack_sh_rest_f16(&tier.sh_rest, tier.count(), tier.sh_degree);
         self.queue.write_buffer(
@@ -1547,6 +1604,7 @@ impl Renderer {
                         &mut stuff,
                         &resources.ubo,
                         &resources.gbuf,
+                        &resources.pos_buf,
                         &resources.sh_rest_buf,
                         resources.gpu_sort_stuff.as_ref().unwrap(),
                         resources.gpu_cull_stuff.as_ref().unwrap(),
@@ -1890,6 +1948,10 @@ impl Renderer {
                     binding: 4,
                     resource: counters_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: resources.pos_buf.as_entire_binding(),
+                },
             ],
         });
         let mut encoder = self
@@ -2204,22 +2266,35 @@ impl From<&Camera> for CameraUniform {
     }
 }
 
-/// Per-splat data read by the VS for *every* visible splat — so its byte
-/// width is the dominant per-frame bandwidth cost (the prior precompute_cov3d
-/// experiment proved the renderer is bandwidth-bound: +32 B/splat of reads
-/// regressed even though it saved VS math).
+/// Per-splat attributes read by the VS for *every* visible splat. Positions
+/// are split into a separate 12 B/splat buffer (see `pos_buf`) so the GPU-cull
+/// pass — which needs only positions — strides through 12 B records instead of
+/// the full per-splat width. This struct holds everything else.
 ///
-/// Packed to 36 B (was 64 B as four `vec4<f32>`). `pos` stays full f32 — it's
-/// quality-critical and large scenes (sutro) span a wide extent — but the rest
-/// is half-precision: rotation (unit quaternion, components in [-1,1]), scale
+/// Packed to 24 B: rotation (unit quaternion, components in [-1,1]), scale
 /// (already `exp`'d), opacity (already sigmoid'd, in [0,1]) and the SH-DC
 /// colour all sit in ranges f16 represents to ≥3 significant digits, well
-/// inside the 8-bit-on-the-wire source quantisation. The VS unpacks each pair
-/// with `unpack2x16float`. Scalar `pos` floats (not a `vec3`) keep the WGSL
-/// struct 4-byte-aligned so its 36 B stride matches this Rust layout.
+/// inside the 8-bit-on-the-wire source quantisation, so each is stored as an
+/// f16 pair in one `u32`. The VS unpacks each pair with `unpack2x16float`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GaussianGpu {
+    rot_wx: u32,
+    rot_yz: u32,
+    scale_xy: u32,
+    scale_z_op: u32,
+    sh_dc_rg: u32,
+    sh_dc_b: u32,
+}
+
+/// Positions-inlined variant (36 B). Used only for LOD cluster summaries,
+/// which are few enough that embedding the position beats maintaining a
+/// parallel summary-positions buffer. `pos` stays full f32 (quality-critical
+/// and large scenes span a wide extent); scalar floats keep the WGSL struct
+/// 4-byte-aligned so its 36 B stride matches this layout.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GaussianGpuFull {
     pos: [f32; 3],
     rot_wx: u32,
     rot_yz: u32,
@@ -2415,6 +2490,7 @@ fn build_prepass_pipelines(
                 count: None,
             },
             uniform(5),
+            storage_ro(6),
         ],
     });
     let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -2512,6 +2588,7 @@ fn build_prepass_bind_groups(
     render_layout: &wgpu::BindGroupLayout,
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     sort_buf: &wgpu::Buffer,
     sh_rest_buf: &wgpu::Buffer,
     prepass_bufs: &[wgpu::Buffer; 2],
@@ -2545,6 +2622,10 @@ fn build_prepass_bind_groups(
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: pos_buf.as_entire_binding(),
                 },
             ],
         });
@@ -2616,6 +2697,16 @@ fn build_profile_pipeline(
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
@@ -2810,7 +2901,7 @@ fn build_gpu_cull_stuff(
     device: &wgpu::Device,
     cull: &GpuCull,
     ubo: &wgpu::Buffer,
-    gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     cpu_cull_proxy: &[[f32; 2]],
     num_splats: u32,
     sort_stuff: &gaussamer_gpu_sort::SortBuffers,
@@ -2860,7 +2951,7 @@ fn build_gpu_cull_stuff(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: gbuf.as_entire_binding(),
+                resource: pos_buf.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -2978,6 +3069,7 @@ fn build_tile_raster(device: &wgpu::Device, output_format: wgpu::TextureFormat) 
                 },
                 count: None,
             },
+            storage(13, true), // positions (split-out 12 B/splat)
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3108,6 +3200,7 @@ fn build_tile_raster_stuff(
     tr: &TileRaster,
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     sh_rest_buf: &wgpu::Buffer,
     sort_stuff: &gaussamer_gpu_sort::SortBuffers,
     cull_stuff: &GpuCullStuff,
@@ -3231,6 +3324,10 @@ fn build_tile_raster_stuff(
                 binding: 12,
                 resource: wgpu::BindingResource::TextureView(&render_target_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: pos_buf.as_entire_binding(),
+            },
         ],
     });
     let blit_bind_group = make_blit_bind_group(device, tr, &render_target_view);
@@ -3297,6 +3394,7 @@ fn rebuild_tile_render_target(
     stuff: &mut TileRasterStuff,
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     sh_rest_buf: &wgpu::Buffer,
     sort_stuff: &gaussamer_gpu_sort::SortBuffers,
     cull_stuff: &GpuCullStuff,
@@ -3392,6 +3490,10 @@ fn rebuild_tile_render_target(
             wgpu::BindGroupEntry {
                 binding: 12,
                 resource: wgpu::BindingResource::TextureView(&render_target_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: pos_buf.as_entire_binding(),
             },
         ],
     });
@@ -3503,6 +3605,12 @@ pub fn start_async_cull(
     rx
 }
 
+/// Flatten world positions to the split positions buffer layout: 3 contiguous
+/// f32 per splat (12 B/splat), read in WGSL as `array<f32>` via `pos_at`.
+fn flatten_positions(positions: &[Vec3]) -> Vec<[f32; 3]> {
+    positions.iter().map(|p| p.to_array()).collect()
+}
+
 fn build_per_splat_arrays(gaussians: &Gaussians) -> (Vec<GaussianGpu>, Vec<[f32; 2]>) {
     let count = gaussians.count();
     use rayon::prelude::*;
@@ -3534,7 +3642,6 @@ fn build_gpu_row(gaussians: &Gaussians, i: usize) -> GaussianGpu {
     let opacity = 1.0 / (1.0 + (-gaussians.opacity[i]).exp());
     let dc = gaussians.sh_dc[i];
     GaussianGpu {
-        pos: gaussians.positions[i].into(),
         rot_wx: f16x2(q[0] * inv, q[1] * inv),
         rot_yz: f16x2(q[2] * inv, q[3] * inv),
         scale_xy: f16x2(scale.x, scale.y),
@@ -3853,6 +3960,16 @@ fn build_lod_pipelines(device: &wgpu::Device, output_format: wgpu::TextureFormat
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
     let splats_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3925,6 +4042,7 @@ fn build_lod_stuff(
     gaussians: &Gaussians,
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     sh_rest_buf: &wgpu::Buffer,
     cpu_cull_proxy: &[[f32; 2]],
     sort_stuff: &gaussamer_gpu_sort::SortBuffers,
@@ -4004,7 +4122,7 @@ fn build_lod_stuff(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: gbuf.as_entire_binding(),
+                resource: pos_buf.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -4068,6 +4186,10 @@ fn build_lod_stuff(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: summary_gbuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: pos_buf.as_entire_binding(),
             },
         ],
     });

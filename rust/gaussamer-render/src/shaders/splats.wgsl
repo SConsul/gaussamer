@@ -18,11 +18,10 @@ struct Camera {
     foveated_strength: f32,
 };
 
-// 36 B/splat: pos kept full-f32, the rest f16 pairs unpacked via
-// unpack2x16float. Scalar pos floats keep the struct 4-byte-aligned (a
-// vec3<f32> would force 16-byte alignment and inflate the stride to 48 B).
+// 24 B/splat: f16 pairs unpacked via unpack2x16float. Positions are split into
+// their own 12 B/splat buffer (`positions`, flat f32×3) so the cull pass reads
+// only positions; the VS reads both.
 struct GaussianGpu {
-    px: f32, py: f32, pz: f32,
     rot_wx: u32,     // (quat.w, quat.x)
     rot_yz: u32,     // (quat.y, quat.z)
     scale_xy: u32,   // (scale.x, scale.y), already exp'd
@@ -31,7 +30,6 @@ struct GaussianGpu {
     sh_dc_b: u32,    // (sh_dc.b, _)
 };
 
-fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
 fn g_quat(g: GaussianGpu) -> vec4<f32> {
     let wx = unpack2x16float(g.rot_wx);
     let yz = unpack2x16float(g.rot_yz);
@@ -54,6 +52,12 @@ fn g_sh_dc(g: GaussianGpu) -> vec3<f32> {
 // per-frame bandwidth. `base` is in u32-pair units (23 words/splat); `shc`
 // unpacks coefficient `k` of a splat.
 @group(0) @binding(3) var<storage, read> sh_rest: array<u32>;
+@group(0) @binding(4) var<storage, read> positions: array<f32>;
+
+fn pos_at(idx: u32) -> vec3<f32> {
+    let b = 3u * idx;
+    return vec3<f32>(positions[b], positions[b + 1u], positions[b + 2u]);
+}
 
 fn shc(base: u32, k: u32) -> f32 {
     let pair = unpack2x16float(sh_rest[base + (k >> 1u)]);
@@ -184,7 +188,7 @@ fn degenerate() -> VsOut {
 fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
     let g_idx = sort[iid];
     let g = gaussians[g_idx];
-    let world_pos = g_pos(g);
+    let world_pos = pos_at(g_idx);
 
     // Cheap clip-space cull first: behind camera + coarse NDC. clip.w = −view_pos.z
     // for a perspective_rh projection, so the behind-camera check is identical

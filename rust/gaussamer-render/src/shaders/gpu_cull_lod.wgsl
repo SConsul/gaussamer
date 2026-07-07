@@ -26,8 +26,9 @@ struct Camera {
     depth_key_inv_range: f32,
 };
 
-// 36 B/splat: pos full-f32, the rest f16 pairs (only pos is read here).
-struct GaussianGpu {
+// Cluster summaries keep their position embedded (36 B/splat) — they're few.
+// Main-gbuf member positions come from the split `positions` buffer.
+struct Summary {
     px: f32, py: f32, pz: f32,
     rot_wx: u32,
     rot_yz: u32,
@@ -37,12 +38,17 @@ struct GaussianGpu {
     sh_dc_b: u32,
 };
 
-fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
-fn g_scale(g: GaussianGpu) -> vec3<f32> {
-    let xy = unpack2x16float(g.scale_xy);
-    return vec3<f32>(xy.x, xy.y, unpack2x16float(g.scale_z_op).x);
+fn s_pos(s: Summary) -> vec3<f32> { return vec3<f32>(s.px, s.py, s.pz); }
+fn s_scale(s: Summary) -> vec3<f32> {
+    let xy = unpack2x16float(s.scale_xy);
+    return vec3<f32>(xy.x, xy.y, unpack2x16float(s.scale_z_op).x);
 }
-fn g_opacity(g: GaussianGpu) -> f32 { return unpack2x16float(g.scale_z_op).y; }
+fn s_opacity(s: Summary) -> f32 { return unpack2x16float(s.scale_z_op).y; }
+
+fn pos_at(idx: u32) -> vec3<f32> {
+    let b = 3u * idx;
+    return vec3<f32>(positions[b], positions[b + 1u], positions[b + 2u]);
+}
 
 struct IndirectArgs {
     vertex_count: atomic<u32>,
@@ -70,7 +76,7 @@ struct LodParams {
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
-@group(0) @binding(1) var<storage, read> gaussians: array<GaussianGpu>;
+@group(0) @binding(1) var<storage, read> positions: array<f32>;
 @group(0) @binding(2) var<storage, read> cull_proxy: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(4) var<storage, read_write> values: array<u32>;
@@ -78,7 +84,7 @@ struct LodParams {
 @group(0) @binding(6) var<uniform> params: LodParams;
 @group(0) @binding(7) var<storage, read_write> sort_uniforms: SortUniforms;
 @group(0) @binding(8) var<storage, read_write> sort_dispatch_args: array<u32, 3>;
-@group(0) @binding(9) var<storage, read> summaries: array<GaussianGpu>;
+@group(0) @binding(9) var<storage, read> summaries: array<Summary>;
 @group(0) @binding(10) var<storage, read> member_table: array<u32>;
 
 const SORT_BLOCK_KEYS: u32 = 2048u;
@@ -117,7 +123,7 @@ fn cull_lod(
     // Thread 0 makes the summary-vs-members decision.
     if t == 0u {
         let s = summaries[c];
-        let world_pos = g_pos(s);
+        let world_pos = s_pos(s);
         let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
         let z = view_pos.z;
         if z >= -0.01 {
@@ -129,9 +135,9 @@ fn cull_lod(
             // Reproduce the per-splat proxy: world_radius = 3 * max(scale).
             // Scale is pre-exp'd / opacity pre-sigmoid'd at scene load.
             // Summary scale is isotropic; scale.x is the radius.
-            let world_radius = 3.0 * g_scale(s).x;
+            let world_radius = 3.0 * s_scale(s).x;
             let screen_radius = world_radius * camera.focal.x * (1.0 / -z) * OFF_AXIS_SAFETY;
-            let opacity = g_opacity(s);
+            let opacity = s_opacity(s);
             // Importance test: if the summary itself is below the importance
             // floor, neither summary nor members would render. Skip the
             // workgroup.
@@ -173,7 +179,7 @@ fn cull_lod(
         let splat_idx = member_table[table_idx];
         if splat_idx != 0xFFFFFFFFu {
             // Replicate the per-splat cull from gpu_cull.wgsl::cull.
-            let world_pos = g_pos(gaussians[splat_idx]);
+            let world_pos = pos_at(splat_idx);
             let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
             let z = view_pos.z;
             if z < -0.01 {

@@ -17,7 +17,7 @@ use bytemuck::{Pod, Zeroable};
 use gaussamer_types::Gaussians;
 use glam::Vec3;
 
-use crate::{Bbox, GaussianGpu, f16x2};
+use crate::{Bbox, GaussianGpuFull, f16x2};
 
 /// High bit of a 32-bit value-array entry. Set by the LOD cull when the
 /// entry refers to a summary splat (read from `summary_gbuf`); cleared when
@@ -48,9 +48,9 @@ pub(crate) struct LodParams {
 }
 
 pub(crate) struct ClusterBuild {
-    /// One `GaussianGpu` per cluster (the summary super-splat). Uploaded as
-    /// `summary_gbuf`.
-    pub summaries: Vec<GaussianGpu>,
+    /// One `GaussianGpuFull` per cluster (the summary super-splat). Uploaded
+    /// as `summary_gbuf`; positions stay embedded (unlike the main split gbuf).
+    pub summaries: Vec<GaussianGpuFull>,
     /// `cluster_k * num_clusters` u32 splat indices. Index `c * K + t` is the
     /// t-th member of cluster c, or `u32::MAX` for short clusters whose
     /// trailing slots have no member.
@@ -127,7 +127,7 @@ pub(crate) fn build_clusters(gaussians: &Gaussians, k: u32) -> ClusterBuild {
         .collect();
     by_cell.sort_unstable_by_key(|&(c, _)| c);
 
-    let mut summaries: Vec<GaussianGpu> = Vec::new();
+    let mut summaries: Vec<GaussianGpuFull> = Vec::new();
     let mut member_table: Vec<u32> = Vec::new();
     let mut full_clusters = 0u32;
     let mut short_clusters = 0u32;
@@ -173,7 +173,7 @@ pub(crate) fn build_clusters(gaussians: &Gaussians, k: u32) -> ClusterBuild {
     }
 }
 
-fn summarize_cluster(gaussians: &Gaussians, members: &[(u32, u32)]) -> GaussianGpu {
+fn summarize_cluster(gaussians: &Gaussians, members: &[(u32, u32)]) -> GaussianGpuFull {
     // Opacity-weighted mean position. Opacities in `gaussians.opacity` are
     // pre-sigmoid logits; convert to sigmoid before weighting.
     let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
@@ -228,7 +228,7 @@ fn summarize_cluster(gaussians: &Gaussians, members: &[(u32, u32)]) -> GaussianG
     }
     let opacity = (1.0 - keep).clamp(1e-4, 1.0 - 1e-4);
 
-    GaussianGpu {
+    GaussianGpuFull {
         pos: pos.into(),
         // Identity quaternion (w, x, y, z) = (1, 0, 0, 0).
         rot_wx: f16x2(1.0, 0.0),
@@ -246,5 +246,5 @@ pub(crate) const fn cluster_member_table_bytes(c: &ClusterBuild) -> usize {
 }
 
 pub(crate) const fn cluster_summaries_bytes(c: &ClusterBuild) -> usize {
-    c.summaries.len() * std::mem::size_of::<GaussianGpu>()
+    c.summaries.len() * std::mem::size_of::<GaussianGpuFull>()
 }

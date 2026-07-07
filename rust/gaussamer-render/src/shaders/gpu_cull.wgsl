@@ -32,18 +32,12 @@ struct Camera {
     depth_key_inv_range: f32,
 };
 
-// 36 B/splat: pos full-f32, the rest f16 pairs (only pos is read here).
-struct GaussianGpu {
-    px: f32, py: f32, pz: f32,
-    rot_wx: u32,
-    rot_yz: u32,
-    scale_xy: u32,
-    scale_z_op: u32,
-    sh_dc_rg: u32,
-    sh_dc_b: u32,
-};
-
-fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
+// Positions live in their own 12 B/splat buffer (flat f32×3), split out of the
+// packed attribute gbuf so this pass strides through only the data it reads.
+fn pos_at(idx: u32) -> vec3<f32> {
+    let b = 3u * idx;
+    return vec3<f32>(positions[b], positions[b + 1u], positions[b + 2u]);
+}
 
 // IndirectArgs layout matches wgpu::DrawIndirectArgs:
 //   [vertex_count, instance_count, first_vertex, first_instance].
@@ -67,7 +61,7 @@ struct SortUniforms {
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
-@group(0) @binding(1) var<storage, read> gaussians: array<GaussianGpu>;
+@group(0) @binding(1) var<storage, read> positions: array<f32>;
 @group(0) @binding(2) var<storage, read> cull_proxy: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(4) var<storage, read_write> values: array<u32>;
@@ -128,7 +122,7 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let world_pos = g_pos(gaussians[idx]);
+    let world_pos = pos_at(idx);
     let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
     let z = view_pos.z;
     if z >= -0.01 {
