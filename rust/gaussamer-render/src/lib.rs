@@ -32,17 +32,15 @@ pub struct Renderer {
     /// On native this is `gaussamer_gpu_sort::GpuRadixSort` (works on Metal
     /// natively because there's no inter-workgroup lookback). On wasm we
     /// keep the vendored web-splat sorter — same WGSL the upstream demo
-    /// runs in Chrome. On native it's the default (faster than CPU pdqsort on
-    /// every corpus scene); `GSPLAT_GPU_SORT=0` opts back into the CPU sort.
+    /// runs in Chrome. Activated by `GSPLAT_GPU_SORT=1` at runtime.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_sorter: Option<gaussamer_gpu_sort::GpuRadixSort>,
     #[cfg(target_arch = "wasm32")]
     gpu_sorter: Option<vendored_wgpu_sort::GPURSSorter>,
-    /// GPU-side cull pass. `Some` unless `GSPLAT_GPU_CULL=0`, and only when the
-    /// GPU sort is also active (the cull writes into the sorter's input
-    /// buffers). Native-only, on by default — the cull replaces the CPU
-    /// pre-filter and the 46 MB/frame keys+values upload by writing directly
-    /// into the sorter's input buffers with an atomic slot counter.
+    /// GPU-side cull pass. `Some` iff `GSPLAT_GPU_CULL=1` and the GPU sort
+    /// is also enabled. Native-only — the cull replaces the CPU pre-filter
+    /// and the 46 MB/frame keys+values upload by writing directly into the
+    /// sorter's input buffers with an atomic slot counter.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_cull: Option<GpuCull>,
     /// Tile-based compute rasterizer (3DGS paper). `Some` iff
@@ -83,20 +81,6 @@ pub struct Renderer {
     queue: wgpu::Queue,
     splats_layout: wgpu::BindGroupLayout,
     splats_pipeline: wgpu::RenderPipeline,
-}
-
-/// Whether a GPU-path toggle is enabled — true unless the var is set to `"0"`.
-///
-/// The GPU sort + cull path beats the CPU pdqsort default on every corpus
-/// scene, so it runs by default; the env vars are the escape hatch for A/B
-/// benchmarking and debugging on old drivers. Unset ⇒ enabled.
-#[cfg(not(target_arch = "wasm32"))]
-fn gpu_path_enabled(var: &str) -> bool {
-    match std::env::var(var) {
-        Ok(value) => value != "0",
-        Err(std::env::VarError::NotPresent) => true,
-        Err(e @ std::env::VarError::NotUnicode(_)) => panic!("{var}: {e:?}"),
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -542,26 +526,28 @@ impl Renderer {
             .contains(wgpu::Features::VERTEX_WRITABLE_STORAGE)
             .then(|| build_profile_pipeline(&device, output_format_for_pipeline));
 
-        // GPU sort + cull is the native default (compiled in via the `gpu-cull`
-        // default feature); `gpu_path_enabled` is the runtime opt-out. Building
-        // `--no-default-features` drops the path at compile time, so the
-        // `cfg!` guard keeps the env var inert when the code isn't there.
+        // Renderer-path toggles are now Cargo features (gpu-sort, gpu-cull,
+        // tile-raster, lod). The dependency arrows live in Cargo.toml:
+        // `gpu-cull = ["gpu-sort"]`, `tile-raster = ["gpu-cull"]`,
+        // `lod = ["gpu-cull"]`. `cfg!(feature = "...")` evaluates at compile
+        // time so the alternative arm is dead-code-eliminated by the
+        // optimizer — same shape as the old env-var gates, no runtime cost.
         #[cfg(not(target_arch = "wasm32"))]
-        let gpu_sorter = (cfg!(feature = "gpu-sort") && gpu_path_enabled("GSPLAT_GPU_SORT"))
-            .then(|| gaussamer_gpu_sort::GpuRadixSort::new(&device));
+        let gpu_sorter =
+            cfg!(feature = "gpu-sort").then(|| gaussamer_gpu_sort::GpuRadixSort::new(&device));
         #[cfg(target_arch = "wasm32")]
         let gpu_sorter: Option<vendored_wgpu_sort::GPURSSorter> = None;
         #[cfg(target_arch = "wasm32")]
         let _ = &queue; // silence unused-var when GPU sort is off on wasm
 
         // GPU-cull pass. The cull writes straight into the sorter's input
-        // buffers, so it requires the GPU sort to be active; `GSPLAT_GPU_SORT=0`
-        // therefore disables the cull too.
+        // buffers, so it requires the GPU sort to be active — the
+        // `gpu-cull = ["gpu-sort"]` feature dep makes that automatic, but we
+        // still guard at runtime in case a future caller constructs a
+        // sorter-less Renderer via a different path.
         #[cfg(not(target_arch = "wasm32"))]
-        let gpu_cull = (gpu_sorter.is_some()
-            && cfg!(feature = "gpu-cull")
-            && gpu_path_enabled("GSPLAT_GPU_CULL"))
-        .then(|| build_gpu_cull(&device));
+        let gpu_cull =
+            (gpu_sorter.is_some() && cfg!(feature = "gpu-cull")).then(|| build_gpu_cull(&device));
 
         // Tile-raster path. Composes on top of gpu-cull by consuming its
         // depth-sorted visible-splat list into a per-tile binning +

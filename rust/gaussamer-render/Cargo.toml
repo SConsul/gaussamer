@@ -10,18 +10,19 @@ version.workspace = true
 [lints]
 workspace = true
 
-# `gpu-cull` (⇒ `gpu-sort`) is on by default: the GPU sort + cull path beats
-# the CPU pdqsort default on every corpus scene. On native it is a runtime
-# opt-out — `GSPLAT_GPU_SORT=0` / `GSPLAT_GPU_CULL=0` disable it without a
-# rebuild (A/B benchmarking, old-driver debugging). On wasm the feature is
-# inert (the vendored sorter path is gated separately). `--no-default-features`
-# drops back to the CPU path at compile time.
 [features]
-default = ["gpu-cull"]
+default = []
 wgsl = []
 
-# Opt-in composed paths, each layered on top of gpu-cull:
-#   --features lod            : hierarchical LOD (only wins on sh3 scenes).
+# Opt-in renderer-path features. Each is off by default; the default build
+# uses the original CPU pdqsort path (zero runtime conditional cost — the
+# alternative branches are dead-code-eliminated). The dependency arrows
+# (e.g. `gpu-cull` implies `gpu-sort`) match the runtime requirements that
+# the env-var gating used to enforce manually.
+#
+# Suggested combinations:
+#   --features gpu-cull       : current best on native M3 (GPU sort + GPU cull).
+#   --features lod            : adds opt-in hierarchical LOD on top of gpu-cull.
 #   --features tile-raster    : 3DGS-style tile compositor (regression on M3,
 #                                kept for future hardware / experimentation).
 gpu-sort = []
