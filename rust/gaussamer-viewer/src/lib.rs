@@ -779,6 +779,12 @@ async fn build_state(
     // If a transform sidecar was applied, feed its inverse to the renderer
     // so SH view-direction rotates back into the pre-transform frame.
     resources.set_sh_rot_inv(sh_rot_inv);
+    // On the GPU-cull path the per-frame CPU sort never runs, so the position
+    // copy `SplatsResources` holds is dead weight; picking reads the retained
+    // `Gaussians` instead.
+    if resources.uses_gpu_cull() {
+        resources.release_positions();
+    }
 
     let egui_ctx = egui::Context::default();
     let egui_state = EguiState::new(
@@ -1273,6 +1279,9 @@ fn redraw(state: &mut State) {
                     let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
                     new_resources.set_sh_rot_inv(state.sh_rot_inv);
                     new_resources.set_foveated_strength(state.foveated_strength);
+                    if new_resources.uses_gpu_cull() {
+                        new_resources.release_positions();
+                    }
                     state.resources = new_resources;
                 }
                 state.gaussians = new_gaussians;
@@ -1458,7 +1467,13 @@ fn redraw(state: &mut State) {
     const IMPORTANCE_MOVING: f32 = 12.0;
     let view_changed = state.last_cull_view != Some(camera.view);
     let needs_refine = !view_changed && state.last_cull_importance > IMPORTANCE_STATIC;
-    if state.pending_cull.is_none() && (view_changed || needs_refine) {
+    // The GPU-cull path culls + sorts on device every frame; the CPU cull's
+    // `sort_idx` would only be overwritten by the GPU cull's copy into
+    // `sort_buf`, so skip the whole async-cull machinery there.
+    if !state.resources.uses_gpu_cull()
+        && state.pending_cull.is_none()
+        && (view_changed || needs_refine)
+    {
         let importance = if view_changed {
             IMPORTANCE_MOVING
         } else {
@@ -1643,7 +1658,7 @@ fn pick_target(state: &State) -> Option<Vec3> {
     let view_proj = state.orbit.camera(w / h).view_proj();
     const PICK_RADIUS_PX: f32 = 16.0;
     let mut best: Option<(f32, Vec3)> = None;
-    for &p in state.resources.positions() {
+    for &p in &state.gaussians.positions {
         let clip = view_proj * p.extend(1.0);
         if clip.w <= 0.0 {
             continue; // behind the camera

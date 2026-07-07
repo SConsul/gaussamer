@@ -311,6 +311,25 @@ impl SplatsResources {
         self.count
     }
 
+    /// `true` when this scene culls + sorts entirely on the GPU, so the
+    /// per-frame CPU sort over [`Self::positions`] is dead work.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const fn uses_gpu_cull(&self) -> bool {
+        self.gpu_cull_stuff.is_some()
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub const fn uses_gpu_cull(&self) -> bool {
+        false
+    }
+
+    /// Release the CPU position copy. Valid only on the GPU-cull path, where
+    /// nothing reads [`Self::positions`] per frame; the caller keeps its own
+    /// position source (e.g. the original `Gaussians`) for picking.
+    pub fn release_positions(&mut self) {
+        assert!(self.uses_gpu_cull());
+        self.positions = Arc::new(Vec::new());
+    }
+
     /// Record the inverse of the scene rotation that was applied at load time
     /// so the VS can rotate `view_dir` back into the original SH frame.
     /// Pass `Mat4::IDENTITY` (the default) when no transform was applied.
