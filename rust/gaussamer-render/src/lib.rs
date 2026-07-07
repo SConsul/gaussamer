@@ -772,7 +772,7 @@ impl Renderer {
         let gpu_sort_stuff = self
             .gpu_sorter
             .as_ref()
-            .map(|s| s.create_buffers(&self.device, count as u32, DEPTH_SORT_PASSES));
+            .map(|s| s.create_buffers(&self.device, count as u32));
         #[cfg(target_arch = "wasm32")]
         let gpu_sort_stuff = self
             .gpu_sorter
@@ -2930,8 +2930,7 @@ fn build_tile_raster_stuff(
     let entries_capacity = num_splats
         .saturating_mul(TILE_ENTRY_CAPACITY_MULT)
         .max(500_000);
-    // Tile entries sort by a full 32-bit (tile_id, depth) key → all 4 passes.
-    let tile_sort_stuff = sorter.create_buffers(device, entries_capacity, 4);
+    let tile_sort_stuff = sorter.create_buffers(device, entries_capacity);
     let actual_capacity = tile_sort_stuff.capacity();
     let entry_count_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("tile_raster.entry_count"),
@@ -3393,23 +3392,8 @@ fn cull_split_opt(
             return None;
         }
     }
-    // `>> DEPTH_KEY_SHIFT` keeps only the top bits of the float-flipped key so
-    // the radix sort runs fewer passes. Byte-identical to the GPU cull path
-    // (`gpu_cull.wgsl`): z < -0.01 forces the sign bit, so
-    // `depth_bits_to_sortable_u32` is `!bits` here.
-    Some((!view_z.to_bits() >> DEPTH_KEY_SHIFT, idx))
+    Some((!view_z.to_bits(), idx))
 }
-
-/// Depth-key quantization for the GPU radix sort: order only the top
-/// `32 - DEPTH_KEY_SHIFT` bits of the float-flipped depth key.
-///
-/// Splat blending needs a correct back-to-front *order*, not 32-bit depth
-/// precision, so coarsening ties is harmless and lets the radix sort run fewer
-/// passes. `DEPTH_SORT_PASSES` bytes are sorted, so `DEPTH_KEY_SHIFT` must equal
-/// `(4 - DEPTH_SORT_PASSES) * 8`. The GPU cull shaders (`gpu_cull.wgsl`,
-/// `gpu_cull_lod.wgsl`) hardcode the same shift in `DEPTH_KEY_SHIFT`.
-const DEPTH_SORT_PASSES: u32 = 3;
-const DEPTH_KEY_SHIFT: u32 = (4 - DEPTH_SORT_PASSES) * 8;
 
 fn cull_pack_opt(
     view_xyz: Vec3,

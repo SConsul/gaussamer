@@ -93,10 +93,6 @@ fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
     return bits ^ 0x80000000u;
 }
 
-// Keep in sync with `DEPTH_KEY_SHIFT` in lib.rs (and gpu_cull.wgsl). The radix
-// sort orders only the top `32 - DEPTH_KEY_SHIFT` bits of the depth key.
-const DEPTH_KEY_SHIFT: u32 = 8u;
-
 // Workgroup-shared decision flag. 1u = use summary, 0u = expand members.
 var<workgroup> use_summary: u32;
 // Workgroup-shared depth bits for the summary (only valid when use_summary == 1).
@@ -157,7 +153,7 @@ fn cull_lod(
     if use_summary == 1u {
         if t == 0u {
             let slot = atomicAdd(&indirect_args.instance_count, 1u);
-            keys[slot] = summary_depth_bits >> DEPTH_KEY_SHIFT;
+            keys[slot] = summary_depth_bits;
             values[slot] = c | LOD_SUMMARY_BIT;
         }
         return;
@@ -186,7 +182,7 @@ fn cull_lod(
                 let upper_importance = max(proxy_screen_radius, GPU_RADIUS_FLOOR_PX) * opacity;
                 if upper_importance >= GPU_IMPORTANCE_CULL {
                     let slot = atomicAdd(&indirect_args.instance_count, 1u);
-                    keys[slot] = depth_bits_to_sortable_u32(bitcast<u32>(z)) >> DEPTH_KEY_SHIFT;
+                    keys[slot] = depth_bits_to_sortable_u32(bitcast<u32>(z));
                     values[slot] = splat_idx;
                 }
             }
