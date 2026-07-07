@@ -57,7 +57,7 @@ numpy = { version = "0.22", default-features = false }
 memory-stats = "1"
 ply-rs = "0.1"
 pollster = "0.4"
-pspz = { git = "ssh://git@github.com/SConsul/pspz.git", rev = "a634d00f06b2140f194bd7ef2eadd75e5ad20a3f", version = "0.1.0" }
+pspz = { git = "ssh://git@github.com/SConsul/pspz.git", rev = "db36a874a7bc7b78fe468b1ff38850a3085327ec", version = "0.1.0" }
 pyo3 = { version = "0.22", features = ["abi3-py39"] }
 rayon = "1.10"
 spz4 = { git = "ssh://git@github.com/SConsul/spz.git", rev = "58aa1dda4aa806119f0f03a4f08e945a860be9fd", version = "0.1.0" }

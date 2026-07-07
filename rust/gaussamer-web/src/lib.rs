@@ -541,7 +541,7 @@ async fn launch_progressive(
         t0.file_offset + t0.compressed_size,
     )
     .await?;
-    let mut acc0 = pspz::ProgAccum::default();
+    let mut acc0 = pspz::ProgAccum::with_capacity(t0.count, sh_degree);
     pspz::decode_tier(
         &buf[t0.file_offset..t0.file_offset + t0.compressed_size],
         &t0,
@@ -592,7 +592,7 @@ async fn launch_progressive(
                     return;
                 }
             }
-            let mut acc = pspz::ProgAccum::default();
+            let mut acc = pspz::ProgAccum::with_capacity(t.count, sh_degree);
             pspz::decode_tier(
                 &buf[t.file_offset..t.file_offset + t.compressed_size],
                 &t,
