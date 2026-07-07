@@ -28,6 +28,8 @@ struct Camera {
     screen_to_view: vec2<f32>,
     sh_degree: u32,
     foveated_strength: f32,
+    depth_key_min: f32,
+    depth_key_inv_range: f32,
 };
 
 // 36 B/splat: pos full-f32, the rest f16 pairs (only pos is read here).
@@ -84,13 +86,12 @@ struct Params {
 // Keep in sync with `gaussamer_gpu_sort::BLOCK_KEYS`.
 const SORT_BLOCK_KEYS: u32 = 2048u;
 
-// Matches `depth_bits_to_sortable_u32` in lib.rs: maps IEEE-754 f32 bits onto
-// a u32 whose natural order matches ascending depth.
-fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
-    if (bits & 0x80000000u) != 0u {
-        return ~bits;
-    }
-    return bits ^ 0x80000000u;
+// Matches `normalized_depth_key` in lib.rs: quantizes view-space z to a 16-bit
+// back-to-front sort key over the per-frame robust depth range. The 2-pass
+// radix sort orders these low 16 bits exactly.
+fn normalized_depth_key(view_z: f32) -> u32 {
+    let t = clamp((view_z - camera.depth_key_min) * camera.depth_key_inv_range, 0.0, 1.0);
+    return u32(t * 65535.0);
 }
 
 const GPU_IMPORTANCE_CULL: f32 = 1.85;
@@ -159,7 +160,7 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let slot = atomicAdd(&indirect_args.instance_count, 1u);
-    keys[slot] = depth_bits_to_sortable_u32(bitcast<u32>(z));
+    keys[slot] = normalized_depth_key(z);
     values[slot] = idx;
 }
 

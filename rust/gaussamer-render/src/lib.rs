@@ -181,6 +181,10 @@ pub struct SplatsResources {
     /// Arc-wrapped so [`start_async_cull`] can hand a cheap reference to
     /// rayon workers.
     positions: Arc<Vec<Vec3>>,
+    /// Robust (2nd/98th-percentile) scene bbox, kept for per-frame depth-key
+    /// normalization. Trimming outliers concentrates the 16-bit depth-key
+    /// resolution on the geometry the camera actually orbits.
+    robust_bbox: Bbox,
     sh_degree: u8,
     sh_rest_buf: wgpu::Buffer,
     /// Inverse of the scene rotation that was baked into positions+rotations
@@ -310,6 +314,12 @@ impl SplatsResources {
 
     pub fn cull_proxy_arc(&self) -> Arc<Vec<[f32; 2]>> {
         Arc::clone(&self.cpu_cull_proxy)
+    }
+
+    /// `(min_view_z, inv_range)` for this frame's `view`, feeding the 16-bit
+    /// depth-key normalization shared by the CPU cull and the GPU cull shaders.
+    pub fn depth_key_range(&self, view: Mat4) -> (f32, f32) {
+        depth_key_range(view, &self.robust_bbox)
     }
 
     pub const fn count(&self) -> u32 {
@@ -775,7 +785,7 @@ impl Renderer {
         let gpu_sort_stuff = self
             .gpu_sorter
             .as_ref()
-            .map(|s| s.create_buffers(&self.device, count as u32));
+            .map(|s| s.create_buffers(&self.device, count as u32, DEPTH_SORT_PASSES));
         #[cfg(target_arch = "wasm32")]
         let gpu_sort_stuff = self
             .gpu_sorter
@@ -932,6 +942,7 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             lod_stuff,
             positions: Arc::new(gaussians.positions.clone()),
+            robust_bbox: Bbox::from_positions_robust(&gaussians.positions),
             #[cfg(target_arch = "wasm32")]
             prepass_bufs,
             #[cfg(target_arch = "wasm32")]
@@ -1058,6 +1069,7 @@ impl Renderer {
         );
         let mut positions = Vec::with_capacity(capacity);
         positions.extend_from_slice(&first.positions);
+        let robust_bbox = Bbox::from_positions_robust(&positions);
         SplatsResources {
             bind_group,
             count: n0 as u32,
@@ -1066,6 +1078,7 @@ impl Renderer {
             gbuf,
             gpu_sort_stuff,
             positions: Arc::new(positions),
+            robust_bbox,
             prepass_bufs,
             prepass_compute_bgs,
             prepass_frame: std::cell::Cell::new(0),
@@ -1102,6 +1115,9 @@ impl Renderer {
         Arc::make_mut(&mut resources.positions).extend_from_slice(&tier.positions);
         Arc::make_mut(&mut resources.cpu_cull_proxy).extend_from_slice(&cull_proxy);
         resources.count += tier.count() as u32;
+        // Widen the depth-key range to cover the newly appended tier so its
+        // splats don't all clamp to one 16-bit bucket.
+        resources.robust_bbox = Bbox::from_positions_robust(&resources.positions);
     }
 
     /// Native fallback: progressive incremental upload is a wasm/web path
@@ -1192,6 +1208,7 @@ impl Renderer {
         let frustum = (proj00, proj11);
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
         let cull_proxy = &resources.cpu_cull_proxy;
+        let (depth_min, depth_inv_range) = resources.depth_key_range(view_m);
         let sort_start = Instant::now();
         let use_gpu_sort = self.gpu_sorter.is_some() && resources.gpu_sort_stuff.is_some();
         let cull_u64 = |(i, p): (usize, &glam::Vec3)| -> Option<u64> {
@@ -1202,6 +1219,8 @@ impl Renderer {
                 GPU_RADIUS_FLOOR_PX,
                 GPU_IMPORTANCE_CULL,
                 frustum,
+                depth_min,
+                depth_inv_range,
                 i as u32,
             )
         };
@@ -1213,6 +1232,8 @@ impl Renderer {
                 GPU_RADIUS_FLOOR_PX,
                 GPU_IMPORTANCE_CULL,
                 frustum,
+                depth_min,
+                depth_inv_range,
                 i as u32,
             )
         };
@@ -1274,13 +1295,15 @@ impl Renderer {
         let sort_elapsed = sort_start.elapsed();
 
         let encode_start = Instant::now();
-        let camera_ubo = SplatsCameraUbo::from((
+        let camera_ubo = SplatsCameraUbo::new(
             camera,
             [width as f32, height as f32],
             resources.sh_degree,
             resources.sh_rot_inv,
             resources.foveated_strength,
-        ));
+            depth_min,
+            depth_inv_range,
+        );
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
         if let Some((keys, values)) = gpu_keys_values.as_ref() {
@@ -1700,6 +1723,7 @@ impl Renderer {
         const GPU_IMPORTANCE_CULL: f32 = 1.85;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
         let cull_proxy = &resources.cpu_cull_proxy;
+        let (depth_min, depth_inv_range) = resources.depth_key_range(view_m);
         let cull = |(i, p): (usize, &Vec3)| -> Option<u64> {
             cull_pack_opt(
                 (view_m * p.extend(1.0)).truncate(),
@@ -1708,6 +1732,8 @@ impl Renderer {
                 GPU_RADIUS_FLOOR_PX,
                 GPU_IMPORTANCE_CULL,
                 frustum,
+                depth_min,
+                depth_inv_range,
                 i as u32,
             )
         };
@@ -1723,13 +1749,15 @@ impl Renderer {
             pairs.par_iter().map(|p| *p as u32).collect()
         };
         let visible = sort_idx.len();
-        let camera_ubo = SplatsCameraUbo::from((
+        let camera_ubo = SplatsCameraUbo::new(
             camera,
             [width as f32, height as f32],
             resources.sh_degree,
             resources.sh_rot_inv,
             resources.foveated_strength,
-        ));
+            depth_min,
+            depth_inv_range,
+        );
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
         // The GPU-cull path has no `sort_buf`; this diagnostic frame does its
@@ -2127,11 +2155,25 @@ struct SplatsCameraUbo {
     screen_to_view: [f32; 2],
     sh_degree: u32,
     foveated_strength: f32,
+    /// Depth-key normalization: `key = clamp((view_z - depth_key_min) *
+    /// depth_key_inv_range, 0, 1) * 65535`. Read by `gpu_cull.wgsl` /
+    /// `gpu_cull_lod.wgsl`; matches [`normalized_depth_key`] on the CPU.
+    depth_key_min: f32,
+    depth_key_inv_range: f32,
+    // Pad the uniform to a 16-byte multiple (256 B).
+    _pad: [f32; 2],
 }
 
-impl From<(&Camera, [f32; 2], u8, Mat4, f32)> for SplatsCameraUbo {
-    fn from(input: (&Camera, [f32; 2], u8, Mat4, f32)) -> Self {
-        let (camera, viewport, sh_degree, sh_rot_inv, foveated_strength) = input;
+impl SplatsCameraUbo {
+    fn new(
+        camera: &Camera,
+        viewport: [f32; 2],
+        sh_degree: u8,
+        sh_rot_inv: Mat4,
+        foveated_strength: f32,
+        depth_key_min: f32,
+        depth_key_inv_range: f32,
+    ) -> Self {
         let proj = camera.proj.to_cols_array_2d();
         let focal = [
             viewport[0] * 0.5 * proj[0][0],
@@ -2148,6 +2190,9 @@ impl From<(&Camera, [f32; 2], u8, Mat4, f32)> for SplatsCameraUbo {
             screen_to_view,
             sh_degree: sh_degree as u32,
             foveated_strength,
+            depth_key_min,
+            depth_key_inv_range,
+            _pad: [0.0; 2],
         }
     }
 }
@@ -2983,7 +3028,8 @@ fn build_tile_raster_stuff(
     let entries_capacity = num_splats
         .saturating_mul(TILE_ENTRY_CAPACITY_MULT)
         .max(500_000);
-    let tile_sort_stuff = sorter.create_buffers(device, entries_capacity);
+    // Tile entries sort by a full 32-bit (tile_id, depth) key → all 4 passes.
+    let tile_sort_stuff = sorter.create_buffers(device, entries_capacity, 4);
     let actual_capacity = tile_sort_stuff.capacity();
     let entry_count_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("tile_raster.entry_count"),
@@ -3274,6 +3320,7 @@ fn rebuild_tile_render_target(
 
 /// Run the CPU importance cull + depth sort. Returns sorted splat indices
 /// ready for direct upload to the GPU sort buffer.
+#[allow(clippy::too_many_arguments)]
 pub fn cpu_cull_and_sort(
     positions: &[Vec3],
     cull_proxy: &[[f32; 2]],
@@ -3281,6 +3328,8 @@ pub fn cpu_cull_and_sort(
     focal_x: f32,
     importance_cull: f32,
     frustum: (f32, f32),
+    depth_min: f32,
+    depth_inv_range: f32,
 ) -> CullResult {
     use rayon::prelude::*;
     const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
@@ -3292,6 +3341,8 @@ pub fn cpu_cull_and_sort(
             GPU_RADIUS_FLOOR_PX,
             importance_cull,
             frustum,
+            depth_min,
+            depth_inv_range,
             i as u32,
         )
     };
@@ -3329,6 +3380,7 @@ pub fn cpu_cull_and_sort(
 /// The receiver delivers the [`CullResult`] once the workers finish.
 /// Frame N draws with frame N-1's result while the current cull runs in
 /// the background.
+#[allow(clippy::too_many_arguments)]
 pub fn start_async_cull(
     positions: Arc<Vec<Vec3>>,
     cull_proxy: Arc<Vec<[f32; 2]>>,
@@ -3336,6 +3388,8 @@ pub fn start_async_cull(
     focal_x: f32,
     importance_cull: f32,
     frustum: (f32, f32),
+    depth_min: f32,
+    depth_inv_range: f32,
 ) -> mpsc::Receiver<CullResult> {
     let (tx, rx) = mpsc::sync_channel(1);
     rayon::spawn(move || {
@@ -3346,6 +3400,8 @@ pub fn start_async_cull(
             focal_x,
             importance_cull,
             frustum,
+            depth_min,
+            depth_inv_range,
         );
         match tx.send(result) {
             Ok(()) => {}
@@ -3403,6 +3459,53 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
     [max_world_radius, op]
 }
 
+/// Radix passes the depth sort runs = low key bytes ordered. Depth keys are
+/// quantized to 16 bits (see [`normalized_depth_key`]), so 2 passes order them
+/// exactly — half the passes of a full 32-bit key, saving the per-pass scatter
+/// latency floor that dominates the sort on small scenes.
+///
+/// Native only: wasm uses the vendored 4-pass sorter, whose pass count is
+/// hardcoded in its shader.
+#[cfg(not(target_arch = "wasm32"))]
+const DEPTH_SORT_PASSES: u32 = 2;
+
+/// Quantize a view-space depth to a 16-bit back-to-front sort key over the
+/// per-frame scene depth range.
+///
+/// `min_view_z` is the far end (most negative view z) of the robust scene
+/// bbox and `inv_range = 1 / (near_view_z - min_view_z)`, so the key rises as
+/// a splat approaches the camera — matching the ascending order the radix sort
+/// produces (far splats drawn first). Concentrating 65536 buckets across the
+/// robust range keeps depth resolution where the geometry is; splats beyond
+/// the robust range clamp to the ends, where mutual order barely matters.
+///
+/// Byte-identical to the GPU key producers in `gpu_cull.wgsl` /
+/// `gpu_cull_lod.wgsl`, which read `min_view_z` / `inv_range` from the camera
+/// uniform.
+fn normalized_depth_key(view_z: f32, min_view_z: f32, inv_range: f32) -> u32 {
+    (((view_z - min_view_z) * inv_range).clamp(0.0, 1.0) * 65535.0) as u32
+}
+
+/// View-space depth-key normalization range for a scene bbox: `(min_view_z,
+/// inv_range)` where `inv_range = 1 / (max_view_z - min_view_z)`, ready to
+/// feed [`normalized_depth_key`]. view_z is affine in world position, so its
+/// extremes over the box are attained at the 8 corners.
+fn depth_key_range(view: Mat4, bbox: &Bbox) -> (f32, f32) {
+    let (mut min_view_z, mut max_view_z) = (f32::INFINITY, f32::NEG_INFINITY);
+    for i in 0u32..8 {
+        let corner = Vec3::new(
+            if i & 1 == 0 { bbox.min.x } else { bbox.max.x },
+            if i & 2 == 0 { bbox.min.y } else { bbox.max.y },
+            if i & 4 == 0 { bbox.min.z } else { bbox.max.z },
+        );
+        let view_z = (view * corner.extend(1.0)).z;
+        min_view_z = min_view_z.min(view_z);
+        max_view_z = max_view_z.max(view_z);
+    }
+    assert!(max_view_z > min_view_z);
+    (min_view_z, 1.0 / (max_view_z - min_view_z))
+}
+
 /// Same as [`cull_pack_opt`] but returns `(depth_key_u32, idx_u32)` instead of
 /// a packed `u64`. The GPU radix sort path wants the two arrays split.
 /// Division-free importance cull. The original test is:
@@ -3410,8 +3513,7 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
 /// Rearranged into two branch tests — no division, no `max`:
 ///   `floor * opacity >= threshold`  (z-independent fast path for opaque splats)
 ///   OR  `world_radius * focal * safety * opacity >= threshold * (-z)`
-/// Depth key: z < -0.01 guarantees the sign bit is set, so
-/// `depth_bits_to_sortable_u32` always takes the `!bits` branch — inlined.
+#[allow(clippy::too_many_arguments)]
 fn cull_split_opt(
     view_xyz: Vec3,
     cull_proxy: [f32; 2],
@@ -3419,6 +3521,8 @@ fn cull_split_opt(
     gpu_radius_floor_px: f32,
     importance_cull: f32,
     frustum: (f32, f32),
+    depth_min: f32,
+    depth_inv_range: f32,
     idx: u32,
 ) -> Option<(u32, u32)> {
     let Vec3 {
@@ -3445,9 +3549,13 @@ fn cull_split_opt(
             return None;
         }
     }
-    Some((!view_z.to_bits(), idx))
+    Some((
+        normalized_depth_key(view_z, depth_min, depth_inv_range),
+        idx,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cull_pack_opt(
     view_xyz: Vec3,
     cull_proxy: [f32; 2],
@@ -3455,6 +3563,8 @@ fn cull_pack_opt(
     gpu_radius_floor_px: f32,
     importance_cull: f32,
     frustum: (f32, f32),
+    depth_min: f32,
+    depth_inv_range: f32,
     idx: u32,
 ) -> Option<u64> {
     let Vec3 {
@@ -3481,30 +3591,8 @@ fn cull_pack_opt(
             return None;
         }
     }
-    Some(pack_depth_idx(view_z, idx))
-}
-
-/// Pack (depth: f32, idx: u32) into a u64 whose natural ordering matches
-/// ascending depth (back-to-front for our view-space z where forward is −z).
-///
-/// The f32→u32 sign-bit trick maps the IEEE 754 binary32 ordering onto the
-/// natural u32 ordering: negative floats become small u32s, the most positive
-/// float becomes u32::MAX. NaNs land at the high end and would mis-sort, but
-/// no NaN reaches this path — depth is a projected world coordinate.
-const fn pack_depth_idx(depth: f32, idx: u32) -> u64 {
-    let bits = depth.to_bits();
-    let key = depth_bits_to_sortable_u32(bits);
-    ((key as u64) << 32) | (idx as u64)
-}
-
-/// Same f32→u32 ordering trick as `pack_depth_idx`, exposed so the GPU radix
-/// sort path can build separate `keys: &[u32]` and `values: &[u32]` arrays.
-const fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
-    if bits & 0x8000_0000 != 0 {
-        !bits
-    } else {
-        bits ^ 0x8000_0000
-    }
+    let key = normalized_depth_key(view_z, depth_min, depth_inv_range);
+    Some(((key as u64) << 32) | (idx as u64))
 }
 
 /// Number of `u32` words a single splat's SH-3 rest occupies once packed as

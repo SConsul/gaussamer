@@ -1489,6 +1489,7 @@ fn redraw(state: &mut State) {
         let proj00 = cull_camera.proj.x_axis.x;
         let proj11 = cull_camera.proj.y_axis.y;
         let focal_x = w as f32 * 0.5 * proj00;
+        let (depth_min, depth_inv_range) = state.resources.depth_key_range(cull_camera.view);
         let rx = gaussamer_render::start_async_cull(
             state.resources.positions_arc(),
             state.resources.cull_proxy_arc(),
@@ -1496,6 +1497,8 @@ fn redraw(state: &mut State) {
             focal_x,
             importance,
             (proj00, proj11),
+            depth_min,
+            depth_inv_range,
         );
         state.pending_cull = Some(rx);
         state.last_cull_view = Some(camera.view);
