@@ -93,6 +93,11 @@ fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
     return bits ^ 0x80000000u;
 }
 
+// Keep in sync with `DEPTH_KEY_SHIFT` in lib.rs. The radix sort orders only the
+// top `32 - DEPTH_KEY_SHIFT` bits of the depth key, so the key write drops the
+// low bits to match the reduced pass count.
+const DEPTH_KEY_SHIFT: u32 = 8u;
+
 const GPU_IMPORTANCE_CULL: f32 = 1.85;
 const GPU_RADIUS_FLOOR_PX: f32 = 1.643167; // 3 * sqrt(0.3)
 const OFF_AXIS_SAFETY: f32 = 1.75;
@@ -159,7 +164,7 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let slot = atomicAdd(&indirect_args.instance_count, 1u);
-    keys[slot] = depth_bits_to_sortable_u32(bitcast<u32>(z));
+    keys[slot] = depth_bits_to_sortable_u32(bitcast<u32>(z)) >> DEPTH_KEY_SHIFT;
     values[slot] = idx;
 }
 
