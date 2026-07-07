@@ -227,7 +227,12 @@ pub struct SplatsResources {
     prepass_params_buf: wgpu::Buffer,
     #[cfg(target_arch = "wasm32")]
     prepass_render_bgs: [wgpu::BindGroup; 2],
-    sort_buf: wgpu::Buffer,
+    /// Draw-time source of sorted splat indices for the VS. `None` on the
+    /// GPU-cull path, where the draw binds `gpu_sort_stuff.values_a` directly
+    /// (the radix sort leaves its output there) — saving a count×4-byte
+    /// allocation and a per-frame copy. `Some` on every path that uploads
+    /// CPU-computed indices (CPU sort, precomputed cull, wasm prepass).
+    sort_buf: Option<wgpu::Buffer>,
     ubo: wgpu::Buffer,
 }
 
@@ -689,6 +694,13 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&packed),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        #[cfg(not(target_arch = "wasm32"))]
+        let splats_sort_binding: &wgpu::Buffer = match resources.sort_buf.as_ref() {
+            Some(b) => b,
+            None => &resources.gpu_sort_stuff.as_ref().unwrap().values_a,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let splats_sort_binding: &wgpu::Buffer = resources.sort_buf.as_ref().unwrap();
         resources.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("splats.bind_group"),
             layout: &self.splats_layout,
@@ -703,7 +715,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: resources.sort_buf.as_entire_binding(),
+                    resource: splats_sort_binding.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -719,7 +731,7 @@ impl Renderer {
                 &self.prepass_render_layout,
                 &resources.ubo,
                 &resources.gbuf,
-                &resources.sort_buf,
+                resources.sort_buf.as_ref().unwrap(),
                 &resources.sh_rest_buf,
                 &resources.prepass_bufs,
                 &resources.prepass_params_buf,
@@ -753,39 +765,11 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&sh_rest_packed),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-        let sort_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("splats.sort"),
-            size: (count as u64) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let ubo = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splats.ubo"),
             size: std::mem::size_of::<SplatsCameraUbo>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("splats.bind_group"),
-            layout: &self.splats_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: gbuf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: sort_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: sh_rest_buf.as_entire_binding(),
-                },
-            ],
         });
         #[cfg(not(target_arch = "wasm32"))]
         let gpu_sort_stuff = self
@@ -811,6 +795,52 @@ impl Renderer {
             )),
             _ => None,
         };
+
+        // On the GPU-cull path the sort leaves the sorted splat indices in
+        // `gpu_sort_stuff.values_a`, which the draw binds directly — so
+        // `sort_buf` is never allocated (~23 MB on garden). Every other path
+        // uploads CPU-computed indices into `sort_buf`.
+        #[cfg(not(target_arch = "wasm32"))]
+        let draw_from_values_a = gpu_cull_stuff.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let draw_from_values_a = false;
+        let sort_buf = (!draw_from_values_a).then(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("splats.sort"),
+                size: (count as u64) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let splats_sort_binding: &wgpu::Buffer = match sort_buf.as_ref() {
+            Some(b) => b,
+            None => &gpu_sort_stuff.as_ref().unwrap().values_a,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let splats_sort_binding: &wgpu::Buffer = sort_buf.as_ref().unwrap();
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("splats.bind_group"),
+            layout: &self.splats_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: splats_sort_binding.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: sh_rest_buf.as_entire_binding(),
+                },
+            ],
+        });
 
         #[cfg(not(target_arch = "wasm32"))]
         let tile_raster_stuff = match (
@@ -882,7 +912,7 @@ impl Renderer {
             &self.prepass_render_layout,
             &ubo,
             &gbuf,
-            &sort_buf,
+            sort_buf.as_ref().unwrap(),
             &sh_rest_buf,
             &prepass_bufs,
             &prepass_params_buf,
@@ -1044,7 +1074,7 @@ impl Renderer {
             sh_degree: first.sh_degree.get(),
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
-            sort_buf,
+            sort_buf: Some(sort_buf),
             ubo,
         }
     }
@@ -1283,14 +1313,16 @@ impl Renderer {
         } else if let Some(cull) = precomputed_cull {
             if sort_dirty {
                 self.queue.write_buffer(
-                    &resources.sort_buf,
+                    resources.sort_buf.as_ref().unwrap(),
                     0,
                     bytemuck::cast_slice(&cull.sort_idx),
                 );
             }
-        } else {
+        } else if let Some(sort_buf) = resources.sort_buf.as_ref() {
+            // GPU-cull path has no `sort_buf` (draws from `values_a`) and
+            // leaves `sort_idx` empty, so this only fires on the CPU path.
             self.queue
-                .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&sort_idx));
+                .write_buffer(sort_buf, 0, bytemuck::cast_slice(&sort_idx));
         }
 
         let mut encoder = self
@@ -1372,18 +1404,10 @@ impl Renderer {
             // written by finalize. Sentinels in unused slots beyond visible
             // would otherwise inflate the sort by ~30× on garden.
             sorter.record_sort_indirect(&mut encoder, sort_stuff, &stuff.sort_dispatch_args_buf, 0);
-            // CPU doesn't know `visible`, but `instance_count` (read by
-            // draw_indirect) bounds what the VS iterates. We copy the full
-            // per-scene `count * 4` bytes because that's the size of
-            // `sort_buf`; the slots beyond instance_count hold garbage but
-            // are never read.
-            encoder.copy_buffer_to_buffer(
-                &sort_stuff.values_a,
-                0,
-                &resources.sort_buf,
-                0,
-                (resources.count as u64) * 4,
-            );
+            // No copy: the draw binds `sort_stuff.values_a` (where the sort
+            // leaves its output) at binding 2 directly. `instance_count`
+            // (read by draw_indirect) bounds what the VS iterates; slots
+            // beyond it hold garbage but are never read.
         } else if let (Some(sorter), Some(sort_stuff)) =
             (self.gpu_sorter.as_ref(), resources.gpu_sort_stuff.as_ref())
             && visible > 0
@@ -1395,7 +1419,7 @@ impl Renderer {
             encoder.copy_buffer_to_buffer(
                 &sort_stuff.values_a,
                 0,
-                &resources.sort_buf,
+                resources.sort_buf.as_ref().unwrap(),
                 0,
                 (visible as u64) * 4,
             );
@@ -1409,7 +1433,7 @@ impl Renderer {
             encoder.copy_buffer_to_buffer(
                 &sort_stuff.sorter_p_a,
                 0,
-                &resources.sort_buf,
+                resources.sort_buf.as_ref().unwrap(),
                 0,
                 (visible as u64) * 4,
             );
@@ -1708,8 +1732,18 @@ impl Renderer {
         ));
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
+        // The GPU-cull path has no `sort_buf`; this diagnostic frame does its
+        // own CPU cull + sort, so upload into (and bind) `values_a` instead —
+        // no sort runs here to overwrite it.
+        #[cfg(not(target_arch = "wasm32"))]
+        let profile_sort_target: &wgpu::Buffer = match resources.sort_buf.as_ref() {
+            Some(b) => b,
+            None => &resources.gpu_sort_stuff.as_ref().unwrap().values_a,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let profile_sort_target: &wgpu::Buffer = resources.sort_buf.as_ref().unwrap();
         self.queue
-            .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&sort_idx));
+            .write_buffer(profile_sort_target, 0, bytemuck::cast_slice(&sort_idx));
 
         let counters_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("profile.counters"),
@@ -1744,7 +1778,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: resources.sort_buf.as_entire_binding(),
+                    resource: profile_sort_target.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
