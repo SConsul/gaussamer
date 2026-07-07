@@ -246,23 +246,36 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
     let mid = 0.5 * (a + c);
     let disc = sqrt(max(mid * mid - det, 0.0));
-    // Opacity-adaptive quad radius. The Gaussian falls off as
-    //   alpha(d) = opacity * exp(-d² / (2 σ²))
-    // and the FS already discards alpha < 1/255. So the smallest enclosing
-    // quad that's still pixel-perfect is `d = σ · sqrt(2 · ln(255 · opacity))`,
-    // i.e., k σ where k depends on opacity. For opacity = 1, k ≈ 3.33 (slightly
-    // wider than the old 3σ); for opacity ≤ 1/255, k = 0 (already culled).
-    // High-opacity splats render *more accurately*; low-opacity splats spawn
-    // proportionally fewer fragments — a big win on dense foliage scenes like
-    // garden where most splats are low-opacity.
-    // Cap at 3 σ. Below opacity ≈ 0.357 the alpha cutoff falls inside 3 σ
-    // and we can shrink; above it, the cutoff is *outside* 3 σ but the
-    // missed edge pixels have alpha < exp(-4.5) ≈ 0.011 which the old
-    // shader already truncated. Keeping the cap matches that behavior on
-    // high-opacity splats (no more fragments) while still shrinking quads
-    // for low-opacity splats (the garden win).
+    let lambda1 = mid + disc;
+    let lambda2 = max(mid - disc, 0.0);
+    // Opacity-adaptive oriented quad. An axis-aligned square sized by the major
+    // axis wastes fragment area ∝ sqrt(λ1/λ2) on elongated splats — most of the
+    // quad sits outside the ellipse and gets discarded. Sizing a rectangle to
+    // the cov2d eigenvectors (r1 along the major axis, r2 along the minor)
+    // tightly bounds the ellipse. The FS evaluates the true conic in pixel
+    // space, so quad shape only affects coverage, not shading.
+    //
+    // The Gaussian falls off as alpha(d) = opacity * exp(-d² / (2 σ²)) and the
+    // FS discards alpha < 1/255, so the tightest pixel-perfect half-extent is
+    // k σ with k = sqrt(2 · ln(255 · opacity)). Cap at 3 σ: above opacity ≈
+    // 0.357 the cutoff sits outside 3 σ but the missed edge pixels have
+    // alpha < exp(-4.5) ≈ 0.011 which the old shader already truncated; below
+    // it we shrink low-opacity quads (the garden foliage win).
     let k = min(3.0, sqrt(max(2.0 * log(255.0 * opacity), 0.0)));
-    let radius_px = k * sqrt(max(mid + disc, 0.0));
+    let r1 = k * sqrt(lambda1);
+    let r2 = k * sqrt(lambda2);
+    // Major-axis eigenvector of [[a,b],[b,c]]. `vec2(b, λ1 − a)` is degenerate
+    // when b ≈ 0 (already axis-aligned); fall back to the axis of the larger
+    // diagonal entry. e2 is perpendicular.
+    var e1 = vec2<f32>(b, lambda1 - a);
+    if dot(e1, e1) < 1e-12 {
+        e1 = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), a >= c);
+    }
+    e1 = normalize(e1);
+    let e2 = vec2<f32>(-e1.y, e1.x);
+    // Major-axis radius drives the importance cull and SH LOD tiers — unchanged
+    // from the square quad so PSNR / LOD behavior stays comparable.
+    let radius_px = r1;
 
     // Importance cull: small splats with low opacity contribute < 1/255 even
     // at peak intensity, so they're invisible. radius * opacity < threshold
@@ -275,12 +288,14 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     if radius_px * opacity < importance_threshold {
         return degenerate();
     }
-    let radius_ndc = vec2<f32>(
-        radius_px * 2.0 / camera.viewport.x,
-        radius_px * 2.0 / camera.viewport.y,
+    // Tight axis-aligned extent of the rotated rect for the frustum reject.
+    let ext_px = vec2<f32>(
+        sqrt(pow(r1 * e1.x, 2.0) + pow(r2 * e2.x, 2.0)),
+        sqrt(pow(r1 * e1.y, 2.0) + pow(r2 * e2.y, 2.0)),
     );
-    if ndc_xy.x + radius_ndc.x < -1.0 || ndc_xy.x - radius_ndc.x > 1.0
-        || ndc_xy.y + radius_ndc.y < -1.0 || ndc_xy.y - radius_ndc.y > 1.0 {
+    let ext_ndc = ext_px * 2.0 / camera.viewport;
+    if ndc_xy.x + ext_ndc.x < -1.0 || ndc_xy.x - ext_ndc.x > 1.0
+        || ndc_xy.y + ext_ndc.y < -1.0 || ndc_xy.y - ext_ndc.y > 1.0 {
         return degenerate();
     }
 
@@ -304,14 +319,16 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     }
 
     let qv = QUAD_VERTS[vid];
+    let off_px = qv.x * r1 * e1 + qv.y * r2 * e2;
+    let off_ndc = off_px * 2.0 / camera.viewport;
     var out: VsOut;
     out.clip_pos = vec4<f32>(
-        clip_center.x + qv.x * radius_ndc.x * clip_center.w,
-        clip_center.y + qv.y * radius_ndc.y * clip_center.w,
+        clip_center.x + off_ndc.x * clip_center.w,
+        clip_center.y + off_ndc.y * clip_center.w,
         clip_center.z,
         clip_center.w,
     );
-    out.screen_offset = qv * radius_px;
+    out.screen_offset = off_px;
     out.conic = conic;
     out.color = eval_sh(view_dir, g_sh_dc(g), sh_base, sh_degree_lod);
     out.opacity = opacity;
