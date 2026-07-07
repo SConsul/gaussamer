@@ -137,6 +137,21 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     let proxy = cull_proxy[idx];
     let world_radius_max = proxy.x;
     let opacity = proxy.y;
+
+    // Lateral frustum reject, mirroring `cull_split_opt` in lib.rs. Without it
+    // splats in front of the near plane but outside the left/right/top/bottom
+    // planes are kept, sorted, and rastered — a 30x visible-set blowup on tall
+    // scenes whose framing puts most splats off-axis (e.g. sutro_tower).
+    let neg_vz = -z;
+    let proj00 = camera.focal.x * 2.0 / camera.viewport.x;
+    let proj11 = camera.focal.y * 2.0 / camera.viewport.y;
+    if (view_pos.x - world_radius_max) * proj00 > neg_vz
+        || (view_pos.x + world_radius_max) * proj00 < -neg_vz
+        || (view_pos.y - world_radius_max) * proj11 > neg_vz
+        || (view_pos.y + world_radius_max) * proj11 < -neg_vz {
+        return;
+    }
+
     let proxy_screen_radius = world_radius_max * camera.focal.x * (1.0 / -z) * OFF_AXIS_SAFETY;
     let upper_importance = max(proxy_screen_radius, GPU_RADIUS_FLOOR_PX) * opacity;
     if upper_importance < GPU_IMPORTANCE_CULL {
