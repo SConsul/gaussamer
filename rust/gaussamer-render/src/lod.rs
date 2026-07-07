@@ -1,5 +1,6 @@
-// Single-tier LOD for the gaussian-splat renderer. Activated by
-// `GSPLAT_LOD=1` (composes on top of `GSPLAT_GPU_SORT=1 GSPLAT_GPU_CULL=1`).
+// Single-tier LOD for the gaussian-splat renderer. Opt-in via the `lod`
+// feature; composes on top of the GPU sort + cull path (on by default, unless
+// `GSPLAT_GPU_SORT=0` / `GSPLAT_GPU_CULL=0`).
 //
 // Algorithm:
 // 1. At scene load, partition splats into clusters of K (default 32) using a
