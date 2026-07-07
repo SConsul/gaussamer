@@ -11,6 +11,8 @@ pub use crate::camera::{Bbox, Camera};
 
 mod camera;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_timing;
+#[cfg(not(target_arch = "wasm32"))]
 mod lod;
 // Two GPU radix sort backends:
 // - native (Metal/Vulkan/D3D12): `gaussamer_gpu_sort`, written in-tree. Stays out
@@ -58,6 +60,10 @@ pub struct Renderer {
     /// render time.
     #[cfg(not(target_arch = "wasm32"))]
     lod: Option<LodPipelines>,
+    /// GPU pass-timestamp telemetry. `Some` iff `GSPLAT_TS=1` and the adapter
+    /// supports `TIMESTAMP_QUERY`. Only the GPU-cull path is instrumented.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_timing: Option<gpu_timing::GpuTiming>,
     output_format: wgpu::TextureFormat,
     #[cfg(target_arch = "wasm32")]
     blit_layout: wgpu::BindGroupLayout,
@@ -409,6 +415,16 @@ impl Renderer {
         &self.queue
     }
 
+    /// Latest GPU pass timings, or `None` when telemetry is off (`GSPLAT_TS`
+    /// unset), unsupported, or no measured frame has been read back yet.
+    /// Native-only; the GPU-cull path is the only instrumented path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn gpu_pass_times(&self) -> Option<gpu_timing::GpuPassTimes> {
+        self.gpu_timing
+            .as_ref()
+            .and_then(gpu_timing::GpuTiming::latest)
+    }
+
     pub fn from_device(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -609,6 +625,22 @@ impl Renderer {
         let lod = (gpu_cull.is_some() && cfg!(feature = "lod"))
             .then(|| build_lod_pipelines(&device, output_format_for_pipeline));
 
+        // GPU pass-timestamp telemetry (opt-in via `GSPLAT_TS=1`). Requires the
+        // device to have been created with `TIMESTAMP_QUERY` — the request is
+        // gated on the same env var, so a missing feature here means the
+        // adapter lacks it. Warn once and continue without.
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu_timing = gpu_timing::requested().then(|| {
+            if device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                Some(gpu_timing::GpuTiming::new(&device, &queue))
+            } else {
+                log::warn!("GSPLAT_TS=1 but adapter lacks TIMESTAMP_QUERY; timing disabled");
+                None
+            }
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu_timing = gpu_timing.flatten();
+
         #[cfg(target_arch = "wasm32")]
         let (blit_layout, blit_pipeline, blit_sampler) =
             build_blit_pipeline(&device, output_format_for_pipeline);
@@ -632,6 +664,8 @@ impl Renderer {
             tile_raster,
             #[cfg(not(target_arch = "wasm32"))]
             lod,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_timing,
             output_format,
             #[cfg(target_arch = "wasm32")]
             blit_layout,
@@ -1351,6 +1385,19 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // GPU pass-timestamp telemetry: only the plain GPU-cull path writes all
+        // six slots (cull pass + sort + splats render pass). LOD / tile-raster
+        // take different pass structures, so they're left uninstrumented.
+        // `before_encode` advances the one-frame-late readback and reports
+        // whether this frame's passes should carry timestamp writes.
+        #[cfg(not(target_arch = "wasm32"))]
+        let ts = if use_gpu_cull && !use_lod && !use_tile_raster {
+            self.gpu_timing.as_ref()
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let measure = ts.is_some_and(gpu_timing::GpuTiming::before_encode);
         #[cfg(not(target_arch = "wasm32"))]
         if use_lod {
             // LOD cull: one workgroup per cluster, K threads each. Emits
@@ -1392,6 +1439,7 @@ impl Renderer {
                 sort_stuff,
                 &lod_stuff.sort_dispatch_args_buf,
                 0,
+                None,
             );
             // No copy to resources.sort_buf: the LOD splats pipeline binds
             // sort_stuff.values_a at binding 2 directly. Saves a per-frame
@@ -1413,7 +1461,11 @@ impl Renderer {
             {
                 let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gpu_cull"),
-                    timestamp_writes: None,
+                    timestamp_writes: measure.then(|| wgpu::ComputePassTimestampWrites {
+                        query_set: ts.unwrap().query_set(),
+                        beginning_of_pass_write_index: Some(gpu_timing::CULL_BEGIN),
+                        end_of_pass_write_index: Some(gpu_timing::CULL_END),
+                    }),
                 });
                 cp.set_bind_group(0, &stuff.bind_group, &[]);
                 cp.set_pipeline(&cull.init_pipeline);
@@ -1426,7 +1478,18 @@ impl Renderer {
             // Indirect sort: histogram + scatter dispatch_x = num_blocks
             // written by finalize. Sentinels in unused slots beyond visible
             // would otherwise inflate the sort by ~30× on garden.
-            sorter.record_sort_indirect(&mut encoder, sort_stuff, &stuff.sort_dispatch_args_buf, 0);
+            let sort_ts = measure.then(|| gaussamer_gpu_sort::SortTimestamps {
+                query_set: ts.unwrap().query_set(),
+                begin_index: gpu_timing::SORT_BEGIN,
+                end_index: gpu_timing::SORT_END,
+            });
+            sorter.record_sort_indirect(
+                &mut encoder,
+                sort_stuff,
+                &stuff.sort_dispatch_args_buf,
+                0,
+                sort_ts,
+            );
             // No copy: the draw binds `sort_stuff.values_a` (where the sort
             // leaves its output) at binding 2 directly. `instance_count`
             // (read by draw_indirect) bounds what the VS iterates; slots
@@ -1527,6 +1590,7 @@ impl Renderer {
                 &stuff.tile_sort_stuff,
                 &stuff.sort_dispatch_args_buf,
                 0,
+                None,
             );
             {
                 let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1576,7 +1640,11 @@ impl Renderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: measure.then(|| wgpu::RenderPassTimestampWrites {
+                    query_set: ts.unwrap().query_set(),
+                    beginning_of_pass_write_index: Some(gpu_timing::RENDER_BEGIN),
+                    end_of_pass_write_index: Some(gpu_timing::RENDER_END),
+                }),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1596,6 +1664,12 @@ impl Renderer {
                     pass.draw(0..6, 0..visible as u32);
                 }
             }
+        }
+        // Resolve the query set once all six timestamps have been written. The
+        // caller submits `encoder`; the result is read back next measured frame.
+        #[cfg(not(target_arch = "wasm32"))]
+        if measure {
+            ts.unwrap().record_resolve(&mut encoder);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -2062,6 +2136,15 @@ impl Renderer {
     }
 }
 
+/// `true` when GPU pass-timestamp telemetry is requested (`GSPLAT_TS=1`).
+///
+/// External device-creation paths (e.g. the viewer) call this to decide
+/// whether to request `TIMESTAMP_QUERY` on the device.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn gpu_timestamps_requested() -> bool {
+    gpu_timing::requested()
+}
+
 pub fn create_default_device(
     compatible_surface: Option<&wgpu::Surface<'_>>,
 ) -> (wgpu::Device, wgpu::Queue) {
@@ -2078,6 +2161,15 @@ pub fn create_default_device(
         force_fallback_adapter: false,
     }))
     .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    let want = {
+        let mut want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
+        if gpu_timing::requested() {
+            want |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        want
+    };
+    #[cfg(target_arch = "wasm32")]
     let want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
     let features = adapter.features() & want;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

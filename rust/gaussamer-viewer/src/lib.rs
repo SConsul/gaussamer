@@ -701,7 +701,17 @@ async fn build_state(
     // bench-via-viewer-runtimes also get profile output. WebGPU base spec
     // doesn't include VERTEX_WRITABLE_STORAGE, so the request only succeeds
     // on native / Chrome with experimental features.
-    let req_features = adapter.features() & wgpu::Features::VERTEX_WRITABLE_STORAGE;
+    #[cfg(not(target_arch = "wasm32"))]
+    let want_features = {
+        let mut want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
+        if gaussamer_render::gpu_timestamps_requested() {
+            want |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        want
+    };
+    #[cfg(target_arch = "wasm32")]
+    let want_features = wgpu::Features::VERTEX_WRITABLE_STORAGE;
+    let req_features = adapter.features() & want_features;
     boot_log("requesting device");
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -1798,11 +1808,37 @@ fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
             });
         });
         vor::viz::show(ui, &mut state.flame, &state.frame_history, METRICS);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t) = state.renderer.gpu_pass_times() {
+            ui.separator();
+            gpu_timing_block(ui, t);
+        }
         ui.separator();
         load_timings_block(ui, &state.io_timings);
         ui.separator();
         scene_block(ui, state);
     });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu_timing_block(ui: &mut egui::Ui, times: gaussamer_render::gpu_timing::GpuPassTimes) {
+    let gaussamer_render::gpu_timing::GpuPassTimes {
+        cull_ms,
+        sort_ms,
+        render_ms,
+        span_ms,
+    } = times;
+    ui.label(egui::RichText::new("GPU passes (ts)").strong());
+    let row = |ui: &mut egui::Ui, k: &str, v: f32| {
+        ui.horizontal(|ui| {
+            ui.label(format!("{k:<24}"));
+            ui.label(egui::RichText::new(format!("{v:.3} ms")).monospace());
+        });
+    };
+    row(ui, "cull_ms", cull_ms);
+    row(ui, "sort_ms", sort_ms);
+    row(ui, "render_ms", render_ms);
+    row(ui, "span_ms", span_ms);
 }
 
 fn load_timings_block(ui: &mut egui::Ui, io: &IoTimings) {

@@ -21,6 +21,15 @@ use wgpu::util::DeviceExt;
 /// Synced with `BLOCK_KEYS` in the WGSL.
 pub const BLOCK_KEYS: u32 = 2048;
 
+/// GPU-timestamp span across a whole [`GpuRadixSort::record_sort_indirect`]
+/// call: `begin_index` is written at the start of the first pass, `end_index`
+/// at the end of the last pass. The query set is owned by the caller.
+pub struct SortTimestamps<'a> {
+    pub query_set: &'a wgpu::QuerySet,
+    pub begin_index: u32,
+    pub end_index: u32,
+}
+
 const BIN_COUNT: u32 = 256;
 const NUM_PASSES: u32 = 4;
 
@@ -371,17 +380,26 @@ impl GpuRadixSort {
         buffers: &SortBuffers,
         dispatch_buf: &wgpu::Buffer,
         dispatch_offset: u64,
+        timestamps: Option<SortTimestamps<'_>>,
     ) {
-        for pass in 0..buffers.num_passes as usize {
+        let num_passes = buffers.num_passes as usize;
+        for pass in 0..num_passes {
             let bg = if pass % 2 == 0 {
                 &buffers.bind_group_a2b
             } else {
                 &buffers.bind_group_b2a
             };
 
+            let timestamp_writes = timestamps
+                .as_ref()
+                .map(|ts| wgpu::ComputePassTimestampWrites {
+                    query_set: ts.query_set,
+                    beginning_of_pass_write_index: (pass == 0).then_some(ts.begin_index),
+                    end_of_pass_write_index: (pass == num_passes - 1).then_some(ts.end_index),
+                });
             let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("gaussamer-gpu-sort pass (indirect)"),
-                timestamp_writes: None,
+                timestamp_writes,
             });
             cp.set_bind_group(0, bg, &[]);
 
