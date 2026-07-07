@@ -475,36 +475,32 @@ async fn launch_streaming(
     Ok(())
 }
 
-/// Read network chunks into `buf` until it holds at least `target` bytes.
-/// Returns `false` if the stream ended first.
-async fn read_until(
+/// Read one network chunk into `scratch`. `Ok(None)` means the stream ended.
+async fn read_chunk<'a>(
     reader: &ReadableStreamDefaultReader,
-    buf: &mut Vec<u8>,
-    scratch: &mut Vec<u8>,
-    target: usize,
-) -> Result<bool, JsValue> {
-    while buf.len() < target {
-        let result = JsFuture::from(reader.read()).await?;
-        let obj = js_sys::Object::from(result);
-        let done = js_sys::Reflect::get(&obj, &"done".into())?
-            .as_bool()
-            .unwrap_or(false);
-        if done {
-            return Ok(false);
-        }
-        let value = js_sys::Reflect::get(&obj, &"value".into())?;
-        let chunk = copy_uint8_array_into(&value, scratch);
-        buf.extend_from_slice(chunk);
+    scratch: &'a mut Vec<u8>,
+) -> Result<Option<&'a [u8]>, JsValue> {
+    let result = JsFuture::from(reader.read()).await?;
+    let obj = js_sys::Object::from(result);
+    let done = js_sys::Reflect::get(&obj, &"done".into())?
+        .as_bool()
+        .unwrap_or(false);
+    if done {
+        return Ok(None);
     }
-    Ok(true)
+    let value = js_sys::Reflect::get(&obj, &"value".into())?;
+    Ok(Some(copy_uint8_array_into(&value, scratch)))
 }
 
 /// Stream an importance-ordered progressive `NGPR` (`.pspz`) scene:
 /// render the first tier (~6 % of splats — a complete coarse scene) on
-/// glass, then push each later tier's cumulative scene through the
-/// [`SceneUpdate`] queue so the viewer densifies tier by tier. The
-/// progressive-JPEG analog: coarse whole scene fast, sharpening as bytes
-/// arrive.
+/// glass, then push each later tier's delta through the [`SceneUpdate`]
+/// queue so the viewer densifies tier by tier. The progressive-JPEG
+/// analog: coarse whole scene fast, sharpening as bytes arrive.
+/// [`pspz::StreamingDecoder`] overlaps each tier's ZSTD decompression
+/// with its network arrival, so a tier is renderable roughly one
+/// decompress-time sooner than the old buffer-whole-tier-then-decode
+/// pattern.
 async fn launch_progressive(
     resp: Response,
     transform: glam::Mat4,
@@ -517,42 +513,41 @@ async fn launch_progressive(
         .body()
         .ok_or_else(|| JsValue::from_str("response has no body"))?;
     let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into()?;
-    let mut buf: Vec<u8> = Vec::new();
     let mut scratch: Vec<u8> = Vec::with_capacity(1 << 16);
+    let mut decoder = pspz::StreamingDecoder::new();
+    let mut bytes_received: u64 = 0;
 
-    // NGPR header is 16 B; byte 13 is num_tiers, then num_tiers × 12 B TOC.
-    read_until(&reader, &mut buf, &mut scratch, 16).await?;
-    let toc_end = 16 + buf[13] as usize * 12;
-    read_until(&reader, &mut buf, &mut scratch, toc_end).await?;
-    let header = pspz::parse_header(&buf);
-    let sh_degree = header.sh_degree;
-    let num_points = header.num_points;
-    let flags = header.flags;
-    let tiers = header.tiers;
-
-    // Tier 0 — the coarse first frame (delta = just this tier's splats;
-    // the renderer pre-sizes buffers to `num_points` and later tiers
-    // append into the tail).
-    let t0 = tiers[0];
-    read_until(
-        &reader,
-        &mut buf,
-        &mut scratch,
-        t0.file_offset + t0.compressed_size,
-    )
-    .await?;
-    let mut acc0 = pspz::ProgAccum::with_capacity(t0.count, sh_degree);
-    pspz::decode_tier(
-        &buf[t0.file_offset..t0.file_offset + t0.compressed_size],
-        &t0,
-        sh_degree,
-        flags,
-        &mut acc0,
-    );
-    let mut g0 = acc0.into_gaussians(sh_degree);
-    if transform != glam::Mat4::IDENTITY {
-        gaussamer_io::apply_transform(&mut g0, &transform);
+    // Phase 1: drain until tier 0 decodes. A single chunk can carry the
+    // header AND several small tiers, so keep any tiers past 0 for the
+    // update queue below.
+    let mut num_points = 0usize;
+    let mut g0: Option<gaussamer_types::Gaussians> = None;
+    let mut early_tiers: Vec<gaussamer_types::Gaussians> = Vec::new();
+    while g0.is_none() {
+        let chunk = read_chunk(&reader, &mut scratch)
+            .await?
+            .ok_or_else(|| JsValue::from_str("stream ended before first tier"))?;
+        bytes_received += chunk.len() as u64;
+        for ev in decoder.extend(chunk) {
+            match ev {
+                pspz::StreamEvent::Header(h) => num_points = h.num_points,
+                pspz::StreamEvent::TierReady {
+                    index,
+                    mut gaussians,
+                } => {
+                    if transform != glam::Mat4::IDENTITY {
+                        gaussamer_io::apply_transform(&mut gaussians, &transform);
+                    }
+                    if index == 0 {
+                        g0 = Some(gaussians);
+                    } else {
+                        early_tiers.push(gaussians);
+                    }
+                }
+            }
+        }
     }
+    let g0 = g0.unwrap();
     let first_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
     log(&format!(
         "gaussamer-web: io.first_renderable_ms={first_ms:.1} progressive.tier0_splats={} of {num_points} pre_viewer_ms={:.1}",
@@ -566,24 +561,19 @@ async fn launch_progressive(
     // full splat count, so each tier appends into the tail (no rebuild).
     let pending = gaussamer_viewer::SceneUpdate::with_capacity(num_points);
     let pending_for_task = pending.clone();
+    for g in early_tiers {
+        pending.push(gaussamer_viewer::SceneOp::AppendTier(g));
+    }
 
-    // Phase 2: read + decode each remaining tier as an independent delta
-    // and push it for the viewer to append.
+    // Phase 2: keep feeding the decoder; each remaining tier arrives as
+    // an independent delta the viewer appends.
     wasm_bindgen_futures::spawn_local(async move {
-        let mut buf = buf;
+        let mut decoder = decoder;
         let mut scratch = scratch;
-        for i in 1..tiers.len() {
-            let t = tiers[i];
-            match read_until(
-                &reader,
-                &mut buf,
-                &mut scratch,
-                t.file_offset + t.compressed_size,
-            )
-            .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
+        while !decoder.is_done() {
+            let chunk = match read_chunk(&reader, &mut scratch).await {
+                Ok(Some(c)) => c,
+                Ok(None) => {
                     log("gaussamer-web: progressive stream ended early");
                     return;
                 }
@@ -591,28 +581,32 @@ async fn launch_progressive(
                     log(&format!("gaussamer-web: progressive read error: {e:?}"));
                     return;
                 }
+            };
+            bytes_received += chunk.len() as u64;
+            for ev in decoder.extend(chunk) {
+                match ev {
+                    pspz::StreamEvent::Header(_) => {
+                        unreachable!("header event after tier 0 decoded")
+                    }
+                    pspz::StreamEvent::TierReady {
+                        index,
+                        mut gaussians,
+                    } => {
+                        if transform != glam::Mat4::IDENTITY {
+                            gaussamer_io::apply_transform(&mut gaussians, &transform);
+                        }
+                        let tm = fetch_start.elapsed().as_secs_f64() * 1e3;
+                        log(&format!(
+                            "gaussamer-web: progressive.tier{index}_ms={tm:.1} tier_splats={}",
+                            gaussians.count()
+                        ));
+                        pending_for_task.push(gaussamer_viewer::SceneOp::AppendTier(gaussians));
+                    }
+                }
             }
-            let mut acc = pspz::ProgAccum::with_capacity(t.count, sh_degree);
-            pspz::decode_tier(
-                &buf[t.file_offset..t.file_offset + t.compressed_size],
-                &t,
-                sh_degree,
-                flags,
-                &mut acc,
-            );
-            let mut g = acc.into_gaussians(sh_degree);
-            if transform != glam::Mat4::IDENTITY {
-                gaussamer_io::apply_transform(&mut g, &transform);
-            }
-            let tm = fetch_start.elapsed().as_secs_f64() * 1e3;
-            log(&format!(
-                "gaussamer-web: progressive.tier{i}_ms={tm:.1} tier_splats={}",
-                g.count()
-            ));
-            pending_for_task.push(gaussamer_viewer::SceneOp::AppendTier(g));
         }
         let done_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
-        vor::record_io(fetch_start.elapsed().as_nanos() as u64, buf.len() as u64);
+        vor::record_io(fetch_start.elapsed().as_nanos() as u64, bytes_received);
         log(&format!("gaussamer-web: progressive.done_ms={done_ms:.1}"));
     });
 

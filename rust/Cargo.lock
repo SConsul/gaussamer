@@ -2399,7 +2399,9 @@ dependencies = [
  "glam",
  "memmap2",
  "rayon",
+ "ruzstd",
  "spz4",
+ "zstd",
 ]
 
 [[package]]
