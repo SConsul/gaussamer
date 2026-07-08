@@ -110,7 +110,7 @@ arbitrary byte chunks and emits per-tier events, decompressing incrementally on 
 
 PSNR, SSIM, and LPIPS measure encode→decode fidelity against the original PLY, rendered from a fixed camera. The codec is lossy (8-bit quantization per attribute, adaptive product quantization for the SH-rest coefficients); the resulting PSNR (31–40 dB), SSIM (> 0.986), and LPIPS (< 0.026) keep the quantization visually close at typical viewing distances.
 
-_Regenerated 2026-07-08 with pspz 9d10677 at the default 7-tier progressive ladder (cumulative fractions 0.01, 0.03, 0.0625, 0.125, 0.25, 0.5, 1.0); tier ordering auto-selected per scene sidecar (spatial for sutro_tower, importance otherwise)._
+_Regenerated 2026-07-08 with pspz 9d10677 at the default 7-tier progressive ladder (cumulative fractions 0.01, 0.03, 0.0625, 0.125, 0.25, 0.5, 1.0); tier ordering auto-selected per scene sidecar (spatial for sutro_tower, importance otherwise). Not directly comparable to earlier published PSNR numbers: part of the drop is renderer-side, not codec loss — the depth sort now uses range-normalized 16-bit keys and oriented quads, which reshuffle equal-depth blend order between the source-order reference render and the reordered decode render (a byte-identical sutro encode scores 2.9 dB lower than under the old renderer)._
 
 ## Performance
 
