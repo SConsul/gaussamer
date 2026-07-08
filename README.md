@@ -97,18 +97,20 @@ arbitrary byte chunks and emits per-tier events, decompressing incrementally on 
 
 | Scene | Splats | PLY | PSPZ | Ratio | PSNR (dB) | SSIM | LPIPS |
 |-------|-------:|----:|-----:|------:|----------:|-----:|------:|
-| bicycle | 6.13M | 1,450 MB | 104.4 MB | 13.9× | 48.01 | 0.9995 | 0.0013 |
-| bonsai | 1.24M | 295 MB | 20.9 MB | 14.1× | 55.27 | 0.9998 | 0.0005 |
-| counter | 1.22M | 289 MB | 21.2 MB | 13.6× | 50.21 | 0.9995 | 0.0014 |
-| kitchen | 1.85M | 438 MB | 32.1 MB | 13.6× | 54.37 | 0.9998 | 0.0007 |
-| room | 1.59M | 377 MB | 24.0 MB | 15.7× | 47.40 | 0.9988 | 0.0036 |
-| stump | 4.96M | 1,174 MB | 86.1 MB | 13.6× | 45.05 | 0.9995 | 0.0009 |
-| train | 1.07M | 254 MB | 20.7 MB | 12.3× | 37.34 | 0.9961 | 0.0049 |
-| truck | 2.54M | 601 MB | 42.4 MB | 14.2× | 48.56 | 0.9996 | 0.0007 |
-| sutro_tower | 2.00M | 450 MB | 30.3 MB | 14.9× | 37.29 | 0.9922 | 0.0202 |
-| | | | **geomean** | **14.0×** | | | |
+| bicycle | 6.13M | 1,450 MB | 104.2 MB | 13.9× | 31.24 | 0.9866 | 0.0129 |
+| bonsai | 1.24M | 294 MB | 21.0 MB | 14.0× | 39.40 | 0.9963 | 0.0037 |
+| counter | 1.22M | 289 MB | 21.2 MB | 13.7× | 36.15 | 0.9922 | 0.0089 |
+| kitchen | 1.85M | 438 MB | 32.1 MB | 13.6× | 38.46 | 0.9965 | 0.0041 |
+| room | 1.59M | 377 MB | 24.0 MB | 15.7× | 34.77 | 0.9919 | 0.0104 |
+| stump | 4.96M | 1,174 MB | 86.0 MB | 13.6× | 40.00 | 0.9982 | 0.0027 |
+| train | 1.07M | 254 MB | 20.7 MB | 12.3× | 35.04 | 0.9947 | 0.0068 |
+| truck | 2.54M | 601 MB | 42.4 MB | 14.2× | 39.84 | 0.9981 | 0.0024 |
+| sutro_tower | 2.00M | 450 MB | 31.0 MB | 14.5× | 34.40 | 0.9881 | 0.0251 |
+| | | | **geomean** | **13.9×** | | | |
 
-PSNR, SSIM, and LPIPS measure encode→decode fidelity against the original PLY, rendered from a fixed camera. The codec is lossy (8-bit quantization per attribute); PSNR > 37 dB, SSIM > 0.99, and LPIPS < 0.01 indicate the quantization is visually transparent at typical viewing distances.
+PSNR, SSIM, and LPIPS measure encode→decode fidelity against the original PLY, rendered from a fixed camera. The codec is lossy (8-bit quantization per attribute, adaptive product quantization for the SH-rest coefficients); the resulting PSNR (31–40 dB), SSIM (> 0.986), and LPIPS (< 0.026) keep the quantization visually close at typical viewing distances.
+
+_Regenerated 2026-07-08 with pspz 9d10677 at the default 7-tier progressive ladder (cumulative fractions 0.01, 0.03, 0.0625, 0.125, 0.25, 0.5, 1.0); tier ordering auto-selected per scene sidecar (spatial for sutro_tower, importance otherwise)._
 
 ## Performance
 
