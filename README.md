@@ -8,9 +8,13 @@ Built on wgpu, so a single codebase covers Metal, Vulkan, DX12, and WebGPU with 
 
 - Loads PLY, .splat, SPZ v4, and PSPZ files
 - Renders with full SH-3 view-dependent color, alpha blending, and 4-tier SH LOD
-- CPU importance pre-cull + GPU cull via compute shader, indirect-dispatch radix sort
-- Interactive viewer with orbit/fly cameras, egui profiler overlay
-- Web viewer with wasm threads, streaming decode, progressive first-frame loading
+- GPU frustum + importance cull and 2-pass indirect radix depth sort by default on native
+  (CPU path via `GSPLAT_GPU_SORT=0`); splat quads are oriented rects sized per covariance
+  eigenvalue, so elongated splats don't overdraw
+- Interactive viewer with orbit/fly cameras, egui profiler overlay, and per-pass GPU
+  timestamp telemetry (`GSPLAT_TS=1`)
+- Web viewer with wasm threads, chunk-streaming decode (zstd decompression overlaps network
+  arrival), progressive first-frame loading
 - Python bindings for headless batch rendering (returns numpy RGBA arrays)
 
 ## Formats
@@ -82,6 +86,13 @@ Uncompressed: 20 B/splat at SH-0, 65 B/splat at SH-3. ZSTD-22 typically achieves
 
 A streaming reader renders a coarse whole-scene from tier 0 (~1% of splats) and densifies as later tiers arrive — the progressive-JPEG analog for splats. On a 2M-splat scene over a typical connection, first frame in under a second instead of waiting for the full download.
 
+**Decode/encode performance** (Apple M3, sutro_tower, 2.0M splats, SH-3): eager decode 66 ms
+(tiers decompress and decode in parallel straight into preallocated arrays; ~900 MB peak),
+streaming decode 113 ms at 713 MB peak, encode 34.5 s (tiers compress in parallel; the
+level-19+ zstd of the largest tier is the floor). The `pspz::StreamingDecoder` accepts
+arbitrary byte chunks and emits per-tier events, decompressing incrementally on both native
+(zstd) and wasm (ruzstd) — the web viewer drives it directly.
+
 **Compression results** (all scenes SH degree 3, Mip-NeRF 360 + Tanks & Temples benchmarks):
 
 | Scene | Splats | PLY | PSPZ | Ratio | PSNR (dB) | SSIM | LPIPS |
@@ -101,18 +112,22 @@ PSNR, SSIM, and LPIPS measure encode→decode fidelity against the original PLY,
 
 ## Performance
 
-Measured on Apple M3, wgpu 29 / Metal, 1280x720. Frame times are p50 over 60 timed frames after 10 warmup frames.
+Measured on Apple M3, wgpu 29 / Metal, 1280x720, default GPU cull+sort path. Frame times are
+p50 over 200 timed frames after 30 warmup frames, median of 3 runs.
 
-| Scene | Splats | SH | Frame p50 (ms) | Visible | CPU cull % |
-|-------|-------:|---:|---------------:|--------:|-----------:|
-| luigi.ply | 14k | 0 | 2.9 | 14,526 | 0% |
-| train_30k.ply | 1.07M | 3 | 2.4 | 29k | 97% |
-| garden.splat | 5.83M | 0 | 11.3 | 203k | 97% |
-| sutro_tower.spz | 2.00M | 3 | 7.6 | 95k | 95% |
+| Scene | Splats | SH | Frame p50 (ms) |
+|-------|-------:|---:|---------------:|
+| luigi.ply | 14k | 0 | 2.8 |
+| train_30k.ply | 1.07M | 3 | 2.8 |
+| garden.splat | 5.83M | 0 | 7.7 |
+| sutro_tower.ply | 2.00M | 3 | 4.1 |
 
-Geomean frame time: 4.9 ms across all four scenes.
+Geomean frame time: 4.2 ms across all four scenes. On the two smallest-frame scenes the
+bench's one-frame-in-flight measurement itself contributes ~1.6 ms — a pipelined viewer
+runs them faster still.
 
-Loading is fast: 1M+ splat scenes load in ~270 ms including GPU buffer upload.
+Loading is fast: a 2M-splat `.pspz` decodes in ~66 ms; 1M+ splat PLY scenes load in ~270 ms
+including GPU buffer upload.
 
 ## Install
 
@@ -158,7 +173,7 @@ Reports frame_ms percentiles, sort/encode/gpu breakdown, cull stats, SH LOD buck
 ```
 cd web && bash build.sh
 cargo run -p gaussamer-serve -r -- path/to/scene.ply
-# Open http://localhost:8080
+# Open http://localhost:8000
 ```
 
 ### Python
@@ -199,7 +214,7 @@ viewer.close()
 |-------|-------------|
 | gaussamer-types | Gaussian data types (SoA layout) |
 | spz4 | Niantic SPZ v4 codec (NGSP wire format) + streaming decoder |
-| pspz | Progressive SPZ codec (NGPR wire format, tiered) — layers on `spz4` |
+| pspz | Progressive SPZ codec (NGPR wire format, tiered) + chunk-streaming decoder — layers on `spz4` |
 | gaussamer-io | PLY + .splat readers, `.spz`/`.pspz` dispatch, transform sidecar |
 | gaussamer-render | wgpu renderer, camera, culling, SH LOD |
 | gaussamer-gpu-sort | Radix sort for wgpu (Metal-safe, no subgroup ops) |
