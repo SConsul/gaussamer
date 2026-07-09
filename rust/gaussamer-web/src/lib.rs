@@ -78,17 +78,31 @@ pub async fn start() -> Result<(), JsValue> {
     // + per-frame sort are all parallelized through it). Workers are spawned
     // as ES modules; they share the wasm linear memory via SharedArrayBuffer,
     // which requires the page be served cross-origin-isolated (COOP+COEP).
-    // `gaussamer-serve` already sets both headers.
-    let nav = win.navigator();
-    let pool_size = threads_from_query(&win)
-        .unwrap_or_else(|| target_pool_size(nav.hardware_concurrency() as u32));
-    let pool_start = Instant::now();
-    JsFuture::from(init_thread_pool(pool_size)).await?;
-    let pool_ms = pool_start.elapsed().as_secs_f64() * 1e3;
-    let rayon_threads = rayon::current_num_threads();
-    log(&format!(
-        "gaussamer-web: io.pool_size={pool_size} io.pool_init_ms={pool_ms:.1} io.rayon_num_threads={rayon_threads}"
-    ));
+    // `gaussamer-serve` already sets both headers; hosts that can't (GitHub
+    // Pages) rely on a service-worker shim that only controls the page from
+    // the SECOND load onward. On a non-isolated first visit, skip the pool
+    // and run rayon in its sequential fallback instead of dying in
+    // `initThreadPool` — decode is slower, rendering is unaffected (GPU
+    // cull+sort path is thread-independent).
+    let isolated =
+        js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crossOriginIsolated"))
+            .map(|v| v.as_bool() == Some(true))?;
+    if isolated {
+        let nav = win.navigator();
+        let pool_size = threads_from_query(&win)
+            .unwrap_or_else(|| target_pool_size(nav.hardware_concurrency() as u32));
+        let pool_start = Instant::now();
+        JsFuture::from(init_thread_pool(pool_size)).await?;
+        let pool_ms = pool_start.elapsed().as_secs_f64() * 1e3;
+        let rayon_threads = rayon::current_num_threads();
+        log(&format!(
+            "gaussamer-web: io.pool_size={pool_size} io.pool_init_ms={pool_ms:.1} io.rayon_num_threads={rayon_threads}"
+        ));
+    } else {
+        log(
+            "gaussamer-web: not crossOriginIsolated (COOP/COEP absent — first visit before the isolation service worker activates?); running single-threaded",
+        );
+    }
 
     let scene_url = scene_url_from_query(&win).unwrap_or_else(|| "scene.ply".to_string());
     let start = Instant::now();
