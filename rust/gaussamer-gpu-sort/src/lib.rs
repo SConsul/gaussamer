@@ -632,7 +632,7 @@ mod tests {
     // ---- 16-bit / 2-pass mode. Only the low 16 bits of each key are ordered,
     // so all test keys stay within [0, 0xFFFF] and the reference is a *stable*
     // sort by the 16-bit key. 2 passes keep the ping-pong even → output in A.
-    // This is the depth-sort configuration the renderer uses.
+    // Exercises the sub-32-bit `num_passes` parameterization.
 
     #[test]
     fn sort_reverse_small_16bit() {
@@ -715,6 +715,41 @@ mod tests {
         let mut paired: Vec<(u32, u32)> =
             keys.iter().copied().zip(values.iter().copied()).collect();
         paired.sort_by_key(|&(k, _)| k);
+        let (exp_keys, exp_values): (Vec<u32>, Vec<u32>) = paired.into_iter().unzip();
+
+        assert_eq!(out_keys, exp_keys);
+        assert_eq!(out_values, exp_values);
+    }
+
+    // ---- Packed depth+index / 4-pass mode: the renderer's depth-sort key is
+    // `(depth16 << 16) | (idx & 0xFFFF)`, sorted over all 4 passes. Heavy
+    // depth16 collisions (many splats clamp to the same end bucket) are broken
+    // by the index in the low bits, giving a *total* order over the 32-bit key.
+    // The point of the fix: the result must not depend on input order (the GPU
+    // cull path fills the input in a per-frame `atomicAdd` race), so feeding a
+    // scrambled input must still land in the unique total order.
+
+    #[test]
+    fn sort_packed_depth_index_4pass() {
+        let n: u32 = 50_000;
+        let mut rng_state: u32 = 0x5EED_1234_u32;
+        let mut next = || {
+            rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            rng_state
+        };
+        // Collapse depth into 4 buckets so most keys tie on depth16 — mirrors
+        // sutro's background splats piling into the clamp end bucket.
+        let keys: Vec<u32> = (0..n)
+            .map(|idx| ((next() % 4) << 16) | (idx & 0xFFFF))
+            .collect();
+        let values: Vec<u32> = (0..n).collect();
+        let (out_keys, out_values) = run_sort_passes(&keys, &values, 4);
+
+        // Total order over the full 32-bit key: input order is irrelevant, so
+        // an unstable reference sort must match exactly.
+        let mut paired: Vec<(u32, u32)> =
+            keys.iter().copied().zip(values.iter().copied()).collect();
+        paired.sort_unstable_by_key(|&(k, _)| k);
         let (exp_keys, exp_values): (Vec<u32>, Vec<u32>) = paired.into_iter().unzip();
 
         assert_eq!(out_keys, exp_keys);

@@ -81,11 +81,15 @@ struct Params {
 const SORT_BLOCK_KEYS: u32 = 2048u;
 
 // Matches `normalized_depth_key` in lib.rs: quantizes view-space z to a 16-bit
-// back-to-front sort key over the per-frame robust depth range. The 2-pass
-// radix sort orders these low 16 bits exactly.
-fn normalized_depth_key(view_z: f32) -> u32 {
+// back-to-front sort key over the per-frame robust depth range, packed into the
+// high 16 bits with the splat index in the low 16 bits. The index breaks
+// equal-depth ties deterministically — this pass writes slots in a per-frame
+// `atomicAdd` race, so without it the stable sort would reshuffle tied splats
+// every frame. The 4-pass radix sort orders the full 32-bit key.
+fn normalized_depth_key(view_z: f32, idx: u32) -> u32 {
     let t = clamp((view_z - camera.depth_key_min) * camera.depth_key_inv_range, 0.0, 1.0);
-    return u32(t * 65535.0);
+    let depth16 = u32(t * 65535.0);
+    return (depth16 << 16u) | (idx & 0xFFFFu);
 }
 
 const GPU_IMPORTANCE_CULL: f32 = 1.85;
@@ -154,7 +158,7 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let slot = atomicAdd(&indirect_args.instance_count, 1u);
-    keys[slot] = normalized_depth_key(z);
+    keys[slot] = normalized_depth_key(z, idx);
     values[slot] = idx;
 }
 

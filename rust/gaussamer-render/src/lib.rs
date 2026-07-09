@@ -2345,9 +2345,10 @@ struct SplatsCameraUbo {
     screen_to_view: [f32; 2],
     sh_degree: u32,
     foveated_strength: f32,
-    /// Depth-key normalization: `key = clamp((view_z - depth_key_min) *
-    /// depth_key_inv_range, 0, 1) * 65535`. Read by `gpu_cull.wgsl` /
-    /// `gpu_cull_lod.wgsl`; matches [`normalized_depth_key`] on the CPU.
+    /// Depth-key normalization: `depth16 = clamp((view_z - depth_key_min) *
+    /// depth_key_inv_range, 0, 1) * 65535`, packed as `(depth16 << 16) | idx16`.
+    /// Read by `gpu_cull.wgsl` / `gpu_cull_lod.wgsl`; matches
+    /// [`normalized_depth_key`] on the CPU.
     depth_key_min: f32,
     depth_key_inv_range: f32,
     // Pad the uniform to a 16-byte multiple (256 B).
@@ -3739,17 +3740,17 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
     [max_world_radius, op]
 }
 
-/// Radix passes the depth sort runs = low key bytes ordered. Depth keys are
-/// quantized to 16 bits (see [`normalized_depth_key`]), so 2 passes order them
-/// exactly — half the passes of a full 32-bit key, saving the per-pass scatter
-/// latency floor that dominates the sort on small scenes.
-///
-/// Native only: wasm uses the vendored 4-pass sorter, whose pass count is
-/// hardcoded in its shader.
-const DEPTH_SORT_PASSES: u32 = 2;
+/// Radix passes the depth sort runs = low key bytes ordered. Depth keys pack
+/// a 16-bit depth into the high half and the splat index into the low half
+/// (see [`normalized_depth_key`]), so all 4 passes are needed to order the
+/// full 32-bit key. The index in the low bits is a deterministic tie-break for
+/// equal-depth splats; ordering only the high bytes would leave those ties to
+/// the GPU cull path's per-frame slot race and reintroduce the shimmer.
+const DEPTH_SORT_PASSES: u32 = 4;
 
 /// Quantize a view-space depth to a 16-bit back-to-front sort key over the
-/// per-frame scene depth range.
+/// per-frame scene depth range, packed into the high 16 bits with the splat
+/// index in the low 16 bits: `key = (depth16 << 16) | (idx & 0xFFFF)`.
 ///
 /// `min_view_z` is the far end (most negative view z) of the robust scene
 /// bbox and `inv_range = 1 / (near_view_z - min_view_z)`, so the key rises as
@@ -3758,11 +3759,18 @@ const DEPTH_SORT_PASSES: u32 = 2;
 /// robust range keeps depth resolution where the geometry is; splats beyond
 /// the robust range clamp to the ends, where mutual order barely matters.
 ///
+/// The index in the low bits makes the tie order among equal-depth splats
+/// deterministic: the radix sort is stable but its input order on the GPU cull
+/// path is a per-frame `atomicAdd` race, so without this the blend order of
+/// tied splats reshuffles every frame — a static-camera shimmer. Packing the
+/// index as a secondary sort key pins that order (see `DEPTH_SORT_PASSES`).
+///
 /// Byte-identical to the GPU key producers in `gpu_cull.wgsl` /
 /// `gpu_cull_lod.wgsl`, which read `min_view_z` / `inv_range` from the camera
 /// uniform.
-fn normalized_depth_key(view_z: f32, min_view_z: f32, inv_range: f32) -> u32 {
-    (((view_z - min_view_z) * inv_range).clamp(0.0, 1.0) * 65535.0) as u32
+fn normalized_depth_key(view_z: f32, min_view_z: f32, inv_range: f32, idx: u32) -> u32 {
+    let depth16 = (((view_z - min_view_z) * inv_range).clamp(0.0, 1.0) * 65535.0) as u32;
+    (depth16 << 16) | (idx & 0xFFFF)
 }
 
 /// View-space depth-key normalization range for a scene bbox: `(min_view_z,
@@ -3829,7 +3837,7 @@ fn cull_split_opt(
         }
     }
     Some((
-        normalized_depth_key(view_z, depth_min, depth_inv_range),
+        normalized_depth_key(view_z, depth_min, depth_inv_range, idx),
         idx,
     ))
 }
@@ -3870,7 +3878,7 @@ fn cull_pack_opt(
             return None;
         }
     }
-    let key = normalized_depth_key(view_z, depth_min, depth_inv_range);
+    let key = normalized_depth_key(view_z, depth_min, depth_inv_range, idx);
     Some(((key as u64) << 32) | (idx as u64))
 }
 

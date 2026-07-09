@@ -95,10 +95,14 @@ const LOD_SUMMARY_BIT: u32 = 0x80000000u;
 const MAX_K: u32 = 256u;
 
 // Matches `normalized_depth_key` in lib.rs (and gpu_cull.wgsl): quantizes
-// view-space z to a 16-bit back-to-front sort key over the robust depth range.
-fn normalized_depth_key(view_z: f32) -> u32 {
+// view-space z to a 16-bit back-to-front sort key over the robust depth range,
+// packed into the high 16 bits with an entry index in the low 16 bits (splat
+// index for members, cluster index for summaries). The index breaks
+// equal-depth ties deterministically across the per-frame slot-allocation race.
+fn normalized_depth_key(view_z: f32, idx: u32) -> u32 {
     let t = clamp((view_z - camera.depth_key_min) * camera.depth_key_inv_range, 0.0, 1.0);
-    return u32(t * 65535.0);
+    let depth16 = u32(t * 65535.0);
+    return (depth16 << 16u) | (idx & 0xFFFFu);
 }
 
 // Workgroup-shared decision flag. 1u = use summary, 0u = expand members.
@@ -146,7 +150,7 @@ fn cull_lod(
                 use_summary = 2u;
             } else if screen_radius < params.threshold_px {
                 use_summary = 1u;
-                summary_depth_key = normalized_depth_key(z);
+                summary_depth_key = normalized_depth_key(z, c);
             } else {
                 use_summary = 0u;
             }
@@ -190,7 +194,7 @@ fn cull_lod(
                 let upper_importance = max(proxy_screen_radius, GPU_RADIUS_FLOOR_PX) * opacity;
                 if upper_importance >= GPU_IMPORTANCE_CULL {
                     let slot = atomicAdd(&indirect_args.instance_count, 1u);
-                    keys[slot] = normalized_depth_key(z);
+                    keys[slot] = normalized_depth_key(z, splat_idx);
                     values[slot] = splat_idx;
                 }
             }
