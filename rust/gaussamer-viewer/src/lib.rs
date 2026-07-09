@@ -473,6 +473,15 @@ struct State {
     /// the renderer's `sh_rot_inv` can be re-set when [`pending_scene`]
     /// swaps in a new `Gaussians`.
     sh_rot_inv: Mat4,
+    /// Total backing-pixel budget (absolute pixels) the render surface is
+    /// capped to, honored on every (re)configure. `None` renders at the
+    /// full winit physical size.
+    render_px_budget: Option<f32>,
+    /// Uniform downscale applied to the physical size to meet
+    /// [`Self::render_px_budget`] (`1.0` when uncapped). Multiplies egui's
+    /// render-target pixels_per_point so the HUD tessellates into the
+    /// scaled surface at the correct scale.
+    render_scale: f32,
     renderer: Renderer,
     resources: SplatsResources,
     selected_tab: ProfilerTab,
@@ -545,8 +554,18 @@ impl App {
         // stale (or 0×0) canvas size. Sync to the current size now, before the
         // first redraw.
         let size = state.window.inner_size();
-        state.surface_config.width = size.width.max(1);
-        state.surface_config.height = size.height.max(1);
+        let RenderTarget {
+            width,
+            height,
+            scale,
+        } = budgeted_target(
+            size.width.max(1),
+            size.height.max(1),
+            state.render_px_budget,
+        );
+        state.surface_config.width = width;
+        state.surface_config.height = height;
+        state.render_scale = scale;
         state
             .surface
             .configure(state.renderer.device(), &state.surface_config);
@@ -648,6 +667,57 @@ fn boot_log(msg: &str) {
     eprintln!("gaussamer-viewer: {msg}");
 }
 
+/// A physical surface size downscaled to fit within a pixel budget.
+struct RenderTarget {
+    width: u32,
+    height: u32,
+    scale: f32,
+}
+
+/// Downscale a physical surface size uniformly so its total backing-pixel
+/// count fits within `budget_px`, preserving aspect. `None` budget → the
+/// physical size unchanged (`scale == 1.0`). Never upscales.
+fn budgeted_target(physical_w: u32, physical_h: u32, budget_px: Option<f32>) -> RenderTarget {
+    assert!(physical_w >= 1 && physical_h >= 1);
+    let scale = match budget_px {
+        Some(budget) => {
+            assert!(budget > 0.0);
+            (budget / (physical_w as f32 * physical_h as f32))
+                .sqrt()
+                .min(1.0)
+        }
+        None => 1.0,
+    };
+    RenderTarget {
+        width: ((physical_w as f32 * scale) as u32).max(1),
+        height: ((physical_h as f32 * scale) as u32).max(1),
+        scale,
+    }
+}
+
+/// `?render_px=<millions>` URL-param backing-pixel budget (wasm only).
+///
+/// A retina-fullscreen canvas drives 8-12M fragments through the splat
+/// raster; splats upscale near-losslessly, so capping the render surface
+/// to a pixel budget and letting the browser CSS-stretch it back up trades
+/// imperceptible sharpness for a large fragment-shading win. Absent →
+/// `None` (render at full physical size).
+#[cfg(target_arch = "wasm32")]
+fn render_px_budget_from_query() -> Option<f32> {
+    let search = web_sys::window()?.location().search().ok()?;
+    let q = search.strip_prefix('?').unwrap_or(&search);
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "render_px"
+        {
+            let millions = v.parse::<f32>().ok()?;
+            assert!(millions > 0.0);
+            return Some(millions * 1.0e6);
+        }
+    }
+    None
+}
+
 async fn build_state(
     window: Arc<Window>,
     gaussians: Gaussians,
@@ -730,6 +800,15 @@ async fn build_state(
         .await
         .unwrap();
     let size = window.inner_size();
+    #[cfg(target_arch = "wasm32")]
+    let render_px_budget = render_px_budget_from_query();
+    #[cfg(not(target_arch = "wasm32"))]
+    let render_px_budget: Option<f32> = None;
+    let RenderTarget {
+        width: render_w,
+        height: render_h,
+        scale: render_scale,
+    } = budgeted_target(size.width.max(1), size.height.max(1), render_px_budget);
     let surface_caps = surface.get_capabilities(&adapter);
     let format = surface_caps
         .formats
@@ -748,14 +827,14 @@ async fn build_state(
         surface_caps.alpha_modes[0]
     };
     boot_log(&format!(
-        "surface format={format:?} alpha_mode={alpha_mode:?} size={}x{}",
+        "surface format={format:?} alpha_mode={alpha_mode:?} physical={}x{} render={render_w}x{render_h} render_scale={render_scale:.3}",
         size.width, size.height
     ));
     let surface_config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
-        width: size.width.max(1),
-        height: size.height.max(1),
+        width: render_w,
+        height: render_h,
         present_mode: wgpu::PresentMode::AutoVsync,
         alpha_mode,
         view_formats: vec![],
@@ -869,6 +948,8 @@ async fn build_state(
         #[cfg(target_arch = "wasm32")]
         presented_sh_degree: 0,
         sh_rot_inv,
+        render_px_budget,
+        render_scale,
         renderer,
         resources,
         selected_tab: ProfilerTab::Performance,
@@ -1062,8 +1143,14 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::ModifiersChanged(m) => state.modifiers = m.state(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                state.surface_config.width = size.width;
-                state.surface_config.height = size.height;
+                let RenderTarget {
+                    width,
+                    height,
+                    scale,
+                } = budgeted_target(size.width, size.height, state.render_px_budget);
+                state.surface_config.width = width;
+                state.surface_config.height = height;
+                state.render_scale = scale;
                 state
                     .surface
                     .configure(state.renderer.device(), &state.surface_config);
@@ -1533,9 +1620,14 @@ fn redraw(state: &mut State) {
     let primitives = state
         .egui_ctx
         .tessellate(full_output.shapes, full_output.pixels_per_point);
+    // egui lays out in points against winit's (unscaled) physical size and
+    // scale_factor, so cursor hit-testing stays aligned. The render target is
+    // the scaled surface [w, h]; scaling pixels_per_point by render_scale maps
+    // those points into the scaled buffer so the HUD fills it (and CSS-stretches
+    // back to full size) rather than being clipped to a sub-rectangle.
     let screen_descriptor = ScreenDescriptor {
         size_in_pixels: [w, h],
-        pixels_per_point: state.window.scale_factor() as f32,
+        pixels_per_point: state.window.scale_factor() as f32 * state.render_scale,
     };
     for (id, image_delta) in &full_output.textures_delta.set {
         state.egui_renderer.update_texture(
