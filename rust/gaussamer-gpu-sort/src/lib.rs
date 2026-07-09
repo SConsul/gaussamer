@@ -21,6 +21,13 @@ use wgpu::util::DeviceExt;
 /// Synced with `BLOCK_KEYS` in the WGSL.
 pub const BLOCK_KEYS: u32 = 2048;
 
+/// Workgroup (shared) storage the `scatter` pass declares, in bytes: three
+/// `BLOCK_KEYS`-sized u32 arrays (keys/values/bit_scan) plus the per-thread and
+/// per-bin scratch. Exceeds WebGPU's default 16 KiB `maxComputeWorkgroupStorageSize`,
+/// so a wasm device must request at least this much or the scatter pipeline is
+/// invalid. Callers gate the GPU-sort path on the adapter offering it.
+pub const SCATTER_WORKGROUP_STORAGE_BYTES: u32 = 3 * BLOCK_KEYS * 4 + 3 * 256 * 4 + 16;
+
 /// GPU-timestamp span across a whole [`GpuRadixSort::record_sort_indirect`]
 /// call: `begin_index` is written at the start of the first pass, `end_index`
 /// at the end of the last pass. The query set is owned by the caller.

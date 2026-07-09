@@ -692,6 +692,11 @@ async fn build_state(
         let mut limits = wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
         limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
         limits.max_buffer_size = adapter_limits.max_buffer_size;
+        // The GPU radix sort's scatter pass needs ~27 KB of workgroup storage,
+        // over WebGPU's 16 KB default. Ask for what the adapter offers; if it
+        // can't cover the sort, the renderer falls back to the CPU cull path.
+        limits.max_compute_workgroup_storage_size =
+            adapter_limits.max_compute_workgroup_storage_size;
         limits
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -791,7 +796,9 @@ async fn build_state(
     resources.set_sh_rot_inv(sh_rot_inv);
     // On the GPU-cull path the per-frame CPU sort never runs, so the position
     // copy `SplatsResources` holds is dead weight; picking reads the retained
-    // `Gaussians` instead.
+    // `Gaussians` instead. Wasm keeps the copy: the progressive `append_tier`
+    // recomputes the robust depth-key bbox from it as tiers land.
+    #[cfg(not(target_arch = "wasm32"))]
     if resources.uses_gpu_cull() {
         resources.release_positions();
     }
@@ -1289,6 +1296,7 @@ fn redraw(state: &mut State) {
                     let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
                     new_resources.set_sh_rot_inv(state.sh_rot_inv);
                     new_resources.set_foveated_strength(state.foveated_strength);
+                    #[cfg(not(target_arch = "wasm32"))]
                     if new_resources.uses_gpu_cull() {
                         new_resources.release_positions();
                     }

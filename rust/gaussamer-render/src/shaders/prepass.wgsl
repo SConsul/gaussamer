@@ -36,8 +36,16 @@ struct PrepassData {
     alpha_norm: vec2<f32>,
 };
 
+// 16 B: `visible` is the first word. On the GPU-cull path this binding is the
+// radix sorter's uniforms buffer (num_keys = visible, written on the GPU by the
+// cull's finalize); on the CPU-fallback path it's a small buffer the host
+// writes the visible count into each frame. Storage (not uniform) so the
+// GPU-written variant works without a host round-trip.
 struct Params {
     visible: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -45,7 +53,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read> sort: array<u32>;
 @group(0) @binding(3) var<storage, read> sh_rest: array<u32>;
 @group(0) @binding(4) var<storage, read_write> prepass: array<PrepassData>;
-@group(0) @binding(5) var<uniform> params: Params;
+@group(0) @binding(5) var<storage, read> params: Params;
 @group(0) @binding(6) var<storage, read> positions: array<f32>;
 
 fn pos_at(idx: u32) -> vec3<f32> {
