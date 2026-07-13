@@ -341,6 +341,17 @@ const ROT_STEP_RAD: f32 = 0.05;
 /// ~12.6 s.
 const AUTO_SPIN_RAD_PER_S: f32 = 0.5;
 
+/// Minimum wall-clock gap between rendered frames during auto-spin, capping
+/// it to ~60 fps. On a 120 Hz (ProMotion) display, free-running the redraw
+/// loop at the native rAF rate presents on an uneven mix of vsync slots
+/// (e.g. an 81 fps average = frames bouncing between the 8.3 ms and 16.7 ms
+/// slots), which reads as judder even though the average is high. Rendering
+/// on a fixed ~16.7 ms cadence locks presentation to a clean vsync divisor
+/// (every 2nd refresh at 120 Hz, every refresh at 60 Hz). `AUTO_SPIN_RAD_PER_S`
+/// is dt-based, so the rotation speed is unchanged. 1/70 s (~14.3 ms) leaves
+/// tolerance so the eligible rAF is the ~16.7 ms one, not the 8.3 ms one.
+const AUTO_SPIN_MIN_FRAME_S: f32 = 1.0 / 70.0;
+
 /// Map "how zoomed in is the user" → foveated-cull strength.
 ///
 /// `radius` is the orbit distance from the look-at target; `bbox_diag` is the
@@ -439,6 +450,11 @@ struct State {
     initial_orbit: Orbit,
     last_anim_at: Instant,
     last_frame_at: Instant,
+    /// Timestamp of the last frame we actually rendered under auto-spin
+    /// pacing. Distinct from `last_frame_at` (which records every presented
+    /// frame for the FPS readout) — this one only advances on rendered
+    /// frames and gates the 60 fps auto-spin cap.
+    last_spin_render_at: Instant,
     last_motion_at: Option<Instant>,
     /// Timestamp of the most recent left mouse press. Two presses within
     /// the double-click window reset the orbit to `initial_orbit`.
@@ -933,6 +949,7 @@ async fn build_state(
         initial_orbit,
         last_anim_at: now,
         last_frame_at: now,
+        last_spin_render_at: now,
         last_motion_at: None,
         last_left_press: None,
         last_mouse: None,
@@ -1296,6 +1313,20 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 if state.occluded {
                     return;
+                }
+                // Pace auto-spin to ~60 fps so presentation lands on a clean
+                // vsync divisor instead of bouncing between slots on a 120 Hz
+                // panel. Skipped rAFs still re-arm the loop; interactive
+                // (drag/zoom) and load-time frames render unthrottled.
+                if state.auto_spin && state.bench.is_none() {
+                    let now = Instant::now();
+                    if now.duration_since(state.last_spin_render_at).as_secs_f32()
+                        < AUTO_SPIN_MIN_FRAME_S
+                    {
+                        state.window.request_redraw();
+                        return;
+                    }
+                    state.last_spin_render_at = now;
                 }
                 redraw(state);
                 state.window.request_redraw();
