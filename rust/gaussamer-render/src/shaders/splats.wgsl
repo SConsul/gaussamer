@@ -80,6 +80,13 @@ struct VsOut {
     @location(4) alpha_norm: vec2<f32>,
 };
 
+// Joint size·opacity importance-cull floor at a 720p reference height, scaled
+// per frame by `viewport.y / REF_HEIGHT` so culling is resolution-independent
+// (see gpu_cull.wgsl for the rationale). Must stay in sync with the same consts
+// in gpu_cull.wgsl and lib.rs (the CPU cull path).
+const GPU_IMPORTANCE_CULL: f32 = 2.0;
+const IMPORTANCE_CULL_REF_HEIGHT: f32 = 720.0;
+
 const SH_C0: f32 = 0.2820948;
 const SH_C1: f32 = 0.4886025;
 const SH_C2_0: f32 =  1.0925484;
@@ -283,12 +290,14 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 
     // Importance cull: small splats with low opacity contribute < 1/255 even
     // at peak intensity, so they're invisible. radius * opacity < threshold
-    // captures this jointly. Foveated mode multiplies the threshold by
-    // (1 + strength * ndc_r²) so periphery gets culled more aggressively;
-    // strength = 0 falls back to uniform 1.85 (the bench default).
+    // captures this jointly. The threshold is the resolution-scaled
+    // GPU_IMPORTANCE_CULL; foveated mode further multiplies it by
+    // (1 + strength * ndc_r²) so periphery gets culled more aggressively.
     let ndc_xy = clip_center.xy / clip_center.w;
     let ndc_r2 = dot(ndc_xy, ndc_xy);
-    let importance_threshold = 1.85 * (1.0 + camera.foveated_strength * ndc_r2);
+    let importance_threshold = GPU_IMPORTANCE_CULL
+        * (camera.viewport.y / IMPORTANCE_CULL_REF_HEIGHT)
+        * (1.0 + camera.foveated_strength * ndc_r2);
     if radius_px * opacity < importance_threshold {
         return degenerate();
     }

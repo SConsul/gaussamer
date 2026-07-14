@@ -92,7 +92,15 @@ fn normalized_depth_key(view_z: f32, idx: u32) -> u32 {
     return (depth16 << 16u) | (idx & 0xFFFFu);
 }
 
-const GPU_IMPORTANCE_CULL: f32 = 1.85;
+// Importance-cull floor, expressed at a 720p reference height. The test is
+// `screen_radius_px · opacity`, which grows with resolution (a splat's pixel
+// radius ∝ focal ∝ viewport height), so a fixed value culls fewer splats at
+// higher resolution — leaving full-res views overdraw-bound. Scaling the
+// threshold by `viewport.y / REF_HEIGHT` makes the cull resolution-independent
+// (same angular splats dropped at any resolution): 720p unchanged, 1080p culls
+// ~1.5× harder. Keep in sync with the same consts in splats.wgsl and lib.rs.
+const GPU_IMPORTANCE_CULL: f32 = 2.0;
+const IMPORTANCE_CULL_REF_HEIGHT: f32 = 720.0;
 const GPU_RADIUS_FLOOR_PX: f32 = 1.643167; // 3 * sqrt(0.3)
 const OFF_AXIS_SAFETY: f32 = 1.75;
 const BLOCK_SIZE: u32 = 256u;
@@ -153,7 +161,8 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let proxy_screen_radius = world_radius_max * camera.focal.x * (1.0 / -z) * OFF_AXIS_SAFETY;
     let upper_importance = max(proxy_screen_radius, GPU_RADIUS_FLOOR_PX) * opacity;
-    if upper_importance < GPU_IMPORTANCE_CULL {
+    let importance_threshold = GPU_IMPORTANCE_CULL * (camera.viewport.y / IMPORTANCE_CULL_REF_HEIGHT);
+    if upper_importance < importance_threshold {
         return;
     }
 

@@ -20,10 +20,13 @@ use std::sync::OnceLock;
 use crate::{Bbox, Camera};
 
 /// Splats-per-pixel budget for the view-adaptive prefix. K targets roughly
-/// this many splats per covered screen pixel. Tuned on sutro_tower: at
-/// 1280×720 fully covered (≈921k px) this lands K≈1.4M, which drops the
-/// heavy-arc p95 from ~20 ms to ~15 ms at ~40 dB PSNR vs the full render.
-const DEFAULT_DENSITY: f32 = 1.5;
+/// this many splats per covered screen pixel. Tuned on sutro_tower at full res
+/// (1920×1080, ≈2.07M px): a screen-filling view caps K at density·2.07M ≈
+/// 1.49M, which — together with the resolution-scaled importance cull — drops
+/// the heavy-arc p95 from ~18-22 ms (no prefix) to ~12.5 ms at ~38 dB PSNR vs
+/// the full render. A larger density leaves K at the scene count on full-res
+/// views (the budget exceeds the splat count) and the prefix does nothing.
+const DEFAULT_DENSITY: f32 = 0.72;
 
 /// Cliff-safety floor on the adaptive prefix, as a fraction of the scene's
 /// splat count. The `.pspz` default tier fractions place a boundary at 0.5·N;

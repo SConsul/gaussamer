@@ -1325,8 +1325,13 @@ impl Renderer {
         let use_tile_raster = self.tile_raster.is_some() && resources.tile_raster_stuff.is_some();
 
         let view_m = camera.view;
-        const GPU_IMPORTANCE_CULL: f32 = 1.85;
+        // Importance-cull floor at a 720p reference, scaled by viewport height so
+        // culling is resolution-independent (mirrors gpu_cull.wgsl / splats.wgsl).
+        const GPU_IMPORTANCE_CULL: f32 = 2.0;
+        const IMPORTANCE_CULL_REF_HEIGHT: f32 = 720.0;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167; // 3 * sqrt(0.3)
+        let importance_cull =
+            GPU_IMPORTANCE_CULL * (viewport.1 as f32 / IMPORTANCE_CULL_REF_HEIGHT);
         let proj00 = camera.proj.x_axis.x;
         let proj11 = camera.proj.y_axis.y;
         let frustum = (proj00, proj11);
@@ -1341,7 +1346,7 @@ impl Renderer {
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
-                GPU_IMPORTANCE_CULL,
+                importance_cull,
                 frustum,
                 depth_min,
                 depth_inv_range,
@@ -1354,7 +1359,7 @@ impl Renderer {
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
-                GPU_IMPORTANCE_CULL,
+                importance_cull,
                 frustum,
                 depth_min,
                 depth_inv_range,
@@ -1908,8 +1913,11 @@ impl Renderer {
         let proj11 = camera.proj.y_axis.y;
         let frustum = (proj00, proj11);
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
-        const GPU_IMPORTANCE_CULL: f32 = 1.85;
+        const GPU_IMPORTANCE_CULL: f32 = 2.0;
+        const IMPORTANCE_CULL_REF_HEIGHT: f32 = 720.0;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
+        let importance_cull =
+            GPU_IMPORTANCE_CULL * (viewport.1 as f32 / IMPORTANCE_CULL_REF_HEIGHT);
         let cull_proxy = &resources.cpu_cull_proxy;
         let (depth_min, depth_inv_range) = resources.depth_key_range(view_m);
         let cull = |(i, p): (usize, &Vec3)| -> Option<u64> {
@@ -1918,7 +1926,7 @@ impl Renderer {
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
-                GPU_IMPORTANCE_CULL,
+                importance_cull,
                 frustum,
                 depth_min,
                 depth_inv_range,
