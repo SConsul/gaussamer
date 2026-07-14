@@ -734,6 +734,32 @@ fn render_px_budget_from_query() -> Option<f32> {
     None
 }
 
+/// `?lod=<density>` URL-param override for the view-adaptive importance-prefix
+/// LOD (wasm only). `lod=0` disables it (A/B against the full render); any
+/// value > 0 enables it with that splats-per-pixel density. Absent → the
+/// renderer's per-platform default (on, at the tuned density).
+#[cfg(target_arch = "wasm32")]
+fn prefix_lod_from_query() -> Option<gaussamer_render::PrefixLodParams> {
+    let search = web_sys::window()?.location().search().ok()?;
+    let q = search.strip_prefix('?').unwrap_or(&search);
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "lod"
+        {
+            let density = v.parse::<f32>().ok()?;
+            assert!(density >= 0.0);
+            let mut params = gaussamer_render::PrefixLodParams::web_default();
+            if density == 0.0 {
+                params.enabled = false;
+            } else {
+                params.density = density;
+            }
+            return Some(params);
+        }
+    }
+    None
+}
+
 async fn build_state(
     window: Arc<Window>,
     gaussians: Gaussians,
@@ -871,6 +897,10 @@ async fn build_state(
         None => renderer.build_splats_resources(&gaussians),
     };
     let build_resources_ms = build_start.elapsed().as_secs_f64() * 1e3;
+    #[cfg(target_arch = "wasm32")]
+    if let Some(params) = prefix_lod_from_query() {
+        resources.set_prefix_lod(params);
+    }
     // Extend the launcher's IO seed with the per-renderer timings; the IO
     // tab in the egui sidebar reads from this merged struct.
     let mut io_timings = io_seed;
@@ -1414,6 +1444,10 @@ fn redraw(state: &mut State) {
                     let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
                     new_resources.set_sh_rot_inv(state.sh_rot_inv);
                     new_resources.set_foveated_strength(state.foveated_strength);
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(params) = prefix_lod_from_query() {
+                        new_resources.set_prefix_lod(params);
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     if new_resources.uses_gpu_cull() {
                         new_resources.release_positions();

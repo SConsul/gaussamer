@@ -8,12 +8,14 @@ use wgpu::util::DeviceExt;
 pub use wgpu::Color;
 
 pub use crate::camera::{Bbox, Camera};
+pub use crate::prefix_lod::PrefixLodParams;
 
 mod camera;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_timing;
 #[cfg(not(target_arch = "wasm32"))]
 mod lod;
+mod prefix_lod;
 // GPU radix sort: `gaussamer_gpu_sort`, written in-tree, used on every target.
 // It stays out of the inter-workgroup decoupled-lookback trap that hangs
 // upstream `wgpu_sort` on Apple Metal (dispatch boundaries are the only
@@ -199,6 +201,10 @@ pub struct SplatsResources {
     /// from screen center — peripheral splats need more importance to draw.
     /// Useful for zoomed-in / VR / eye-tracked views.
     foveated_strength: f32,
+    /// View-adaptive importance-prefix LOD config. `enabled == false` (native
+    /// default, no env) ⇒ the cull processes the full count, byte-identical to
+    /// no LOD. Wasm defaults it on.
+    prefix_lod: prefix_lod::PrefixLodParams,
     /// Per-scene GPU radix sort buffers. `Some` iff `Renderer.gpu_sorter` is
     /// initialized and (on wasm) the scene fits the device limits.
     gpu_sort_stuff: Option<gaussamer_gpu_sort::SortBuffers>,
@@ -360,6 +366,17 @@ impl SplatsResources {
 
     pub const fn foveated_strength(&self) -> f32 {
         self.foveated_strength
+    }
+
+    /// Override the view-adaptive importance-prefix LOD config (see
+    /// [`prefix_lod::PrefixLodParams`]). The viewer calls this to honor the
+    /// `?lod=` URL param; unset leaves the per-platform default.
+    pub const fn set_prefix_lod(&mut self, params: prefix_lod::PrefixLodParams) {
+        self.prefix_lod = params;
+    }
+
+    pub const fn prefix_lod(&self) -> prefix_lod::PrefixLodParams {
+        self.prefix_lod
     }
 }
 
@@ -959,6 +976,7 @@ impl Renderer {
             lod_stuff,
             pos_buf,
             positions: Arc::new(gaussians.positions.clone()),
+            prefix_lod: prefix_lod::PrefixLodParams::platform_default(),
             robust_bbox: Bbox::from_positions_robust(&gaussians.positions),
             #[cfg(target_arch = "wasm32")]
             wasm_prepass,
@@ -1160,6 +1178,7 @@ impl Renderer {
             gpu_cull_stuff,
             pos_buf,
             positions: Arc::new(positions),
+            prefix_lod: prefix_lod::PrefixLodParams::platform_default(),
             robust_bbox,
             wasm_prepass,
             sh_degree: first.sh_degree.get(),
@@ -1292,6 +1311,14 @@ impl Renderer {
         // (keys, values) into the sorter's input buffers, and bumps the
         // indirect-draw instance count. CPU never learns the visible count.
         let use_gpu_cull = self.gpu_cull.is_some() && resources.gpu_cull_stuff.is_some();
+        // Importance-prefix LOD cap (disabled = full count → byte-identical).
+        let eff_count = prefix_lod::effective_count(
+            &resources.prefix_lod,
+            resources.count,
+            &resources.robust_bbox,
+            camera,
+            viewport,
+        );
         #[cfg(not(target_arch = "wasm32"))]
         let use_lod = self.lod.is_some() && resources.lod_stuff.is_some();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1530,7 +1557,10 @@ impl Renderer {
                 cp.set_pipeline(&cull.init_pipeline);
                 cp.dispatch_workgroups(capacity.div_ceil(BLOCK_SIZE), 1, 1);
                 cp.set_pipeline(&cull.cull_pipeline);
-                cp.dispatch_workgroups(resources.count.div_ceil(BLOCK_SIZE), 1, 1);
+                // Importance-prefix LOD: cap the cull to the first `eff_count`
+                // splats (the pspz importance-ordered prefix). Full `count` on
+                // the default path — the dispatch is then byte-identical.
+                cp.dispatch_workgroups(eff_count.div_ceil(BLOCK_SIZE), 1, 1);
                 cp.set_pipeline(&cull.finalize_pipeline);
                 cp.dispatch_workgroups(1, 1, 1);
             }
@@ -1818,7 +1848,7 @@ impl Renderer {
         }
         let encode_elapsed = encode_start.elapsed();
         let reported_visible = if use_gpu_cull {
-            resources.count
+            eff_count
         } else {
             visible as u32
         };
