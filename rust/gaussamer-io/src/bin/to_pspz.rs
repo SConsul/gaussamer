@@ -22,6 +22,14 @@ mod native {
         input: PathBuf,
         /// Output path. Defaults to the input with `.pspz` extension.
         output: Option<PathBuf>,
+        /// Grid-stratified coverage-aware importance ordering: every occupied
+        /// region contributes its best splats to early tiers (no prefix hole).
+        #[arg(long)]
+        coverage: bool,
+        /// Force plain importance ordering, ignoring the sidecar camera
+        /// (A/B baseline for --coverage).
+        #[arg(long)]
+        importance: bool,
         /// Weight tier ordering by projected screen coverage
         /// from the sidecar's initial camera. 0 = pure importance,
         /// 2 = full projected-area model (proportional to 1/dist squared).
@@ -116,7 +124,13 @@ mod native {
         let pose = gaussamer_io::load_pose_sidecar(&cli.input)
             .unwrap_or(gaussamer_io::ScenePose::IDENTITY);
 
-        let ordering = if has_spatial {
+        let ordering = if cli.coverage {
+            eprintln!("coverage-aware grid-stratified importance ordering");
+            Ordering::Coverage
+        } else if cli.importance {
+            eprintln!("plain importance ordering (forced)");
+            Ordering::Importance
+        } else if has_spatial {
             let camera = view_camera_raw(&pose);
             let mode = if cli.projected_weight != 0.0 {
                 SpatialMode::Projected {
