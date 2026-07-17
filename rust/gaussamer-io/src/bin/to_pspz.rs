@@ -26,6 +26,15 @@ mod native {
         /// region contributes its best splats to early tiers (no prefix hole).
         #[arg(long)]
         coverage: bool,
+        /// Budget-aware hybrid: coverage skeleton for the first `--budget`
+        /// fraction of splats, plain importance for the tail. No prefix hole at
+        /// low fractions, dense detail recovered at high fractions.
+        #[arg(long)]
+        hybrid: bool,
+        /// Skeleton fraction for --hybrid (coverage order); the remaining tail
+        /// is importance-ordered.
+        #[arg(long, default_value_t = 0.33)]
+        budget: f32,
         /// Force plain importance ordering, ignoring the sidecar camera
         /// (A/B baseline for --coverage).
         #[arg(long)]
@@ -124,7 +133,13 @@ mod native {
         let pose = gaussamer_io::load_pose_sidecar(&cli.input)
             .unwrap_or(gaussamer_io::ScenePose::IDENTITY);
 
-        let ordering = if cli.coverage {
+        let ordering = if cli.hybrid {
+            eprintln!(
+                "budget-aware hybrid coverage+importance ordering, budget={}",
+                cli.budget
+            );
+            Ordering::CoverageHybrid { budget: cli.budget }
+        } else if cli.coverage {
             eprintln!("coverage-aware grid-stratified importance ordering");
             Ordering::Coverage
         } else if cli.importance {
