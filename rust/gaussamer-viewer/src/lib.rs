@@ -24,8 +24,11 @@ pub use crate::io_timings::IoTimings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod listen;
 
+mod adaptive_lod;
 mod axis_indicator;
 mod io_timings;
+
+use adaptive_lod::AdaptiveLod;
 
 /// A queued scene refinement applied by the viewer's redraw.
 pub enum SceneOp {
@@ -413,6 +416,10 @@ const fn sh_degree_of(r: &FrameRecord) -> f64 {
 }
 
 struct State {
+    /// Runtime frame-budget controller. `Some` ⇒ the controller owns the
+    /// prefix-LOD fraction and steps it to hold ~60 fps; `None` ⇒ LOD is
+    /// static (native default off, or a `?lod=` / `?adapt=0` web opt-out).
+    adaptive_lod: Option<AdaptiveLod>,
     /// Robust-bbox diagonal captured at scene load; reference for the
     /// adaptive foveated-strength ramp (engage as user zooms inside the
     /// scene).
@@ -760,6 +767,28 @@ fn prefix_lod_from_query() -> Option<gaussamer_render::PrefixLodParams> {
     None
 }
 
+/// `?adapt=0` disables the runtime adaptive-LOD controller (wasm A/B escape),
+/// falling back to the static per-platform prefix-LOD default. Any other value
+/// (or absence) leaves the controller on.
+#[cfg(target_arch = "wasm32")]
+fn adapt_disabled_from_query() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(search) = window.location().search() else {
+        return false;
+    };
+    let q = search.strip_prefix('?').unwrap_or(&search);
+    q.split('&').any(|pair| pair == "adapt=0")
+}
+
+/// Native opt-in for the adaptive-LOD controller (`GSPLAT_ADAPT=1`). Default
+/// off keeps native bench / golden runs byte-identical.
+#[cfg(not(target_arch = "wasm32"))]
+fn adaptive_enabled_native() -> bool {
+    std::env::var("GSPLAT_ADAPT").is_ok_and(|s| s == "1")
+}
+
 async fn build_state(
     window: Arc<Window>,
     gaussians: Gaussians,
@@ -897,10 +926,29 @@ async fn build_state(
         None => renderer.build_splats_resources(&gaussians),
     };
     let build_resources_ms = build_start.elapsed().as_secs_f64() * 1e3;
+    // Prefix-LOD mode. A `?lod=` pin or `?adapt=0` opt-out leaves LOD static
+    // (controller `None`); otherwise the runtime controller owns the fraction,
+    // starting at full quality (K = N) so a device with headroom never leaves
+    // it. Native defaults to static/off unless `GSPLAT_ADAPT=1`.
     #[cfg(target_arch = "wasm32")]
-    if let Some(params) = prefix_lod_from_query() {
-        resources.set_prefix_lod(params);
-    }
+    let adaptive_lod = {
+        if let Some(params) = prefix_lod_from_query() {
+            resources.set_prefix_lod(params);
+            None
+        } else if adapt_disabled_from_query() {
+            None
+        } else {
+            resources.set_prefix_lod(gaussamer_render::PrefixLodParams::disabled());
+            Some(AdaptiveLod::new())
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let adaptive_lod = if adaptive_enabled_native() {
+        resources.set_prefix_lod(gaussamer_render::PrefixLodParams::disabled());
+        Some(AdaptiveLod::new())
+    } else {
+        None
+    };
     // Extend the launcher's IO seed with the per-renderer timings; the IO
     // tab in the egui sidebar reads from this merged struct.
     let mut io_timings = io_seed;
@@ -951,6 +999,7 @@ async fn build_state(
     let now = Instant::now();
     vor::enable();
     State {
+        adaptive_lod,
         bbox_diag,
         auto_spin: false,
         #[cfg(target_arch = "wasm32")]
@@ -1444,8 +1493,15 @@ fn redraw(state: &mut State) {
                     let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
                     new_resources.set_sh_rot_inv(state.sh_rot_inv);
                     new_resources.set_foveated_strength(state.foveated_strength);
+                    // Carry the controller's current fraction onto the rebuilt
+                    // resources; otherwise honor a static `?lod=` pin.
+                    if let Some(adaptive) = state.adaptive_lod.as_ref() {
+                        new_resources.set_prefix_lod(adaptive.params(new_resources.count()));
+                    }
                     #[cfg(target_arch = "wasm32")]
-                    if let Some(params) = prefix_lod_from_query() {
+                    if state.adaptive_lod.is_none()
+                        && let Some(params) = prefix_lod_from_query()
+                    {
                         new_resources.set_prefix_lod(params);
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1522,6 +1578,25 @@ fn redraw(state: &mut State) {
         state.frame_stats.record_ns(dt_ns);
     }
     state.last_frame_at = frame_start;
+
+    // Runtime adaptive LOD: feed the present interval to the controller and
+    // apply any quality step it decides on. Skipped in bench mode so the timed
+    // trajectory renders at a fixed K. The controller's own dead-band / window
+    // / cooldown guards keep a settled scene from touching K.
+    if dt_ns > 0 && state.bench.is_none() {
+        let mut step = None;
+        if let Some(adaptive) = state.adaptive_lod.as_mut() {
+            adaptive.observe(dt_ns as f32 / 1e6);
+            if let Some(frac) = adaptive.tick() {
+                step = Some((frac, adaptive.params(state.resources.count())));
+            }
+        }
+        if let Some((frac, params)) = step {
+            state.resources.set_prefix_lod(params);
+            let k = params.fixed_cap.unwrap_or(state.resources.count());
+            boot_log(&format!("adaptive_lod: quality_frac={frac:.3} K={k}"));
+        }
+    }
 
     let view = frame
         .texture
@@ -1898,6 +1973,16 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
                 state.resources.count() as f64 / 1e6,
             ));
             ui.label(format!("sh{}", state.gaussians.sh_degree.get()));
+            // Adaptive-LOD readout: shown only once the controller has stepped
+            // below full quality, so a strong device's HUD is unchanged.
+            if let Some(frac) = state
+                .adaptive_lod
+                .as_ref()
+                .map(AdaptiveLod::quality_frac)
+                .filter(|f| *f < 1.0)
+            {
+                ui.label(format!("lod {:.0}%", frac * 100.0));
+            }
             ui.label(format!(
                 "yaw {:+.1}° pitch {:+.1}° r {:.2}",
                 state.orbit.yaw.to_degrees(),

@@ -73,6 +73,27 @@ impl PrefixLodParams {
         }
     }
 
+    /// LOD off: the cull processes the full count (byte-identical to no LOD).
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            density: DEFAULT_DENSITY,
+            min_frac: DEFAULT_MIN_FRAC,
+            fixed_cap: None,
+        }
+    }
+
+    /// Fixed absolute prefix cap: the cull processes `min(k, count)` splats,
+    /// independent of view. The runtime adaptive controller owns `k`.
+    pub const fn fixed_prefix(k: u32) -> Self {
+        Self {
+            enabled: true,
+            density: DEFAULT_DENSITY,
+            min_frac: DEFAULT_MIN_FRAC,
+            fixed_cap: Some(k),
+        }
+    }
+
     /// Native default, seeded from env. `GSPLAT_LOD=1` enables the adaptive
     /// path; `GSPLAT_LOD_PREFIX=<K>` forces a fixed cap (measurement). Both
     /// absent ⇒ disabled ⇒ the default render path is byte-identical.
