@@ -33,7 +33,7 @@ mod native {
         hybrid: bool,
         /// Skeleton fraction for --hybrid (coverage order); the remaining tail
         /// is importance-ordered.
-        #[arg(long, default_value_t = 0.33)]
+        #[arg(long, default_value_t = 0.25)]
         budget: f32,
         /// Force plain importance ordering, ignoring the sidecar camera
         /// (A/B baseline for --coverage).
@@ -178,21 +178,11 @@ mod native {
                 dist_weight: cli.dist_weight,
             }
         } else {
-            match pose.camera.and_then(|c| c.radius) {
-                Some(_) => {
-                    let camera = view_camera_raw(&pose);
-                    let mode = SpatialMode::Cone { weight: 15.0 };
-                    eprintln!(
-                        "auto spatial ordering: eye={:?} forward={:?} cos_half_fov={:.3}",
-                        camera.eye, camera.forward, camera.cos_half_fov,
-                    );
-                    Ordering::Spatial { camera, mode }
-                }
-                None => {
-                    eprintln!("no sidecar camera, using importance ordering");
-                    Ordering::Importance
-                }
-            }
+            eprintln!(
+                "default: budget-aware hybrid coverage+importance ordering, budget={}",
+                cli.budget
+            );
+            Ordering::CoverageHybrid { budget: cli.budget }
         };
         eprintln!("tier_fracs={tier_fracs_ref:?}");
 
