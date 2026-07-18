@@ -1458,9 +1458,14 @@ fn redraw(state: &mut State) {
     // SH-0-partial → SH-3-full streaming swap), take the fast path
     // and replace just `sh_rest_buf` + the bind group. Saves a
     // ~192 MB re-upload of `gbuf` versus the full rebuild.
+    // Set when the scene's resources change this frame (tier append / rebuild);
+    // its present interval carries GPU-upload cost, so the adaptive controller
+    // must exclude it and restart its warmup window.
+    let mut resources_changed = false;
     if let Some(channel) = state.pending_scene.as_ref()
         && let Some(op) = channel.take()
     {
+        resources_changed = true;
         let t = Instant::now();
         match op {
             // Progressive: append the tier into the pre-sized buffers.
@@ -1581,12 +1586,26 @@ fn redraw(state: &mut State) {
 
     // Runtime adaptive LOD: feed the present interval to the controller and
     // apply any quality step it decides on. Skipped in bench mode so the timed
-    // trajectory renders at a fixed K. The controller's own dead-band / window
-    // / cooldown guards keep a settled scene from touching K.
+    // trajectory renders at a fixed K. The controller only adapts once the
+    // scene is fully loaded and a post-load warmup has elapsed; a resources
+    // change this frame is a tier-upload transient, excluded from the window.
     if dt_ns > 0 && state.bench.is_none() {
+        // Fully loaded once the appended count reaches the progressive
+        // capacity; an eager (non-progressive) load is complete immediately.
+        let fully_loaded = match state.pending_scene.as_ref().and_then(SceneUpdate::capacity) {
+            Some(capacity) => state.resources.count() as usize >= capacity,
+            None => true,
+        };
         let mut step = None;
         if let Some(adaptive) = state.adaptive_lod.as_mut() {
-            adaptive.observe(dt_ns as f32 / 1e6);
+            if resources_changed {
+                adaptive.interrupt();
+            } else {
+                adaptive.observe(dt_ns as f32 / 1e6);
+            }
+            if fully_loaded {
+                adaptive.set_loaded();
+            }
             if let Some(frac) = adaptive.tick() {
                 step = Some((frac, adaptive.params(state.resources.count())));
             }

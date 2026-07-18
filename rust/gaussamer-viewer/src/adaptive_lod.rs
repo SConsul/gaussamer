@@ -8,9 +8,17 @@
 //
 // This is the one legitimate measured-fallback loop in the viewer: it reacts
 // to observed timing rather than asserting an invariant. The design leans hard
-// on anti-oscillation — a wide dead-band, a full-window confirmation, an
-// asymmetric rate limit (reduce fast, restore slow), and coarse quantized
-// steps — so a settled scene stops changing K entirely.
+// on avoiding *false* engagement on capable hardware, which is worse than the
+// judder it fixes:
+//   - it does not adapt until the scene is fully loaded AND a warmup window of
+//     continuous post-load frames has elapsed (the cold pipeline and the big
+//     per-tier GPU uploads produce genuinely janky intervals that must not
+//     count);
+//   - a tier append / rebuild frame is excluded outright and restarts warmup;
+//   - the *first* down-step needs the miss sustained across a long window
+//     (~2 s), so brief contention can't slide a capable device to the floor;
+//   - a wide dead-band, coarse quantized steps, and asymmetric confirmation
+//     (reduce cautiously, restore slowly) keep a settled scene from hunting.
 
 use std::collections::VecDeque;
 
@@ -36,18 +44,28 @@ const STEP: f32 = 0.85;
 /// frame rate, so the loop stops shedding and accepts the miss.
 const MIN_FRAC: f32 = 0.4;
 
-/// Minimum frames between reductions. A reduction also clears the window, so
-/// the next decision waits `WINDOW_LEN` frames to refill on top of this.
-const REDUCE_COOLDOWN_FRAMES: u32 = 30;
+/// Continuous post-load frames required before the controller may adapt at
+/// all (~1.5 s at 60 fps). Excludes the cold-pipeline / GPU-upload transient
+/// that follows scene load, which would otherwise knock a capable device down.
+const WARMUP_FRAMES: u32 = 90;
 
-/// Minimum frames between restorations — deliberately longer than the
-/// reduction cooldown so quality creeps back up slowly (asymmetric): a device
-/// that just barely cleared the dead-band shouldn't immediately re-overload.
-const RESTORE_COOLDOWN_FRAMES: u32 = 90;
+/// Frames the reduce condition must hold before the *first* down-step (~2 s).
+/// Deliberately long so brief contention or a hitch can't start a slide to the
+/// floor on hardware that actually has headroom.
+const FIRST_REDUCE_FRAMES: u32 = 120;
+
+/// Frames the reduce condition must hold before each *subsequent* down-step —
+/// once we know the device is genuinely over budget, react faster.
+const REDUCE_FRAMES: u32 = 20;
+
+/// Frames the restore condition must hold before a step up. Longer than
+/// `REDUCE_FRAMES` (asymmetric): quality creeps back slowly so a device that
+/// just cleared the dead-band doesn't immediately re-overload.
+const RESTORE_FRAMES: u32 = 60;
 
 /// A present interval longer than this (ms) is an idle wake-up or a stall, not
-/// part of a continuous render stream — it clears the window so the controller
-/// only ever measures back-to-back frames (during orbit / drag / auto-spin).
+/// part of a continuous render stream — it restarts measurement so the
+/// controller only ever acts on back-to-back frames.
 const CONTINUITY_CAP_MS: f32 = 200.0;
 
 pub struct AdaptiveLod {
@@ -55,57 +73,89 @@ pub struct AdaptiveLod {
     /// ⇒ LOD off (K = N, full quality); the controller starts here so a strong
     /// device with headroom never leaves full quality.
     quality_frac: f32,
+    /// `false` until the viewer reports the scene fully loaded; blocks all
+    /// adaptation during progressive load.
+    loaded: bool,
     window: VecDeque<f32>,
-    frames_since_adjust: u32,
+    /// Continuous frames observed since load / the last interruption. Gates the
+    /// warmup window; reset by a gap or a tier append.
+    steady_frames: u32,
+    reduce_streak: u32,
+    restore_streak: u32,
 }
 
 impl AdaptiveLod {
     pub fn new() -> Self {
         Self {
             quality_frac: 1.0,
+            loaded: false,
             window: VecDeque::with_capacity(WINDOW_LEN),
-            frames_since_adjust: 0,
+            steady_frames: 0,
+            reduce_streak: 0,
+            restore_streak: 0,
         }
+    }
+
+    /// Report the scene fully loaded (all tiers appended). Idempotent.
+    pub const fn set_loaded(&mut self) {
+        self.loaded = true;
+    }
+
+    /// Exclude this frame from measurement and restart the warmup window —
+    /// called on a tier-append / rebuild frame, whose present interval carries
+    /// the GPU-upload cost rather than steady render time.
+    pub fn interrupt(&mut self) {
+        self.window.clear();
+        self.steady_frames = 0;
+        self.reduce_streak = 0;
+        self.restore_streak = 0;
     }
 
     /// Feed one present interval (ms). A gap past the continuity cap restarts
     /// measurement; otherwise it enters the sliding window.
     pub fn observe(&mut self, present_ms: f32) {
         if present_ms > CONTINUITY_CAP_MS {
-            self.window.clear();
+            self.interrupt();
             return;
         }
         if self.window.len() == WINDOW_LEN {
             self.window.pop_front();
         }
         self.window.push_back(present_ms);
+        self.steady_frames = self.steady_frames.saturating_add(1);
     }
 
     /// Advance one frame; return the new K-fraction iff a step was taken.
     ///
-    /// Acts only on a full window (sustained condition) past the direction's
-    /// cooldown, and clears the window after acting so the next decision is
-    /// measured against the post-step frame time — not the pre-step samples
-    /// that triggered it (the key anti-oscillation guard).
+    /// No-op until loaded, warmed up, and the window is full. A step clears the
+    /// window so the next decision is measured against post-step frame time,
+    /// not the pre-step samples that triggered it (the key anti-oscillation
+    /// guard, on top of the sustained-streak confirmation).
     pub fn tick(&mut self) -> Option<f32> {
-        self.frames_since_adjust = self.frames_since_adjust.saturating_add(1);
-        if self.window.len() < WINDOW_LEN {
+        if !self.loaded || self.steady_frames < WARMUP_FRAMES || self.window.len() < WINDOW_LEN {
             return None;
         }
         let p95 = self.p95_ms();
         if p95 > REDUCE_ABOVE_MS && self.quality_frac > MIN_FRAC {
-            if self.frames_since_adjust < REDUCE_COOLDOWN_FRAMES {
-                return None;
+            self.restore_streak = 0;
+            self.reduce_streak += 1;
+            let needed = if self.quality_frac >= 1.0 {
+                FIRST_REDUCE_FRAMES
+            } else {
+                REDUCE_FRAMES
+            };
+            if self.reduce_streak >= needed {
+                return self.commit((self.quality_frac * STEP).max(MIN_FRAC));
             }
-            let new = (self.quality_frac * STEP).max(MIN_FRAC);
-            return self.commit(new);
-        }
-        if p95 < RESTORE_BELOW_MS && self.quality_frac < 1.0 {
-            if self.frames_since_adjust < RESTORE_COOLDOWN_FRAMES {
-                return None;
+        } else if p95 < RESTORE_BELOW_MS && self.quality_frac < 1.0 {
+            self.reduce_streak = 0;
+            self.restore_streak += 1;
+            if self.restore_streak >= RESTORE_FRAMES {
+                return self.commit((self.quality_frac / STEP).min(1.0));
             }
-            let new = (self.quality_frac / STEP).min(1.0);
-            return self.commit(new);
+        } else {
+            self.reduce_streak = 0;
+            self.restore_streak = 0;
         }
         None
     }
@@ -131,7 +181,8 @@ impl AdaptiveLod {
         }
         self.quality_frac = new_frac;
         self.window.clear();
-        self.frames_since_adjust = 0;
+        self.reduce_streak = 0;
+        self.restore_streak = 0;
         Some(new_frac)
     }
 
@@ -165,18 +216,51 @@ mod tests {
     fn headroom_never_reduces() {
         // A strong device holding 60 fps (8 ms present) must stay at K = N.
         let mut lod = AdaptiveLod::new();
+        lod.set_loaded();
         let trace = drive(&mut lod, 8.0, 600);
         assert!(trace.is_empty(), "strong device stepped: {trace:?}");
         assert_eq!(lod.quality_frac(), 1.0);
     }
 
     #[test]
+    fn not_loaded_never_adapts() {
+        // Overloaded but load not reported ⇒ no adaptation at all.
+        let mut lod = AdaptiveLod::new();
+        let trace = drive(&mut lod, 25.0, 2000);
+        assert!(trace.is_empty(), "adapted before load: {trace:?}");
+    }
+
+    #[test]
+    fn warmup_blocks_early_reduction() {
+        // Overloaded, loaded, but only a short post-load window: the warmup
+        // guard + first-reduce streak must both still hold it at full quality.
+        let mut lod = AdaptiveLod::new();
+        lod.set_loaded();
+        let trace = drive(&mut lod, 25.0, WARMUP_FRAMES + 30);
+        assert!(trace.is_empty(), "reduced during warmup: {trace:?}");
+        assert_eq!(lod.quality_frac(), 1.0);
+    }
+
+    #[test]
+    fn interrupt_restarts_warmup() {
+        // A tier append partway through must reset the warmup so the sustained
+        // window has to be re-earned.
+        let mut lod = AdaptiveLod::new();
+        lod.set_loaded();
+        drive(&mut lod, 25.0, WARMUP_FRAMES + FIRST_REDUCE_FRAMES - 20);
+        assert_eq!(lod.quality_frac(), 1.0);
+        lod.interrupt();
+        let trace = drive(&mut lod, 25.0, WARMUP_FRAMES + 30);
+        assert!(trace.is_empty(), "reduced without re-warmup: {trace:?}");
+    }
+
+    #[test]
     fn overload_steps_down_then_settles() {
         // 25 ms present (~40 fps) sustained ⇒ step down toward the floor.
         let mut lod = AdaptiveLod::new();
-        let trace = drive(&mut lod, 25.0, 2000);
+        lod.set_loaded();
+        let trace = drive(&mut lod, 25.0, 3000);
         assert!(!trace.is_empty(), "overload never reduced");
-        // Monotonically decreasing, clamped at the floor, and it stops there.
         assert_eq!(*trace.last().unwrap(), MIN_FRAC);
         for w in trace.windows(2) {
             assert!(w[1] < w[0]);
@@ -189,11 +273,12 @@ mod tests {
     #[test]
     fn recovers_slowly_when_budget_returns() {
         let mut lod = AdaptiveLod::new();
-        drive(&mut lod, 25.0, 2000);
+        lod.set_loaded();
+        drive(&mut lod, 25.0, 3000);
         let reduced = lod.quality_frac();
         assert!(reduced < 1.0);
         // Budget returns (8 ms) ⇒ steps back up to full, and stops at 1.0.
-        let up = drive(&mut lod, 8.0, 4000);
+        let up = drive(&mut lod, 8.0, 6000);
         assert!(!up.is_empty());
         for w in up.windows(2) {
             assert!(w[1] > w[0]);
@@ -206,15 +291,17 @@ mod tests {
         // 16 ms present (right at the 60 fps budget, inside the dead-band):
         // never reduce, never restore.
         let mut lod = AdaptiveLod::new();
+        lod.set_loaded();
         let trace = drive(&mut lod, 16.0, 1000);
         assert!(trace.is_empty(), "dead-band stepped: {trace:?}");
     }
 
     #[test]
     fn idle_gaps_dont_trigger() {
-        // Long gaps (idle wake-ups) clear the window, so no reduction fires
-        // even though each sample is far over budget.
+        // Long gaps (idle wake-ups) restart measurement, so warmup never
+        // completes and no reduction fires.
         let mut lod = AdaptiveLod::new();
+        lod.set_loaded();
         let trace = drive(&mut lod, 500.0, 600);
         assert!(trace.is_empty(), "idle gaps stepped: {trace:?}");
         assert_eq!(lod.quality_frac(), 1.0);
