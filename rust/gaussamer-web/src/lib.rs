@@ -71,8 +71,26 @@ fn query_param_u32(win: &web_sys::Window, key: &str) -> Option<u32> {
 #[wasm_bindgen(start)]
 pub async fn start() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
+    log("gaussamer-web: trace.start_entered");
 
-    let win = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
+    // wasm-bindgen-rayon spawns its worker pool by re-instantiating this
+    // same wasm module inside dedicated workers; each worker's init still
+    // runs `#[wasm_bindgen(start)]`. In a worker `web_sys::window()` is
+    // None, and there's nothing here for a worker to do — the actual
+    // worker entry point is `wbg_rayon_start_worker`, which
+    // `workerHelpers.js` calls right after this returns. Returning an
+    // error here makes the worker's async-start Promise reject; Chrome's
+    // rayon spinlock takes over before the microtask queue processes the
+    // rejection so nothing shows, but Safari 26 fires the rejection first
+    // — killing the worker before it can postMessage('ready'), so the
+    // main thread hangs forever in `Promise.all(workers…'ready')`. Return
+    // Ok early instead so the worker cleanly proceeds into
+    // `wbg_rayon_start_worker`.
+    let Some(win) = web_sys::window() else {
+        log("gaussamer-web: trace.worker_start_return_ok");
+        return Ok(());
+    };
+    log("gaussamer-web: trace.window_ok");
 
     // Spin up the rayon pool BEFORE any rayon work (parse + per-frame cull
     // + per-frame sort are all parallelized through it). Workers are spawned
@@ -87,10 +105,35 @@ pub async fn start() -> Result<(), JsValue> {
     let isolated =
         js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crossOriginIsolated"))
             .map(|v| v.as_bool() == Some(true))?;
-    if isolated {
+
+    // Safari 26.2 hangs inside wasm-bindgen-rayon's pool init — even with
+    // pool_size=1, the worker posts 'ready' but the rayon channel handshake
+    // (Atomics.wait/notify over shared memory) never completes on Safari's
+    // WebKit build. Chrome/WebKit-trunk are unaffected. Skip the pool on
+    // Safari and run rayon's sequential fallback — decode is slower but
+    // rendering (GPU cull+sort path) is thread-independent.
+    //
+    // Detection: real Safari's UA is `... Version/26.x Safari/...` with no
+    // `Chrome/` or `Chromium/` token. Chrome-on-macOS carries `Chrome/`;
+    // Safari Technology Preview (which we do want threads for) carries
+    // `Safari/605...` too, so we key on the `Version/` product token that
+    // ships in shipping Safari only.
+    let is_shipping_safari = win
+        .navigator()
+        .user_agent()
+        .map(|ua| {
+            ua.contains("Version/")
+                && ua.contains("Safari/")
+                && !ua.contains("Chrome/")
+                && !ua.contains("Chromium/")
+        })
+        .unwrap_or(false);
+
+    if isolated && !is_shipping_safari {
         let nav = win.navigator();
         let pool_size = threads_from_query(&win)
             .unwrap_or_else(|| target_pool_size(nav.hardware_concurrency() as u32));
+        log(&format!("gaussamer-web: trace.pool_size_chosen={pool_size}"));
         let pool_start = Instant::now();
         JsFuture::from(init_thread_pool(pool_size)).await?;
         let pool_ms = pool_start.elapsed().as_secs_f64() * 1e3;
@@ -98,6 +141,10 @@ pub async fn start() -> Result<(), JsValue> {
         log(&format!(
             "gaussamer-web: io.pool_size={pool_size} io.pool_init_ms={pool_ms:.1} io.rayon_num_threads={rayon_threads}"
         ));
+    } else if is_shipping_safari {
+        log(
+            "gaussamer-web: shipping Safari detected — skipping rayon pool (Safari 26.2 hangs in wasm-bindgen-rayon Atomics.wait); rendering runs single-threaded",
+        );
     } else {
         log(
             "gaussamer-web: not crossOriginIsolated (COOP/COEP absent — first visit before the isolation service worker activates?); running single-threaded",

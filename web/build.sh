@@ -102,9 +102,53 @@ fi
 # browser tries to fetch `/pkg/` directly and fails with
 # "Failed to fetch dynamically imported module". Rewriting it to the
 # explicit filename is enough.
+#
+# Second patch: serialize the worker spawn. wasm-bindgen-rayon ships a
+# `Promise.all(Array.from({length: N}, async () => new Worker(...)))`
+# — Safari 26 hangs inside `WebAssembly.instantiate` when 8 workers
+# concurrently instantiate the same shared module + memory (single
+# worker is fine; Chrome / WebKit-trunk are unaffected). Rewriting the
+# spawn to a sequential `for` loop that awaits each worker_ready before
+# the next start costs ~a few ms per worker but makes Safari work.
 for f in "$ROOT"/web/pkg/snippets/wasm-bindgen-rayon-*/src/workerHelpers.js; do
   sed -i.bak "s|import('../../..')|import('../../../gaussamer_web.js')|" "$f"
   rm -f "$f.bak"
+  python3 - "$f" <<'PY'
+import re, sys, pathlib
+p = pathlib.Path(sys.argv[1])
+src = p.read_text()
+pattern = re.compile(
+    r'  _workers = await Promise\.all\(\n'
+    r'    Array\.from\(\{ length: builder\.numThreads\(\) \}, async \(\) => \{\n'
+    r'(?:.*\n)*?'
+    r'      const worker = new Worker\(new URL\(\'\./workerHelpers\.js\', import\.meta\.url\), \{\n'
+    r'        type: \'module\'\n'
+    r'      \}\);\n'
+    r'      worker\.postMessage\(workerInit\);\n'
+    r'      await waitForMsgType\(worker, \'wasm_bindgen_worker_ready\'\);\n'
+    r'      return worker;\n'
+    r'    \}\)\n'
+    r'  \);\n'
+)
+replacement = (
+    "  // Serial spawn — Safari 26 hangs inside WebAssembly.instantiate when\n"
+    "  // multiple workers concurrently instantiate the same shared\n"
+    "  // Module + Memory. Awaiting each worker_ready before starting the\n"
+    "  // next adds a few ms per worker but keeps Safari working.\n"
+    "  _workers = [];\n"
+    "  for (let __i = 0; __i < builder.numThreads(); __i++) {\n"
+    "    const worker = new Worker(new URL('./workerHelpers.js', import.meta.url), { type: 'module' });\n"
+    "    worker.postMessage(workerInit);\n"
+    "    await waitForMsgType(worker, 'wasm_bindgen_worker_ready');\n"
+    "    _workers.push(worker);\n"
+    "  }\n"
+)
+new, n = pattern.subn(replacement, src)
+if n != 1:
+    print(f"workerHelpers.js: expected 1 Promise.all block, matched {n}", file=sys.stderr)
+    sys.exit(1)
+p.write_text(new)
+PY
 done
 
 # Run wasm-opt if available. `--enable-threads` is what keeps the atomics
