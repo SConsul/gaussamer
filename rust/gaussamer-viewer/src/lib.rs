@@ -898,8 +898,8 @@ async fn build_state(
         surface_caps.alpha_modes[0]
     };
     boot_log(&format!(
-        "surface format={format:?} alpha_mode={alpha_mode:?} physical={}x{} render={render_w}x{render_h} render_scale={render_scale:.3}",
-        size.width, size.height
+        "surface format={format:?} alpha_mode={alpha_mode:?} caps_alpha_modes={:?} physical={}x{} render={render_w}x{render_h} render_scale={render_scale:.3}",
+        surface_caps.alpha_modes, size.width, size.height
     ));
     let surface_config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,

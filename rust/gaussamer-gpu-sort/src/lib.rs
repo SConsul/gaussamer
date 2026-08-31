@@ -126,15 +126,27 @@ impl GpuRadixSort {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/radix_sort.wgsl").into()),
         });
 
-        let make_pipeline = |entry: &'static str, shift: u32| {
-            let label = format!("{entry}@shift{shift}");
+        // `constants` must be empty for entry points that don't reference
+        // SHIFT (block_scan, bin_scan): Safari 26's WebGPU rejects a
+        // pipeline whose override constants aren't used by its entry point
+        // ("Compute library failed creation"), which invalidates every
+        // command buffer touching the sort and blanks the whole frame.
+        let make_pipeline = |entry: &'static str, shift: Option<u32>| {
+            let label = match shift {
+                Some(shift) => format!("{entry}@shift{shift}"),
+                None => entry.to_string(),
+            };
+            let constants: &[(&str, f64)] = match shift {
+                Some(shift) => &[("SHIFT", shift as f64)],
+                None => &[],
+            };
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(&label),
                 layout: Some(&pipeline_layout),
                 module: &shader,
                 entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[("SHIFT", shift as f64)],
+                    constants,
                     ..Default::default()
                 },
                 cache: None,
@@ -142,19 +154,19 @@ impl GpuRadixSort {
         };
 
         let histogram_pipelines = [
-            make_pipeline("histogram", 0),
-            make_pipeline("histogram", 8),
-            make_pipeline("histogram", 16),
-            make_pipeline("histogram", 24),
+            make_pipeline("histogram", Some(0)),
+            make_pipeline("histogram", Some(8)),
+            make_pipeline("histogram", Some(16)),
+            make_pipeline("histogram", Some(24)),
         ];
         let scatter_pipelines = [
-            make_pipeline("scatter", 0),
-            make_pipeline("scatter", 8),
-            make_pipeline("scatter", 16),
-            make_pipeline("scatter", 24),
+            make_pipeline("scatter", Some(0)),
+            make_pipeline("scatter", Some(8)),
+            make_pipeline("scatter", Some(16)),
+            make_pipeline("scatter", Some(24)),
         ];
-        let block_scan_pipeline = make_pipeline("block_scan", 0);
-        let bin_scan_pipeline = make_pipeline("bin_scan", 0);
+        let block_scan_pipeline = make_pipeline("block_scan", None);
+        let bin_scan_pipeline = make_pipeline("bin_scan", None);
 
         Self {
             histogram_pipelines,
