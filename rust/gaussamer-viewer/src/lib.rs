@@ -35,6 +35,16 @@ pub enum SceneOp {
     /// Replace the whole scene — full rebuild (or fast SH-rest-only swap
     /// when only SH-rest changed). Used by the NGSP streaming swaps.
     Replace(Gaussians),
+    /// Rebuild resources with the given capacity target, seeded with the
+    /// given gaussians. Used by the progressive path's first tier so the
+    /// viewer can be launched with a 1-splat placeholder up front (window
+    /// + WebGPU device + egui / TAB profiler come up while the scene is
+    /// still being fetched) and then re-sized correctly when tier 0
+    /// arrives with the real `num_points`.
+    ReplaceWithCapacity {
+        gaussians: Gaussians,
+        capacity: usize,
+    },
     /// Append a progressive tier's splats to the tail of capacity-built
     /// resources — cheap incremental GPU upload, no rebuild.
     AppendTier(Gaussians),
@@ -898,11 +908,23 @@ async fn build_state(
         surface_caps.alpha_modes[0]
     };
     boot_log(&format!(
-        "surface format={format:?} alpha_mode={alpha_mode:?} caps_alpha_modes={:?} physical={}x{} render={render_w}x{render_h} render_scale={render_scale:.3}",
-        surface_caps.alpha_modes, size.width, size.height
+        "surface format={format:?} alpha_mode={alpha_mode:?} physical={}x{} render={render_w}x{render_h} render_scale={render_scale:.3}",
+        size.width, size.height
     ));
+    // On wasm, add COPY_SRC to the swapchain usage. `RENDER_ATTACHMENT`
+    // alone is enough to draw, but Safari 26.2's WebGPU compositor doesn't
+    // pick up the rendered texture — the canvas stays fully transparent
+    // even though every frame's texel readback shows real pixels.
+    // Configuring the swapchain with COPY_SRC (which forces the driver to
+    // keep the texture in a compositor-visible form) makes Safari present
+    // correctly; Chrome / WebKit-trunk are unaffected by the extra bit.
+    let usage = if cfg!(target_arch = "wasm32") {
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+    } else {
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+    };
     let surface_config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage,
         format,
         width: render_w,
         height: render_h,
@@ -1480,6 +1502,42 @@ fn redraw(state: &mut State) {
                     "tier_append_ms={:.1} loaded={}",
                     t.elapsed().as_secs_f64() * 1e3,
                     state.resources.count(),
+                ));
+            }
+            // Progressive first tier: rebuild resources at the real target
+            // capacity so subsequent AppendTier ops can grow into them.
+            // Mirrors the non-sh_rest branch of Replace but goes through
+            // `build_splats_resources_capacity`.
+            SceneOp::ReplaceWithCapacity {
+                gaussians: new_gaussians,
+                capacity,
+            } => {
+                let mut new_resources = state
+                    .renderer
+                    .build_splats_resources_capacity(&new_gaussians, capacity);
+                new_resources.set_sh_rot_inv(state.sh_rot_inv);
+                new_resources.set_foveated_strength(state.foveated_strength);
+                if let Some(adaptive) = state.adaptive_lod.as_ref() {
+                    new_resources.set_prefix_lod(adaptive.params(new_resources.count()));
+                }
+                #[cfg(target_arch = "wasm32")]
+                if state.adaptive_lod.is_none()
+                    && let Some(params) = prefix_lod_from_query()
+                {
+                    new_resources.set_prefix_lod(params);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if new_resources.uses_gpu_cull() {
+                    new_resources.release_positions();
+                }
+                state.resources = new_resources;
+                state.gaussians = new_gaussians;
+                state.last_cull = None;
+                state.last_cull_importance = 0.0;
+                state.last_cull_view = None;
+                boot_log(&format!(
+                    "scene_swap_ms={:.1} path=capacity capacity={capacity}",
+                    t.elapsed().as_secs_f64() * 1e3,
                 ));
             }
             // NGSP streaming swaps: fast SH-rest-only swap when only

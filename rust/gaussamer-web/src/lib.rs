@@ -71,7 +71,6 @@ fn query_param_u32(win: &web_sys::Window, key: &str) -> Option<u32> {
 #[wasm_bindgen(start)]
 pub async fn start() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
-    log("gaussamer-web: trace.start_entered");
 
     // wasm-bindgen-rayon spawns its worker pool by re-instantiating this
     // same wasm module inside dedicated workers; each worker's init still
@@ -87,10 +86,8 @@ pub async fn start() -> Result<(), JsValue> {
     // Ok early instead so the worker cleanly proceeds into
     // `wbg_rayon_start_worker`.
     let Some(win) = web_sys::window() else {
-        log("gaussamer-web: trace.worker_start_return_ok");
         return Ok(());
     };
-    log("gaussamer-web: trace.window_ok");
 
     // Spin up the rayon pool BEFORE any rayon work (parse + per-frame cull
     // + per-frame sort are all parallelized through it). Workers are spawned
@@ -133,7 +130,6 @@ pub async fn start() -> Result<(), JsValue> {
         let nav = win.navigator();
         let pool_size = threads_from_query(&win)
             .unwrap_or_else(|| target_pool_size(nav.hardware_concurrency() as u32));
-        log(&format!("gaussamer-web: trace.pool_size_chosen={pool_size}"));
         let pool_start = Instant::now();
         JsFuture::from(init_thread_pool(pool_size)).await?;
         let pool_ms = pool_start.elapsed().as_secs_f64() * 1e3;
@@ -553,15 +549,21 @@ async fn read_chunk<'a>(
     Ok(Some(copy_uint8_array_into(&value, scratch)))
 }
 
-/// Stream an importance-ordered progressive `NGPR` (`.pspz`) scene:
-/// render the first tier (~6 % of splats — a complete coarse scene) on
-/// glass, then push each later tier's delta through the [`SceneUpdate`]
-/// queue so the viewer densifies tier by tier. The progressive-JPEG
-/// analog: coarse whole scene fast, sharpening as bytes arrive.
-/// [`pspz::StreamingDecoder`] overlaps each tier's ZSTD decompression
-/// with its network arrival, so a tier is renderable roughly one
-/// decompress-time sooner than the old buffer-whole-tier-then-decode
-/// pattern.
+/// Stream an importance-ordered progressive `NGPR` (`.pspz`) scene.
+///
+/// The viewer opens **before** any tier decodes: an empty 1-splat
+/// placeholder + a `SceneUpdate` queue lets `winit` create the canvas /
+/// egui / TAB profiler as soon as the WebGPU device is ready, instead
+/// of blocking on ZSTD decompression of tier 0 (which is hundreds of
+/// milliseconds on Safari's single-threaded fallback). A background
+/// task then drains the network stream and pushes:
+///   * tier 0 as [`SceneOp::ReplaceWithCapacity`] — rebuilds GPU buffers
+///     at the real `num_points` (learned from the pspz header),
+///   * every later tier as [`SceneOp::AppendTier`] — cheap tail-appends
+///     into the pre-sized buffers.
+/// The progressive-JPEG analog: coarse whole scene fast, sharpening as
+/// bytes arrive. [`pspz::StreamingDecoder`] overlaps each tier's ZSTD
+/// decompression with its network arrival.
 async fn launch_progressive(
     resp: Response,
     transform: glam::Mat4,
@@ -574,63 +576,44 @@ async fn launch_progressive(
         .body()
         .ok_or_else(|| JsValue::from_str("response has no body"))?;
     let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into()?;
-    let mut scratch: Vec<u8> = Vec::with_capacity(1 << 16);
-    let mut decoder = pspz::StreamingDecoder::new();
-    let mut bytes_received: u64 = 0;
 
-    // Phase 1: drain until tier 0 decodes. A single chunk can carry the
-    // header AND several small tiers, so keep any tiers past 0 for the
-    // update queue below.
-    let mut num_points = 0usize;
-    let mut g0: Option<gaussamer_types::Gaussians> = None;
-    let mut early_tiers: Vec<gaussamer_types::Gaussians> = Vec::new();
-    while g0.is_none() {
-        let chunk = read_chunk(&reader, &mut scratch)
-            .await?
-            .ok_or_else(|| JsValue::from_str("stream ended before first tier"))?;
-        bytes_received += chunk.len() as u64;
-        for ev in decoder.extend(chunk) {
-            match ev {
-                pspz::StreamEvent::Header(h) => num_points = h.num_points,
-                pspz::StreamEvent::TierReady {
-                    index,
-                    mut gaussians,
-                } => {
-                    if transform != glam::Mat4::IDENTITY {
-                        gaussamer_io::apply_transform(&mut gaussians, &transform);
-                    }
-                    if index == 0 {
-                        g0 = Some(gaussians);
-                    } else {
-                        early_tiers.push(gaussians);
-                    }
-                }
-            }
+    // Launch the viewer immediately with an 8-splat placeholder;
+    // the background task below fills it in as tiers decode.
+    // `with_capacity(8)` puts the initial resources on the capacity path
+    // (8-splat buffers) so the first `ReplaceWithCapacity` swap has
+    // matching resource shape and later `AppendTier`s just work. The
+    // placeholder is the 8 corners of a unit cube around the origin, all
+    // fully transparent — invisible but gives `Bbox` a non-degenerate
+    // volume so both `Bbox::from_positions_robust` and the depth-range
+    // assert in `cull_split_opt` pass during initial camera setup.
+    let placeholder = {
+        let mut positions = Vec::with_capacity(8);
+        for i in 0..8u32 {
+            positions.push(glam::Vec3::new(
+                if i & 1 == 0 { -1.0 } else { 1.0 },
+                if i & 2 == 0 { -1.0 } else { 1.0 },
+                if i & 4 == 0 { -1.0 } else { 1.0 },
+            ));
         }
-    }
-    let g0 = g0.unwrap();
-    let first_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
-    log(&format!(
-        "gaussamer-web: io.first_renderable_ms={first_ms:.1} progressive.tier0_splats={} of {num_points} pre_viewer_ms={:.1}",
-        g0.count(),
-        start.elapsed().as_secs_f64() * 1e3,
-    ));
-    let mut io = IoTimings::new();
-    io.fetch_ms = Some(first_ms);
-
-    // `with_capacity` tells the viewer to pre-size GPU buffers for the
-    // full splat count, so each tier appends into the tail (no rebuild).
-    let pending = gaussamer_viewer::SceneUpdate::with_capacity(num_points);
+        gaussamer_types::Gaussians::new(
+            vec![0.0; 8],
+            positions,
+            vec![[0.0, 0.0, 0.0, 1.0]; 8],
+            vec![glam::Vec3::splat(-10.0); 8],
+            vec![glam::Vec3::ZERO; 8],
+            gaussamer_types::ShDegree::new(0),
+            Vec::new(),
+        )
+    };
+    let pending = gaussamer_viewer::SceneUpdate::with_capacity(8);
     let pending_for_task = pending.clone();
-    for g in early_tiers {
-        pending.push(gaussamer_viewer::SceneOp::AppendTier(g));
-    }
 
-    // Phase 2: keep feeding the decoder; each remaining tier arrives as
-    // an independent delta the viewer appends.
     wasm_bindgen_futures::spawn_local(async move {
-        let mut decoder = decoder;
-        let mut scratch = scratch;
+        let mut scratch: Vec<u8> = Vec::with_capacity(1 << 16);
+        let mut decoder = pspz::StreamingDecoder::new();
+        let mut bytes_received: u64 = 0;
+        let mut num_points: usize = 0;
+        let mut first_renderable_logged = false;
         while !decoder.is_done() {
             let chunk = match read_chunk(&reader, &mut scratch).await {
                 Ok(Some(c)) => c,
@@ -646,8 +629,12 @@ async fn launch_progressive(
             bytes_received += chunk.len() as u64;
             for ev in decoder.extend(chunk) {
                 match ev {
-                    pspz::StreamEvent::Header(_) => {
-                        unreachable!("header event after tier 0 decoded")
+                    pspz::StreamEvent::Header(h) => {
+                        num_points = h.num_points;
+                        log(&format!(
+                            "gaussamer-web: progressive.header_ms={:.1} num_points={num_points}",
+                            fetch_start.elapsed().as_secs_f64() * 1e3,
+                        ));
                     }
                     pspz::StreamEvent::TierReady {
                         index,
@@ -657,11 +644,25 @@ async fn launch_progressive(
                             gaussamer_io::apply_transform(&mut gaussians, &transform);
                         }
                         let tm = fetch_start.elapsed().as_secs_f64() * 1e3;
-                        log(&format!(
-                            "gaussamer-web: progressive.tier{index}_ms={tm:.1} tier_splats={}",
-                            gaussians.count()
-                        ));
-                        pending_for_task.push(gaussamer_viewer::SceneOp::AppendTier(gaussians));
+                        let n = gaussians.count();
+                        if index == 0 {
+                            if !first_renderable_logged {
+                                log(&format!(
+                                    "gaussamer-web: io.first_renderable_ms={tm:.1} progressive.tier0_splats={n} of {num_points} pre_viewer_ms={:.1}",
+                                    start.elapsed().as_secs_f64() * 1e3,
+                                ));
+                                first_renderable_logged = true;
+                            }
+                            pending_for_task.push(gaussamer_viewer::SceneOp::ReplaceWithCapacity {
+                                gaussians,
+                                capacity: num_points,
+                            });
+                        } else {
+                            log(&format!(
+                                "gaussamer-web: progressive.tier{index}_ms={tm:.1} tier_splats={n}"
+                            ));
+                            pending_for_task.push(gaussamer_viewer::SceneOp::AppendTier(gaussians));
+                        }
                     }
                 }
             }
@@ -671,8 +672,9 @@ async fn launch_progressive(
         log(&format!("gaussamer-web: progressive.done_ms={done_ms:.1}"));
     });
 
+    let io = IoTimings::new();
     gaussamer_viewer::run_app_with_options(
-        g0,
+        placeholder,
         transform.inverse(),
         io,
         bench,
