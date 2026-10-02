@@ -17,7 +17,7 @@ exclude = ["pspz", "spz4"]
 resolver = "2"
 
 [workspace.package]
-authors = ["Sarthak <sarthak@maticrobots.com>"]
+authors = ["Sarthak Consul <sarthakconsul@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SConsul/gaussamer"

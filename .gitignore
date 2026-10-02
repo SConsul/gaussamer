@@ -12,6 +12,9 @@ rust/pspz/
 CLAUDE.md
 **/.claude
 
+# dev
+linting/
+
 # data
 data/
 scratch/
