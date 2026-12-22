@@ -1,4 +1,4 @@
-# gaussamer-viewer in the browser
+# gaussamer in the browser
 
 WebGPU-only. Tested in Chrome 113+ / Edge 113+ / Safari Tech Preview / Firefox Nightly with `dom.webgpu.enabled`.
 
@@ -43,7 +43,7 @@ Native builds use the same feature names directly:
 
 ```sh
 cd rust && cargo run -p gaussamer-bench --release --features gpu-cull -- <scenes>
-cd rust && cargo run -p gaussamer-viewer --release --features gpu-cull -- <scene>
+cd rust && cargo run -p gaussamer --release --features gpu-cull -- <scene>
 ```
 
 Numeric tuning knobs that can't be expressed as features stay as env

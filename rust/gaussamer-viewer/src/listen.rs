@@ -60,17 +60,17 @@ fn try_read_gaussians(stream: &mut impl Read) -> Option<Gaussians> {
 
 pub fn spawn_listener(addr: &str, scene_update: SceneUpdate) {
     let listener = TcpListener::bind(addr).unwrap();
-    eprintln!("gaussamer-viewer: listening on {addr}");
+    eprintln!("gaussamer: listening on {addr}");
     std::thread::Builder::new()
         .name("ipc-listener".into())
         .spawn(move || {
             for conn in listener.incoming() {
                 let mut stream = conn.unwrap();
-                eprintln!("gaussamer-viewer: client connected");
+                eprintln!("gaussamer: client connected");
                 while let Some(gaussians) = try_read_gaussians(&mut stream) {
                     scene_update.push(crate::SceneOp::Replace(gaussians));
                 }
-                eprintln!("gaussamer-viewer: client disconnected");
+                eprintln!("gaussamer: client disconnected");
             }
         })
         .unwrap();

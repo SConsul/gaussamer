@@ -2,7 +2,7 @@
 """Live viewer demo: spawn a viewer window and push scene updates in a loop.
 
 Build first:
-    cd rust && cargo build -p gaussamer-viewer -r
+    cd rust && cargo build -p gaussamer -r
     cd rust/gaussamer-py && maturin develop --release
 
 Run:
@@ -51,7 +51,7 @@ def main(scene_path: str) -> None:
 
     # For this demo, load via from_path and read back via ply.
     # In a training loop you'd already have numpy/torch tensors.
-    print("launching viewer (cargo build -p gaussamer-viewer -r must be done)")
+    print("launching viewer (cargo build -p gaussamer -r must be done)")
     viewer = gaussamer.Viewer()
     print("viewer launched, sending initial scene...")
 

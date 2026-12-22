@@ -1,7 +1,7 @@
 # gaussamer — Python bindings
 
 Renders gaussian-splat scenes from Python via the same WGSL/wgpu backend as
-`gaussamer-viewer` and `gaussamer-bench`.
+`gaussamer` and `gaussamer-bench`.
 
 ## Build
 

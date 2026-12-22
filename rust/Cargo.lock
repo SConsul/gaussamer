@@ -904,6 +904,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "gaussamer"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "gaussamer-io",
+ "gaussamer-render",
+ "gaussamer-types",
+ "glam",
+ "pollster",
+ "vor",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "gaussamer-bench"
 version = "0.1.0"
 dependencies = [
@@ -999,37 +1021,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "gaussamer-viewer"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "gaussamer-io",
- "gaussamer-render",
- "gaussamer-types",
- "glam",
- "pollster",
- "vor",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
- "wgpu",
- "winit",
-]
-
-[[package]]
 name = "gaussamer-web"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "futures-channel",
+ "gaussamer",
  "gaussamer-io",
  "gaussamer-render",
  "gaussamer-types",
- "gaussamer-viewer",
  "glam",
  "js-sys",
  "pspz",

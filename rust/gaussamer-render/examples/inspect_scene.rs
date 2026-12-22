@@ -1,7 +1,5 @@
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/Users/sarthak/gaussamer/data/sutro_tower.ply".to_string());
+    let path = std::env::args().nth(1).unwrap();
     let g = gaussamer_io::read_scene(std::path::Path::new(&path));
     println!("count: {}", g.count());
     let raw = gaussamer_render::Bbox::from_positions(&g.positions);

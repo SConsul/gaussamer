@@ -498,7 +498,7 @@ pub struct App {
     sh_rot_inv: Mat4,
     state: Option<State>,
     /// Pre-populated IO timings from the launcher (gaussamer-web fills in
-    /// fetch/parse; gaussamer-serve / gaussamer-viewer pass empty).
+    /// fetch/parse; gaussamer-serve / gaussamer pass empty).
     io_seed: IoTimings,
     /// `Some` when the launcher requested headless bench mode.
     bench: Option<BenchSpec>,
@@ -639,13 +639,13 @@ pub fn run_app_with_options(
 #[cfg(target_arch = "wasm32")]
 fn boot_log(msg: &str) {
     web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(
-        "gaussamer-viewer: {msg}"
+        "gaussamer: {msg}"
     )));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn boot_log(msg: &str) {
-    eprintln!("gaussamer-viewer: {msg}");
+    eprintln!("gaussamer: {msg}");
 }
 
 async fn build_state(
@@ -861,7 +861,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = WindowAttributes::default()
-            .with_title("gaussamer-viewer")
+            .with_title("gaussamer")
             .with_inner_size(LogicalSize::new(1280, 720));
         #[cfg(target_arch = "wasm32")]
         let attrs = {
@@ -1218,10 +1218,10 @@ fn print_camera_sidecar(state: &State) {
     );
     #[cfg(target_arch = "wasm32")]
     web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(
-        "gaussamer-viewer: camera sidecar dump\n{block}"
+        "gaussamer: camera sidecar dump\n{block}"
     )));
     #[cfg(not(target_arch = "wasm32"))]
-    eprintln!("gaussamer-viewer: camera sidecar dump\n{block}");
+    eprintln!("gaussamer: camera sidecar dump\n{block}");
 }
 
 fn redraw(state: &mut State) {

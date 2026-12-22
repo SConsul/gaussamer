@@ -3,6 +3,7 @@ authors.workspace = true
 edition.workspace = true
 license.workspace = true
 name = "gaussamer-web"
+publish = false
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -18,10 +19,10 @@ crate-type = ["cdylib", "rlib"]
 # build script enabled.
 [features]
 default = []
-gpu-sort = ["gaussamer-render/gpu-sort", "gaussamer-viewer/gpu-sort"]
-gpu-cull = ["gaussamer-render/gpu-cull", "gaussamer-viewer/gpu-cull"]
-tile-raster = ["gaussamer-render/tile-raster", "gaussamer-viewer/tile-raster"]
-lod = ["gaussamer-render/lod", "gaussamer-viewer/lod"]
+gpu-sort = ["gaussamer-render/gpu-sort", "gaussamer/gpu-sort"]
+gpu-cull = ["gaussamer-render/gpu-cull", "gaussamer/gpu-cull"]
+tile-raster = ["gaussamer-render/tile-raster", "gaussamer/tile-raster"]
+lod = ["gaussamer-render/lod", "gaussamer/lod"]
 
 [dependencies]
 
@@ -31,11 +32,11 @@ futures-channel.workspace = true
 glam.workspace = true
 gaussamer-io.workspace = true
 # gaussamer-render listed as a direct dep (in addition to its transitive
-# pull-in via gaussamer-viewer) so that the `[features]` passthrough below
+# pull-in via gaussamer) so that the `[features]` passthrough below
 # can target it — Cargo features can only forward to direct dependencies.
 gaussamer-render.workspace = true
 gaussamer-types.workspace = true
-gaussamer-viewer.workspace = true
+gaussamer.workspace = true
 js-sys.workspace = true
 pspz.workspace = true
 spz4.workspace = true

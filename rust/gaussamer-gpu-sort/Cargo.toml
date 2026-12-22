@@ -1,5 +1,6 @@
 [package]
 authors.workspace = true
+description = "GPU radix sort for wgpu without subgroup operations"
 edition.workspace = true
 license.workspace = true
 name = "gaussamer-gpu-sort"

@@ -39,7 +39,7 @@ fn threads_from_query(win: &web_sys::Window) -> Option<usize> {
 }
 
 /// Bench mode: `?bench=1[&warmup=N][&timed=M]`. Drives a fixed orbit-yaw
-/// trajectory inside `gaussamer-viewer` and emits `bench.*` console.log lines
+/// trajectory inside `gaussamer` and emits `bench.*` console.log lines
 /// once the timed range completes. The defaults match `gaussamer_viewer::BenchSpec`.
 fn bench_from_query(win: &web_sys::Window) -> Option<gaussamer_viewer::BenchSpec> {
     if query_param_u32(win, "bench")? == 0 {
@@ -460,7 +460,7 @@ async fn launch_streaming(
         pending_for_task.push(gaussamer_viewer::SceneOp::Replace(full_g));
     });
 
-    // Hand the partial to the viewer NOW. `gaussamer-viewer` is
+    // Hand the partial to the viewer NOW. `gaussamer` is
     // fire-and-forget on wasm — control returns to `start()` (which
     // ends) and the spawned task above keeps draining the network in
     // the background.

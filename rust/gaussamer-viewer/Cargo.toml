@@ -1,8 +1,12 @@
 [package]
 authors.workspace = true
+categories = ["graphics", "rendering", "visualization"]
+description = "Gaussian splat viewer built on wgpu"
 edition.workspace = true
+keywords = ["3dgs", "gaussian-splatting", "viewer", "webgpu", "wgpu"]
 license.workspace = true
-name = "gaussamer-viewer"
+name = "gaussamer"
+readme = "../../README.md"
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -23,7 +27,7 @@ name = "gaussamer_viewer"
 path = "src/lib.rs"
 
 [[bin]]
-name = "gaussamer-viewer"
+name = "gaussamer"
 path = "src/main.rs"
 
 [dependencies]

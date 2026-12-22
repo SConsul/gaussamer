@@ -82,7 +82,7 @@ fn send_gaussians(
 #[pymethods]
 impl Viewer {
     #[new]
-    #[pyo3(signature = (viewer_bin="gaussamer-viewer", port=9876))]
+    #[pyo3(signature = (viewer_bin="gaussamer", port=9876))]
     fn new(viewer_bin: &str, port: u16) -> Self {
         let addr = format!("127.0.0.1:{port}");
         let process = Command::new(viewer_bin)

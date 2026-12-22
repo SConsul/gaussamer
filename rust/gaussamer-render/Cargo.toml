@@ -1,7 +1,9 @@
 [package]
 authors.workspace = true
+description = "Gaussian splat renderer built on wgpu"
 edition.workspace = true
-license.workspace = true
+# AND Apache-2.0: src/vendored_wgpu_sort.rs and its shader come from web-splat.
+license = "(MIT OR Apache-2.0) AND Apache-2.0"
 name = "gaussamer-render"
 repository.workspace = true
 rust-version.workspace = true

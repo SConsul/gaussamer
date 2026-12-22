@@ -26,7 +26,7 @@ fn main() {
     } else {
         assert!(
             listen_addr.is_some(),
-            "usage: gaussamer-viewer <scene> [--listen <addr>]"
+            "usage: gaussamer <scene> [--listen <addr>]"
         );
         let empty = gaussamer_types::Gaussians::new(
             vec![0.0],

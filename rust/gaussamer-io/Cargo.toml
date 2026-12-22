@@ -1,5 +1,6 @@
 [package]
 authors.workspace = true
+description = "Gaussian splat loaders for PLY, .splat, SPZ v4 and PSPZ"
 edition.workspace = true
 license.workspace = true
 name = "gaussamer-io"

@@ -1,5 +1,5 @@
 /// IO + startup timings populated by app entry points (gaussamer-web,
-/// gaussamer-viewer). Every field is optional so callers fill only
+/// gaussamer). Every field is optional so callers fill only
 /// what their platform can measure. Native CLIs `Display` it as
 /// `key: value` lines; gaussamer-web `console.log`s it as
 /// `gaussamer-web: io.<key>=<value>` so a browser test can grep.
