@@ -19,6 +19,8 @@ jobs:
         with:
           command: sdist
           args: --out dist
+          # 1.17.0 hangs building the sdist.
+          maturin-version: v1.17.1
           working-directory: rust/gaussamer-py
       - uses: actions/upload-artifact@v4
         with:
@@ -50,6 +52,9 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist
           manylinux: auto
+          maturin-version: v1.17.1
+          # Rust 1.101 crashes compiling the numpy crate on Windows.
+          rust-toolchain: "1.96"
           working-directory: rust/gaussamer-py
       - uses: actions/upload-artifact@v4
         with:
