@@ -67,6 +67,9 @@ pub fn spawn_listener(addr: &str, scene_update: SceneUpdate) {
             for conn in listener.incoming() {
                 let mut stream = conn.unwrap();
                 eprintln!("gaussamer: client connected");
+                if let Some(gaussians) = try_read_gaussians(&mut stream) {
+                    scene_update.push(crate::SceneOp::Open(gaussians));
+                }
                 while let Some(gaussians) = try_read_gaussians(&mut stream) {
                     scene_update.push(crate::SceneOp::Replace(gaussians));
                 }

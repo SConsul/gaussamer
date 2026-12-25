@@ -28,12 +28,13 @@ fn main() {
             listen_addr.is_some(),
             "usage: gaussamer <scene> [--listen <addr>]"
         );
+        // Two splats, because the camera distance scales with the scene's extent.
         let empty = gaussamer_types::Gaussians::new(
-            vec![0.0],
-            vec![glam::Vec3::ZERO],
-            vec![[1.0, 0.0, 0.0, 0.0]],
-            vec![glam::Vec3::splat(0.001)],
-            vec![glam::Vec3::ZERO],
+            vec![0.0; 2],
+            vec![glam::Vec3::NEG_ONE, glam::Vec3::ONE],
+            vec![[1.0, 0.0, 0.0, 0.0]; 2],
+            vec![glam::Vec3::splat(0.001); 2],
+            vec![glam::Vec3::ZERO; 2],
             gaussamer_types::ShDegree::new(0),
             vec![],
         );

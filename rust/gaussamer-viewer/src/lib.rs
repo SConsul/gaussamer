@@ -29,6 +29,8 @@ mod io_timings;
 
 /// A queued scene refinement applied by the viewer's redraw.
 pub enum SceneOp {
+    /// Replace the whole scene and frame the camera on it.
+    Open(Gaussians),
     /// Replace the whole scene — full rebuild (or fast SH-rest-only swap
     /// when only SH-rest changed). Used by the NGSP streaming swaps.
     Replace(Gaussians),
@@ -1224,6 +1226,35 @@ fn print_camera_sidecar(state: &State) {
     eprintln!("gaussamer: camera sidecar dump\n{block}");
 }
 
+/// NGSP streaming swaps: fast SH-rest-only swap when only SH-rest changed,
+/// else a full rebuild.
+fn replace_scene(state: &mut State, new_gaussians: Gaussians, start: Instant) {
+    let sh_rest_only = state.gaussians.positions.len() == new_gaussians.positions.len()
+        && state.gaussians.sh_degree.get() < new_gaussians.sh_degree.get()
+        && !new_gaussians.sh_rest.is_empty();
+    if sh_rest_only {
+        state.renderer.swap_sh_rest(
+            &mut state.resources,
+            &new_gaussians.sh_rest,
+            new_gaussians.sh_degree,
+        );
+    } else {
+        let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
+        new_resources.set_sh_rot_inv(state.sh_rot_inv);
+        new_resources.set_foveated_strength(state.foveated_strength);
+        state.resources = new_resources;
+    }
+    state.gaussians = new_gaussians;
+    state.last_cull = None;
+    state.last_cull_importance = 0.0;
+    state.last_cull_view = None;
+    boot_log(&format!(
+        "scene_swap_ms={:.1} path={}",
+        start.elapsed().as_secs_f64() * 1e3,
+        if sh_rest_only { "sh_rest_only" } else { "full" },
+    ));
+}
+
 fn redraw(state: &mut State) {
     let frame_start = Instant::now();
 
@@ -1257,34 +1288,14 @@ fn redraw(state: &mut State) {
                     state.resources.count(),
                 ));
             }
-            // NGSP streaming swaps: fast SH-rest-only swap when only
-            // SH-rest changed, else a full rebuild.
-            SceneOp::Replace(new_gaussians) => {
-                let sh_rest_only = state.gaussians.positions.len() == new_gaussians.positions.len()
-                    && state.gaussians.sh_degree.get() < new_gaussians.sh_degree.get()
-                    && !new_gaussians.sh_rest.is_empty();
-                if sh_rest_only {
-                    state.renderer.swap_sh_rest(
-                        &mut state.resources,
-                        &new_gaussians.sh_rest,
-                        new_gaussians.sh_degree,
-                    );
-                } else {
-                    let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
-                    new_resources.set_sh_rot_inv(state.sh_rot_inv);
-                    new_resources.set_foveated_strength(state.foveated_strength);
-                    state.resources = new_resources;
-                }
-                state.gaussians = new_gaussians;
-                state.last_cull = None;
-                state.last_cull_importance = 0.0;
-                state.last_cull_view = None;
-                boot_log(&format!(
-                    "scene_swap_ms={:.1} path={}",
-                    t.elapsed().as_secs_f64() * 1e3,
-                    if sh_rest_only { "sh_rest_only" } else { "full" },
-                ));
+            SceneOp::Open(new_gaussians) => {
+                let bbox = Bbox::from_positions_robust(&new_gaussians.positions);
+                state.bbox_diag = bbox.diag();
+                state.orbit = Orbit::from_bbox(&bbox, None);
+                state.initial_orbit = state.orbit;
+                replace_scene(state, new_gaussians, t);
             }
+            SceneOp::Replace(new_gaussians) => replace_scene(state, new_gaussians, t),
         }
     }
 
