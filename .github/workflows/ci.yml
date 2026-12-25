@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  viewer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # Build against the released codecs instead of the local sibling clones.
+      - run: perl -ni -e "print unless /^(pspz|spz4) = . path/" rust/Cargo.toml
+      - run: cargo build -p gaussamer -p gaussamer-io
+        working-directory: rust
