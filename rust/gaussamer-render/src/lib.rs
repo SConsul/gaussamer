@@ -639,12 +639,17 @@ impl Renderer {
             && gpu_path_enabled("GSPLAT_GPU_CULL");
         #[cfg(target_arch = "wasm32")]
         let gpu_cull_on = gpu_sorter.is_some() && cfg!(feature = "gpu-cull");
-        let gpu_cull = gpu_cull_on.then(|| build_gpu_cull(&device));
         #[cfg(not(target_arch = "wasm32"))]
-        let occlusion = occlusion::requested().map(|mode| {
-            assert!(gpu_cull.is_some());
-            occlusion::Occlusion::new(&device, mode)
+        let occlusion = occlusion::requested().then(|| {
+            assert!(gpu_cull_on);
+            occlusion::Occlusion::new(&device)
         });
+        // The occlusion passes project every candidate themselves.
+        #[cfg(not(target_arch = "wasm32"))]
+        let exact_reject = occlusion.is_none();
+        #[cfg(target_arch = "wasm32")]
+        let exact_reject = true;
+        let gpu_cull = gpu_cull_on.then(|| build_gpu_cull(&device, exact_reject));
 
         // Tile-raster path. Composes on top of gpu-cull by consuming its
         // depth-sorted visible-splat list into a per-tile binning +
@@ -870,6 +875,7 @@ impl Renderer {
                 &self.queue,
                 cull,
                 &ubo,
+                &gbuf,
                 &pos_buf,
                 &cpu_cull_proxy,
                 count as u32,
@@ -953,11 +959,18 @@ impl Renderer {
             let cull = gpu_cull_bind_group(
                 &self.device,
                 self.gpu_cull.as_ref().unwrap(),
-                &ubo,
-                &pos_buf,
-                cull_stuff,
-                sort_stuff,
-                &candidates,
+                [
+                    &ubo,
+                    &pos_buf,
+                    &cull_stuff.cull_proxy_buf,
+                    &candidates.keys,
+                    &candidates.values,
+                    &candidates.args,
+                    &cull_stuff.params_buf,
+                    sort_stuff.uniforms_buffer(),
+                    &cull_stuff.sort_dispatch_args_buf,
+                    &gbuf,
+                ],
             );
             occlusion.build_stuff(
                 &self.device,
@@ -1157,6 +1170,7 @@ impl Renderer {
                 &self.queue,
                 cull,
                 &ubo,
+                &gbuf,
                 &pos_buf,
                 &cpu_cull_proxy,
                 n0 as u32,
@@ -2896,8 +2910,18 @@ fn build_profile_pipeline(
     ProfilePipeline { layout, pipeline }
 }
 
-fn build_gpu_cull(device: &wgpu::Device) -> GpuCull {
-    let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/gpu_cull.wgsl"));
+fn build_gpu_cull(device: &wgpu::Device, exact_reject: bool) -> GpuCull {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gpu_cull"),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("shaders/projection.wgsl"),
+                "\n",
+                include_str!("shaders/gpu_cull.wgsl"),
+            )
+            .into(),
+        ),
+    });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gpu_cull.bind_group_layout"),
         entries: &[
@@ -2912,7 +2936,7 @@ fn build_gpu_cull(device: &wgpu::Device) -> GpuCull {
                 },
                 count: None,
             },
-            // 1: gaussians (read)
+            // 1: positions (read)
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -3000,6 +3024,17 @@ fn build_gpu_cull(device: &wgpu::Device) -> GpuCull {
                 },
                 count: None,
             },
+            // 9: gaussians (read)
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3007,20 +3042,26 @@ fn build_gpu_cull(device: &wgpu::Device) -> GpuCull {
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let mk = |entry: &'static str, label: &str| {
+    let mk = |entry: &'static str, constants: &[(&str, f64)]| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
+            label: Some(entry),
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some(entry),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
             cache: None,
         })
     };
     GpuCull {
-        init_pipeline: mk("init", "gpu_cull.init"),
-        cull_pipeline: mk("cull", "gpu_cull.cull"),
-        finalize_pipeline: mk("finalize", "gpu_cull.finalize"),
+        init_pipeline: mk("init", &[]),
+        cull_pipeline: mk(
+            "cull",
+            &[("EXACT_REJECT", f64::from(u8::from(exact_reject)))],
+        ),
+        finalize_pipeline: mk("finalize", &[]),
         layout,
     }
 }
@@ -3031,6 +3072,7 @@ fn build_gpu_cull_stuff(
     queue: &wgpu::Queue,
     cull: &GpuCull,
     ubo: &wgpu::Buffer,
+    gbuf: &wgpu::Buffer,
     pos_buf: &wgpu::Buffer,
     cpu_cull_proxy: &[[f32; 2]],
     num_splats: u32,
@@ -3076,48 +3118,22 @@ fn build_gpu_cull_stuff(
         // COPY_DST so `append_tier` can bump `num_splats` on progressive loads.
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("gpu_cull.bind_group"),
-        layout: &cull.layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ubo.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: pos_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: cull_proxy_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: sort_stuff.keys_a.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: sort_stuff.values_a.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: indirect_args_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: params_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: sort_stuff.uniforms_buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: sort_dispatch_args_buf.as_entire_binding(),
-            },
+    let bind_group = gpu_cull_bind_group(
+        device,
+        cull,
+        [
+            ubo,
+            pos_buf,
+            &cull_proxy_buf,
+            &sort_stuff.keys_a,
+            &sort_stuff.values_a,
+            &indirect_args_buf,
+            &params_buf,
+            sort_stuff.uniforms_buffer(),
+            &sort_dispatch_args_buf,
+            gbuf,
         ],
-    });
+    );
     GpuCullStuff {
         cull_proxy_buf,
         indirect_args_buf,
@@ -3128,28 +3144,12 @@ fn build_gpu_cull_stuff(
     }
 }
 
-/// Frustum-cull bind group that writes to `candidates` instead of the sort's inputs.
-#[cfg(not(target_arch = "wasm32"))]
+/// `buffers` are in binding order.
 fn gpu_cull_bind_group(
     device: &wgpu::Device,
     cull: &GpuCull,
-    ubo: &wgpu::Buffer,
-    pos_buf: &wgpu::Buffer,
-    stuff: &GpuCullStuff,
-    sort_stuff: &gaussamer_gpu_sort::SortBuffers,
-    candidates: &occlusion::Candidates,
+    buffers: [&wgpu::Buffer; 10],
 ) -> wgpu::BindGroup {
-    let buffers = [
-        ubo,
-        pos_buf,
-        &stuff.cull_proxy_buf,
-        &candidates.keys,
-        &candidates.values,
-        &candidates.args,
-        &stuff.params_buf,
-        sort_stuff.uniforms_buffer(),
-        &stuff.sort_dispatch_args_buf,
-    ];
     let entries = (0..)
         .zip(buffers)
         .map(|(binding, buffer)| wgpu::BindGroupEntry {
@@ -3158,7 +3158,7 @@ fn gpu_cull_bind_group(
         })
         .collect::<Vec<_>>();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("gpu_cull.candidates"),
+        label: Some("gpu_cull.bind_group"),
         layout: &cull.layout,
         entries: &entries,
     })

@@ -12,19 +12,11 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const OCCLUDER_SCALE: u32 = 4;
 const WORKGROUP: u32 = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
-    /// Applies the vertex shader's rejects before the sort, with no occlusion test.
-    Exact,
-    Occlude,
-}
-
-/// `GSPLAT_OCCLUSION=1` occludes, `exact` only applies the exact rejects; unset disables both.
-pub(crate) fn requested() -> Option<Mode> {
+/// `GSPLAT_OCCLUSION=1` opts in; unset or `0` leaves occlusion culling off.
+pub(crate) fn requested() -> bool {
     match std::env::var("GSPLAT_OCCLUSION").as_deref() {
-        Ok("1") => Some(Mode::Occlude),
-        Ok("exact") => Some(Mode::Exact),
-        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
         other @ (Ok(_) | Err(std::env::VarError::NotUnicode(_))) => {
             panic!("GSPLAT_OCCLUSION: {other:?}")
         }
@@ -37,7 +29,6 @@ pub(crate) struct Occlusion {
     draw: wgpu::RenderPipeline,
     draw_layout: wgpu::BindGroupLayout,
     fine_tiles: wgpu::ComputePipeline,
-    mode: Mode,
     occlude: wgpu::ComputePipeline,
     reject: wgpu::ComputePipeline,
     reset: wgpu::ComputePipeline,
@@ -156,12 +147,15 @@ fn bind(
 }
 
 impl Occlusion {
-    pub(crate) fn new(device: &wgpu::Device, mode: Mode) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let module = |source: &str| {
+            let projection = include_str!("shaders/projection.wgsl");
             let common = include_str!("shaders/occlusion_common.wgsl");
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("occlusion"),
-                source: wgpu::ShaderSource::Wgsl(format!("{common}\n{source}").into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    format!("{projection}\n{common}\n{source}").into(),
+                ),
             })
         };
         let compute_layout = storage_layout(
@@ -197,17 +191,13 @@ impl Occlusion {
         let compute_pipeline_layout =
             pipeline_layout(&[Some(&compute_layout), Some(&target_layout)]);
         let compute_module = module(include_str!("shaders/occlusion.wgsl"));
-        let test_occlusion = f64::from(u8::from(mode == Mode::Occlude));
-        let compute = |entry, constants: &[(&str, f64)]| {
+        let compute = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&compute_pipeline_layout),
                 module: &compute_module,
                 entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants,
-                    ..Default::default()
-                },
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             })
         };
@@ -250,16 +240,15 @@ impl Occlusion {
             cache: None,
         });
         Self {
-            coarse_tiles: compute("coarse_tiles", &[]),
-            fine_tiles: compute("fine_tiles", &[]),
-            occlude: compute("occlude", &[]),
-            reject: compute("reject", &[("TEST_OCCLUSION", test_occlusion)]),
-            reset: compute("reset", &[]),
-            slice_bins: compute("slice_bins", &[]),
+            coarse_tiles: compute("coarse_tiles"),
+            fine_tiles: compute("fine_tiles"),
+            occlude: compute("occlude"),
+            reject: compute("reject"),
+            reset: compute("reset"),
+            slice_bins: compute("slice_bins"),
             compute_layout,
             draw,
             draw_layout,
-            mode,
             target_layout,
         }
     }
@@ -414,13 +403,8 @@ impl Occlusion {
             pass.set_bind_group(1, &target.textures, &[]);
             pass.set_pipeline(&self.reject);
             pass.dispatch_workgroups(groups, 1, 1);
-            if self.mode == Mode::Occlude {
-                pass.set_pipeline(&self.slice_bins);
-                pass.dispatch_workgroups(1, 1, 1);
-            }
-        }
-        if self.mode == Mode::Exact {
-            return;
+            pass.set_pipeline(&self.slice_bins);
+            pass.dispatch_workgroups(1, 1, 1);
         }
         {
             let attachment = |view| {

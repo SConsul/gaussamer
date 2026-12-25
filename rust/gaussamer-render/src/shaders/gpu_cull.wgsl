@@ -18,20 +18,6 @@
 //                   Without this the sort would have to run over the full
 //                   buffer capacity (~30× more work on garden).
 
-struct Camera {
-    view_proj: mat4x4<f32>,
-    view: mat4x4<f32>,
-    sh_rot_inv: mat4x4<f32>,
-    eye: vec4<f32>,
-    viewport: vec2<f32>,
-    focal: vec2<f32>,
-    screen_to_view: vec2<f32>,
-    sh_degree: u32,
-    foveated_strength: f32,
-    depth_key_min: f32,
-    depth_key_inv_range: f32,
-};
-
 // Positions live in their own 12 B/splat buffer (flat f32×3), split out of the
 // packed attribute gbuf so this pass strides through only the data it reads.
 fn pos_at(idx: u32) -> vec3<f32> {
@@ -69,6 +55,10 @@ struct SortUniforms {
 @group(0) @binding(6) var<uniform> params: Params;
 @group(0) @binding(7) var<storage, read_write> sort_uniforms: SortUniforms;
 @group(0) @binding(8) var<storage, read_write> sort_dispatch_args: array<u32, 3>;
+@group(0) @binding(9) var<storage, read> gaussians: array<GaussianGpu>;
+
+// Splats the vertex shader would discard still cost a sort slot and six vertex runs.
+override EXACT_REJECT: bool = true;
 
 struct Params {
     num_splats: u32,
@@ -163,6 +153,10 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     let upper_importance = max(proxy_screen_radius, GPU_RADIUS_FLOOR_PX) * opacity;
     let importance_threshold = GPU_IMPORTANCE_CULL * (camera.viewport.y / IMPORTANCE_CULL_REF_HEIGHT);
     if upper_importance < importance_threshold {
+        return;
+    }
+
+    if EXACT_REJECT && !project(gaussians[idx], world_pos).visible {
         return;
     }
 
