@@ -411,6 +411,7 @@ impl GpuRadixSort {
 
             let timestamp_writes = timestamps
                 .as_ref()
+                .filter(|_| pass == 0 || pass == num_passes - 1)
                 .map(|ts| wgpu::ComputePassTimestampWrites {
                     query_set: ts.query_set,
                     beginning_of_pass_write_index: (pass == 0).then_some(ts.begin_index),
