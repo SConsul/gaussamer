@@ -6,12 +6,20 @@ build-backend = "maturin"
 [project]
 name = "gaussamer"
 version = "0.1.0"
-description = "Python bindings for the gaussamer WGSL gaussian-splat renderer"
+description = "Gaussian splat renderer built on wgpu"
+readme = "README.md"
 requires-python = ">=3.9"
+license = "(MIT OR Apache-2.0) AND Apache-2.0"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+authors = [{ name = "Sarthak Consul", email = "sarthakconsul@gmail.com" }]
+dependencies = ["numpy"]
 classifiers = [
   "Programming Language :: Rust",
   "Programming Language :: Python :: Implementation :: CPython",
 ]
+
+[project.urls]
+Repository = "https://github.com/SConsul/gaussamer"
 
 [tool.maturin]
 # Path to the Cargo manifest, relative to this pyproject.

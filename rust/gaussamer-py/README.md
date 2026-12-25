@@ -1,31 +1,17 @@
-# gaussamer — Python bindings
+# gaussamer
 
-Renders gaussian-splat scenes from Python via the same WGSL/wgpu backend as
-`gaussamer` and `gaussamer-bench`.
+Render gaussian splat scenes from Python on Metal, Vulkan or DX12.
 
-## Build
-
-Requires Python ≥ 3.9 and Rust toolchain.
-
-```bash
-pip install maturin numpy pillow
-cd rust/gaussamer-py
-maturin develop --release
+```sh
+pip install gaussamer
 ```
 
-This installs the `gaussamer` module into your active environment.
-
-## Quick start
-
 ```python
-import numpy as np
 from PIL import Image
 import gaussamer
 
-scene = gaussamer.Scene.from_path("data/luigi.ply")
-print(scene.count, scene.sh_degree, scene.bbox_min, scene.bbox_max)
-
-pixels = scene.render(
+scene = gaussamer.Scene.from_path("scene.ply")
+pixels = scene.render(  # (720, 1280, 4) uint8 RGBA array
     eye=[3.0, 2.0, 5.0],
     target=[0.0, 0.0, 0.0],
     up=[0.0, 1.0, 0.0],
@@ -33,32 +19,29 @@ pixels = scene.render(
     width=1280,
     height=720,
 )
-img = Image.frombytes("RGBA", (1280, 720), pixels)
-img.save("frame.png")
+Image.fromarray(pixels).save("frame.png")
 ```
 
-`pixels` is raw `RGBA8` bytes, length `4 * width * height`.
+`Scene.from_path` reads PLY, `.splat`, `.spz` and `.pspz`. `Scene.from_numpy` takes arrays.
 
-## Examples
+## Live viewer
 
-- `python/examples/render_to_png.py <scene> <out.png>` — single frame render.
-- `python/examples/compare_viser.py <scene>` — fidelity (PSNR) + perf (p50,
-  p95) comparison vs viser. Saves `gaussamer.png` and `viser.png`.
+`Viewer` opens a window you can update while training. It needs the native viewer on your `PATH`: `cargo install gaussamer`.
 
-## viser comparison workflow
-
-`viser`'s offscreen-render API has shifted across versions; the
-`compare_viser.py` script attempts the modern path and falls back to letting
-you supply a pre-captured viser PNG:
-
-```bash
-# auto-attempt viser render
-python python/examples/compare_viser.py data/luigi.ply --bench-frames 100
-
-# manual: capture viser → viser.png via browser/screenshot, then diff
-python python/examples/compare_viser.py data/luigi.ply \
-    --viser-png viser.png --bench-frames 100
+```python
+viewer = gaussamer.Viewer()
+viewer.update(positions, rotations, scales, sh_dc, opacity)
+viewer.close()
 ```
 
-Output reports per-renderer p50 / p95 frame times and PSNR between the two
-rendered images.
+## From source
+
+With Rust 1.96+, from a [source checkout](https://github.com/SConsul/gaussamer#from-source):
+
+```sh
+pip install maturin
+cd rust/gaussamer-py
+maturin develop --release
+```
+
+See [the examples](https://github.com/SConsul/gaussamer/tree/main/rust/gaussamer-py/python/examples).

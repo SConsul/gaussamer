@@ -9,12 +9,36 @@ A gaussian splat viewer and renderer in Rust, built on [wgpu](https://wgpu.rs). 
 
 ## Install
 
+### Viewer
+
 ```sh
 cargo install gaussamer
 gaussamer scene.ply
 ```
 
 Requires Rust 1.96+. Drag to orbit, right-drag to pan, scroll to zoom, WASD to fly, and Tab for the profiler.
+
+### Python
+
+```sh
+pip install gaussamer
+```
+
+```python
+import gaussamer
+
+scene = gaussamer.Scene.from_path("scene.ply")
+pixels = scene.render(  # (720, 1280, 4) uint8 RGBA array
+    eye=[3.0, 2.0, 5.0],
+    target=[0.0, 0.0, 0.0],
+    up=[0.0, 1.0, 0.0],
+    fov_y_deg=60.0,
+    width=1280,
+    height=720,
+)
+```
+
+Requires Python 3.9+. `gaussamer.Viewer` shows a scene live while you train; it needs the viewer above on your `PATH`.
 
 ## GPU support
 
