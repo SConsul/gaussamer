@@ -15,6 +15,8 @@ mod camera;
 pub mod gpu_timing;
 #[cfg(not(target_arch = "wasm32"))]
 mod lod;
+#[cfg(not(target_arch = "wasm32"))]
+mod occlusion;
 mod prefix_lod;
 // GPU radix sort: `gaussamer_gpu_sort`, written in-tree, used on every target.
 // It stays out of the inter-workgroup decoupled-lookback trap that hangs
@@ -41,6 +43,8 @@ pub struct Renderer {
     /// the per-frame keys+values upload by writing directly into the sorter's
     /// input buffers with an atomic slot counter.
     gpu_cull: Option<GpuCull>,
+    #[cfg(not(target_arch = "wasm32"))]
+    occlusion: Option<occlusion::Occlusion>,
     /// Tile-based compute rasterizer (3DGS paper). `Some` iff
     /// `GSPLAT_TILE_RASTER=1` *and* both gpu_sort + gpu_cull are also on.
     /// Native-only — replaces the per-splat VS/FS draw with a compute
@@ -211,6 +215,8 @@ pub struct SplatsResources {
     /// GPU-cull per-scene state. `Some` iff `Renderer.gpu_cull` is enabled and
     /// (on wasm) the scene fits the device limits.
     gpu_cull_stuff: Option<GpuCullStuff>,
+    #[cfg(not(target_arch = "wasm32"))]
+    occlusion_stuff: Option<occlusion::OcclusionStuff>,
     /// Tile-raster per-scene state. `Some` iff `Renderer.tile_raster` is on.
     /// Native-only. Storage texture is sized to the *last* viewport rendered;
     /// `render_splats_encode_inner` re-creates it on resize.
@@ -634,6 +640,11 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let gpu_cull_on = gpu_sorter.is_some() && cfg!(feature = "gpu-cull");
         let gpu_cull = gpu_cull_on.then(|| build_gpu_cull(&device));
+        #[cfg(not(target_arch = "wasm32"))]
+        let occlusion = occlusion::requested().map(|mode| {
+            assert!(gpu_cull.is_some());
+            occlusion::Occlusion::new(&device, mode)
+        });
 
         // Tile-raster path. Composes on top of gpu-cull by consuming its
         // depth-sorted visible-splat list into a per-tile binning +
@@ -681,6 +692,8 @@ impl Renderer {
             device,
             gpu_sorter,
             gpu_cull,
+            #[cfg(not(target_arch = "wasm32"))]
+            occlusion,
             #[cfg(not(target_arch = "wasm32"))]
             tile_raster,
             #[cfg(not(target_arch = "wasm32"))]
@@ -933,6 +946,34 @@ impl Renderer {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
+        let occlusion_stuff = self.occlusion.as_ref().map(|occlusion| {
+            let sort_stuff = gpu_sort_stuff.as_ref().unwrap();
+            let cull_stuff = gpu_cull_stuff.as_ref().unwrap();
+            let candidates = occlusion::Candidates::new(&self.device, cull_stuff.capacity);
+            let cull = gpu_cull_bind_group(
+                &self.device,
+                self.gpu_cull.as_ref().unwrap(),
+                &ubo,
+                &pos_buf,
+                cull_stuff,
+                sort_stuff,
+                &candidates,
+            );
+            occlusion.build_stuff(
+                &self.device,
+                candidates,
+                cull,
+                &occlusion::SceneBuffers {
+                    camera: &ubo,
+                    draw_args: &cull_stuff.indirect_args_buf,
+                    gaussians: &gbuf,
+                    keys: &sort_stuff.keys_a,
+                    positions: &pos_buf,
+                    values: &sort_stuff.values_a,
+                },
+            )
+        });
+        #[cfg(not(target_arch = "wasm32"))]
         let lod_stuff = match (
             self.lod.as_ref(),
             gpu_sort_stuff.as_ref(),
@@ -970,6 +1011,8 @@ impl Renderer {
             gbuf,
             gpu_sort_stuff,
             gpu_cull_stuff,
+            #[cfg(not(target_arch = "wasm32"))]
+            occlusion_stuff,
             #[cfg(not(target_arch = "wasm32"))]
             tile_raster_stuff,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1561,11 +1604,33 @@ impl Renderer {
                 cp.set_bind_group(0, &stuff.bind_group, &[]);
                 cp.set_pipeline(&cull.init_pipeline);
                 cp.dispatch_workgroups(capacity.div_ceil(BLOCK_SIZE), 1, 1);
-                cp.set_pipeline(&cull.cull_pipeline);
-                // Importance-prefix LOD: cap the cull to the first `eff_count`
-                // splats (the pspz importance-ordered prefix). Full `count` on
-                // the default path — the dispatch is then byte-identical.
-                cp.dispatch_workgroups(eff_count.div_ceil(BLOCK_SIZE), 1, 1);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(occlusion), Some(occlusion_stuff)) =
+                    (self.occlusion.as_ref(), resources.occlusion_stuff.as_ref())
+                {
+                    drop(cp);
+                    occlusion.record(
+                        &self.device,
+                        &mut encoder,
+                        occlusion_stuff,
+                        cull,
+                        eff_count,
+                        viewport,
+                    );
+                    cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("gpu_cull.finalize"),
+                        timestamp_writes: None,
+                    });
+                    cp.set_bind_group(0, &stuff.bind_group, &[]);
+                } else {
+                    cp.set_pipeline(&cull.cull_pipeline);
+                    cp.dispatch_workgroups(eff_count.div_ceil(BLOCK_SIZE), 1, 1);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    cp.set_pipeline(&cull.cull_pipeline);
+                    cp.dispatch_workgroups(eff_count.div_ceil(BLOCK_SIZE), 1, 1);
+                }
                 cp.set_pipeline(&cull.finalize_pipeline);
                 cp.dispatch_workgroups(1, 1, 1);
             }
@@ -3061,6 +3126,42 @@ fn build_gpu_cull_stuff(
         bind_group,
         capacity,
     }
+}
+
+/// Frustum-cull bind group that writes to `candidates` instead of the sort's inputs.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu_cull_bind_group(
+    device: &wgpu::Device,
+    cull: &GpuCull,
+    ubo: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
+    stuff: &GpuCullStuff,
+    sort_stuff: &gaussamer_gpu_sort::SortBuffers,
+    candidates: &occlusion::Candidates,
+) -> wgpu::BindGroup {
+    let buffers = [
+        ubo,
+        pos_buf,
+        &stuff.cull_proxy_buf,
+        &candidates.keys,
+        &candidates.values,
+        &candidates.args,
+        &stuff.params_buf,
+        sort_stuff.uniforms_buffer(),
+        &stuff.sort_dispatch_args_buf,
+    ];
+    let entries = (0..)
+        .zip(buffers)
+        .map(|(binding, buffer)| wgpu::BindGroupEntry {
+            binding,
+            resource: buffer.as_entire_binding(),
+        })
+        .collect::<Vec<_>>();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gpu_cull.candidates"),
+        layout: &cull.layout,
+        entries: &entries,
+    })
 }
 
 /// Whether the GPU cull+sort path's storage bindings fit the device limits.
