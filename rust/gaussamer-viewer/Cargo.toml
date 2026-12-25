@@ -39,12 +39,15 @@ glam.workspace = true
 gaussamer-io.workspace = true
 gaussamer-render.workspace = true
 gaussamer-types.workspace = true
+vor = { workspace = true, features = ["viz"] }
 web-time.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
 vor = { workspace = true, features = ["mac", "viz"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

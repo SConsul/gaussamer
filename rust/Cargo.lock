@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "gaussamer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "gaussamer-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "gaussamer-io",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "gaussamer-gpu-sort"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "log",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "gaussamer-io"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bitflags 2.11.1",
  "bytemuck",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "gaussamer-py"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "gaussamer-io",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "gaussamer-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "gaussamer-gpu-sort",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "gaussamer-serve"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "flate2",
@@ -1013,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "gaussamer-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "tokio",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "gaussamer-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "console_error_panic_hook",
  "futures-channel",

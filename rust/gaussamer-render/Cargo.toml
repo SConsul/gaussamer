@@ -42,11 +42,14 @@ pollster.workspace = true
 # rayon used both natively and on wasm (single-thread fallback unless
 # wasm-bindgen-rayon's pool is initialized — see gaussamer-web).
 rayon.workspace = true
+vor.workspace = true
 web-time.workspace = true
 wgpu.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gaussamer-gpu-sort.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
 vor = { workspace = true, features = ["mac"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
