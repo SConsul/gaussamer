@@ -3,8 +3,6 @@ fn main() {
     use std::env;
     use std::path::PathBuf;
 
-    use gaussamer_viewer::IoTimings;
-
     let args: Vec<String> = env::args().collect();
     let listen_idx = args.iter().position(|a| a == "--listen");
     let listen_addr = listen_idx.map(|i| args[i + 1].clone());
@@ -46,10 +44,19 @@ fn main() {
         gaussamer_viewer::listen::spawn_listener(&addr, scene_update.clone());
     }
 
+    #[cfg(feature = "cuda")]
+    gaussamer_viewer::cuda_app::run(
+        gaussamer_render::cuda::Renderer::new(),
+        &gaussians,
+        sh_rot_inv,
+        camera,
+        scene_update,
+    );
+    #[cfg(not(feature = "cuda"))]
     gaussamer_viewer::run_app_with_options(
         gaussians,
         sh_rot_inv,
-        IoTimings::default(),
+        gaussamer_viewer::IoTimings::default(),
         None,
         camera,
         Some(scene_update),

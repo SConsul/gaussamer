@@ -37,7 +37,7 @@ path = "src/bin/tier_quality.rs"
 clap.workspace = true
 glam.workspace = true
 gaussamer-io.workspace = true
-gaussamer-render.workspace = true
+gaussamer-render = { workspace = true, features = ["gpu-cull"] }
 gaussamer-types.workspace = true
 image.workspace = true
 memory-stats.workspace = true
