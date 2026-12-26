@@ -276,11 +276,10 @@ struct GpuCullStuff {
 
 /// Double-buffered compute pre-pass state for the wasm CPU-fallback path.
 /// Alternating frames use slot 0 vs 1 to avoid a write-after-read stall
-/// between the compute pass (writes `bufs`) and the previous frame's render
-/// pass (reads it).
+/// between the compute pass (writes the slot's buffer) and the previous
+/// frame's render pass (reads it).
 #[cfg(target_arch = "wasm32")]
 struct WasmPrepass {
-    bufs: [wgpu::Buffer; 2],
     compute_bgs: [wgpu::BindGroup; 2],
     frame: std::cell::Cell<u32>,
     /// Per-frame visible-count buffer the host writes each frame.
@@ -746,7 +745,7 @@ impl Renderer {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn blit_pipeline(&self) -> &wgpu::RenderPipeline {
+    pub const fn blit_pipeline(&self) -> &wgpu::RenderPipeline {
         &self.blit_pipeline
     }
 
@@ -1089,7 +1088,6 @@ impl Renderer {
             &params_buf,
         );
         WasmPrepass {
-            bufs,
             compute_bgs,
             frame: std::cell::Cell::new(0),
             params_buf,
@@ -2727,6 +2725,7 @@ fn build_prepass_pipelines(
 }
 
 #[cfg(target_arch = "wasm32")]
+#[expect(clippy::too_many_arguments)]
 fn build_prepass_bind_groups(
     device: &wgpu::Device,
     compute_layout: &wgpu::BindGroupLayout,
