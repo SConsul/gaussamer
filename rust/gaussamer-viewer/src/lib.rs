@@ -1734,7 +1734,7 @@ fn redraw(state: &mut State) {
         let needs_recreate = state
             .motion_render
             .as_ref()
-            .map_or(true, |mr| mr.width != mw || mr.height != mh);
+            .is_none_or(|mr| mr.width != mw || mr.height != mh);
         if needs_recreate {
             let texture = state
                 .renderer
