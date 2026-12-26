@@ -45,3 +45,35 @@ jobs:
       - run: perl -ni -e "print unless /^(pspz|spz4) = . path/" rust/Cargo.toml
       - run: cargo build -r -p gaussamer -p gaussamer-io
         working-directory: rust
+
+  cuda:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Build against the released codecs instead of the local sibling clones.
+      - run: perl -ni -e "print unless /^(pspz|spz4) = . path/" rust/Cargo.toml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install nvidia-cuda-nvrtc-cu12==12.0.76 nvidia-cuda-nvcc-cu12==12.9.86
+      - name: Compile the kernels
+        run: python build_ptx.py
+        working-directory: rust/gaussamer-render/src/cuda/kernels
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernels-ptx
+          path: rust/gaussamer-render/src/cuda/kernels/kernels.ptx
+      - name: Assemble the PTX for Pascal to Blackwell
+        run: |
+          ptxas=$(find "$(python -c 'import site; print(site.getsitepackages()[0])')" -name ptxas -type f)
+          chmod +x "$ptxas"
+          for arch in sm_60 sm_70 sm_75 sm_80 sm_86 sm_89 sm_120; do
+            "$ptxas" --arch=$arch -o /dev/null rust/gaussamer-render/src/cuda/kernels/kernels.ptx
+            echo "$arch ok"
+          done
+      - name: Check that the committed PTX is current
+        run: git diff --exit-code -- rust/gaussamer-render/src/cuda/kernels/kernels.ptx
+      - name: Test the kernels on the CPU
+        if: always()
+        run: cargo test -r -p gaussamer-render --lib --no-default-features --features cuda-cpu
+        working-directory: rust
