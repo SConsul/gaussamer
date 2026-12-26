@@ -474,11 +474,11 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: 12,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                }],
+                })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             primitive: wgpu::PrimitiveState {
@@ -2131,7 +2131,7 @@ impl Renderer {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().unwrap();
         let raw: &[u32] = bytemuck::cast_slice(&data);
         let c = ProfileCounters {
             vs_dispatches: raw[0],
@@ -2326,7 +2326,7 @@ impl Renderer {
             .unwrap();
         rx.recv().unwrap().unwrap();
 
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().unwrap();
         let mut out = Vec::with_capacity(row_unpadded * height as usize);
         for row in 0..height as usize {
             let start = row * row_padded;
@@ -2361,6 +2361,7 @@ pub fn create_default_device(
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .unwrap();
     #[cfg(not(target_arch = "wasm32"))]
