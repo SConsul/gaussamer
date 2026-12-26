@@ -32,9 +32,9 @@ new_without_default = "allow"
 bitflags = "2"
 bytemuck = { version = "1.18", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
-egui = "0.34"
-egui-wgpu = "0.34"
-egui-winit = { version = "0.34", default-features = false, features = [
+egui = "0.38"
+egui-wgpu = "0.38"
+egui-winit = { version = "0.38", default-features = false, features = [
   "links",
 ] }
 flate2 = "1"
@@ -61,14 +61,14 @@ rayon = "1.10"
 spz4 = "0.3.0"
 tokio = { version = "1", default-features = false }
 tiny_http = "0.12"
-vor = "0.1.0"
+vor = "0.3.0"
 console_error_panic_hook = "0.1"
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = "0.3"
 web-time = "1"
-wgpu = "29"
+wgpu = "30"
 winit = "0.30"
 
 [profile.release]
@@ -82,3 +82,4 @@ lto = "thin"
 gaussamer-types = { path = "gaussamer-types" }
 pspz = { path = "pspz" }
 spz4 = { path = "spz4" }
+vor = { git = "https://github.com/SConsul/vor", branch = "sarthak/deps-0.3.0" }

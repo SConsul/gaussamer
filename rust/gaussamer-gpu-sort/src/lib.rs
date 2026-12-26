@@ -518,7 +518,7 @@ mod tests {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().unwrap();
         let out: Vec<u32> = bytemuck::cast_slice(&bytes).to_vec();
         drop(bytes);
         readback.unmap();

@@ -825,6 +825,7 @@ async fn build_state(
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         })
         .await
         .unwrap();
@@ -928,6 +929,7 @@ async fn build_state(
     let surface_config = wgpu::SurfaceConfiguration {
         usage,
         format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
         width: render_w,
         height: render_h,
         present_mode: wgpu::PresentMode::AutoVsync,
@@ -1857,13 +1859,15 @@ fn redraw(state: &mut State) {
         size_in_pixels: [w, h],
         pixels_per_point: state.window.scale_factor() as f32 * state.render_scale,
     };
-    for (id, image_delta) in &full_output.textures_delta.set {
-        state.egui_renderer.update_texture(
-            state.renderer.device(),
-            state.renderer.queue(),
-            *id,
-            image_delta,
-        );
+    for (id, image_deltas) in &full_output.textures_delta.set {
+        for image_delta in image_deltas {
+            state.egui_renderer.update_texture(
+                state.renderer.device(),
+                state.renderer.queue(),
+                *id,
+                image_delta,
+            );
+        }
     }
     let mut encoder =
         state
@@ -1932,7 +1936,7 @@ fn redraw(state: &mut State) {
     timings.submit_ns = submit_start.elapsed().as_nanos() as u64;
     let render_total_ns = render_start.elapsed().as_nanos() as u64;
     timings.total_ns = render_total_ns;
-    frame.present();
+    state.renderer.queue().present(frame);
 
     if !state.flame.is_paused() {
         state.flame.tick();
@@ -2051,7 +2055,7 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
     };
     let frame_ms = state.frame_stats.mean_ns() / 1e6;
 
-    egui::Panel::bottom("hud").show_inside(ui, |ui| {
+    egui::Panel::bottom("hud").show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("{fps:5.1} FPS")).strong());
             ui.label(format!("frame {frame_ms:5.2} ms"));
@@ -2093,7 +2097,7 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
         egui::Panel::bottom("profiler")
             .resizable(false)
             .exact_size(panel_h)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.set_clip_rect(ui.max_rect());
                 tabs_bar(ui, state);
                 ui.separator();

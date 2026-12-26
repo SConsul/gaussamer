@@ -125,7 +125,7 @@ impl GpuTiming {
     }
 
     fn read_mapped(&self) {
-        let view = self.staging_buf.slice(..).get_mapped_range();
+        let view = self.staging_buf.slice(..).get_mapped_range().unwrap();
         let tick = |slot: u32| -> u64 {
             let i = slot as usize * 8;
             u64::from_le_bytes(view[i..i + 8].try_into().unwrap())
