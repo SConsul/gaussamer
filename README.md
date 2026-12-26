@@ -1,14 +1,27 @@
 # Gaussamer
 
-A gaussian splat viewer and renderer in Rust, built on [wgpu](https://wgpu.rs). It runs natively and in the browser.
+[![crates.io](https://img.shields.io/crates/v/gaussamer.svg)](https://crates.io/crates/gaussamer)
+[![docs.rs](https://img.shields.io/docsrs/gaussamer)](https://docs.rs/gaussamer)
+[![PyPI](https://img.shields.io/pypi/v/gaussamer.svg)](https://pypi.org/project/gaussamer/)
+[![CI](https://github.com/SConsul/gaussamer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SConsul/gaussamer/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/gaussamer.svg)](#license)
 
-- Loads PLY, `.splat`, [SPZ v4](https://github.com/nianticlabs/spz) (`.spz`) and [PSPZ](https://github.com/SConsul/pspz) (`.pspz`)
-- View-dependent color up to SH degree 3, with SH LOD
-- GPU culling and depth sorting
-- Orbit and fly cameras, plus a built-in frame profiler
-- Progressive loading in the browser
+**A fast [3D gaussian splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) viewer and renderer in Rust, for desktop, the browser and Python.**
 
-## Install
+Gaussian splatting represents a captured scene as millions of soft, coloured ellipsoids. Gaussamer opens those scenes and draws them in real time on any modern GPU. It is built on [wgpu](https://wgpu.rs), so one renderer covers Metal, Vulkan, DX12 and WebGPU, with no CUDA required.
+
+Use it as an app to look at scenes, as a Python package to render or watch training, or as a set of crates to build on.
+
+## Features
+
+- **GPU-driven:** culling and depth sorting run in compute shaders, and splats that would not be drawn are dropped before the sort
+- **Common formats:** reads PLY, `.splat`, [SPZ v4](https://crates.io/crates/spz4) and [PSPZ](https://crates.io/crates/pspz)
+- **Progressive loading:** in the browser, SPZ and PSPZ scenes appear before the download finishes
+- **View-dependent colour:** spherical harmonics up to degree 3, simplified for small splats
+- **Python bindings:** render to NumPy arrays, or stream a scene to a live window while you train
+- **Built-in profiler:** per-frame CPU and GPU timings from [vor](https://crates.io/crates/vor), one key away
+
+## Quick start
 
 ### Viewer
 
@@ -17,7 +30,16 @@ cargo install gaussamer
 gaussamer scene.ply
 ```
 
-Requires Rust 1.101+. Drag to orbit, right-drag to pan, scroll to zoom, WASD to fly, and Tab for the profiler.
+Requires Rust 1.101+.
+
+| Input | Action |
+|-------|--------|
+| Drag / right-drag / scroll | Orbit / pan / zoom |
+| `W` `A` `S` `D`, `Q` `E` | Fly |
+| `I` `J` `K` `L`, `U` `O` | Rotate and roll |
+| Ctrl+click | Orbit around the splat under the cursor |
+| `R` | Auto-orbit |
+| `Tab` | Profiler |
 
 ### Python
 
@@ -39,7 +61,33 @@ pixels = scene.render(  # (720, 1280, 4) uint8 RGBA array
 )
 ```
 
-Requires Python 3.9+. `gaussamer.Viewer` shows a scene live while you train; it needs the viewer above on your `PATH`.
+Requires Python 3.9+. See the [Python README](https://github.com/SConsul/gaussamer/blob/main/rust/gaussamer-py/README.md) for the live viewer.
+
+### Rust
+
+```sh
+cargo add gaussamer-io gaussamer-render
+```
+
+[`gaussamer-render`](https://crates.io/crates/gaussamer-render) has an example that renders a scene to pixels.
+
+### Browser
+
+See [web/README.md](https://github.com/SConsul/gaussamer/blob/main/web/README.md) to build and serve the WebGPU viewer.
+
+## Crates
+
+Each part is published separately, so you can depend on only what you need.
+
+| Crate | What it does | Docs |
+|-------|--------------|------|
+| [`gaussamer`](https://crates.io/crates/gaussamer) | Interactive viewer | [docs](https://docs.rs/gaussamer) |
+| [`gaussamer-render`](https://crates.io/crates/gaussamer-render) | wgpu renderer, on screen or headless | [docs](https://docs.rs/gaussamer-render) |
+| [`gaussamer-io`](https://crates.io/crates/gaussamer-io) | Scene loaders and the `to_pspz` converter | [docs](https://docs.rs/gaussamer-io) |
+| [`gaussamer-gpu-sort`](https://crates.io/crates/gaussamer-gpu-sort) | GPU radix sort without subgroups | [docs](https://docs.rs/gaussamer-gpu-sort) |
+| [`gaussamer-types`](https://crates.io/crates/gaussamer-types) | Shared scene data types | [docs](https://docs.rs/gaussamer-types) |
+| [`spz4`](https://crates.io/crates/spz4) | SPZ v4 encoder and streaming decoder ([repo](https://github.com/SConsul/spz)) | [docs](https://docs.rs/spz4) |
+| [`pspz`](https://crates.io/crates/pspz) | Progressive, tiered splat format ([repo](https://github.com/SConsul/pspz)) | [docs](https://docs.rs/pspz) |
 
 ## GPU support
 
@@ -50,16 +98,18 @@ Requires Python 3.9+. `gaussamer.Viewer` shows a scene live while you train; it 
 | Windows | Vulkan or DX12 |
 | Browser | WebGPU |
 
-NVIDIA, AMD, Intel and Apple GPUs are used through these APIs. There is no CUDA backend.
+Set `GSPLAT_GPU_SORT=0` to cull and sort on the CPU instead.
 
-Culling and sorting run on the GPU by default; set `GSPLAT_GPU_SORT=0` to use the CPU instead. Two more render paths are Cargo features, e.g. `cargo install gaussamer --features lod`:
+## Cargo features
+
+Both are off by default. Enable them with, for example, `cargo install gaussamer --features lod`.
 
 | Feature | Effect |
 |---------|--------|
-| `lod` | Hierarchical LOD |
+| `lod` | Hierarchical level of detail; mainly helps degree-3 scenes |
 | `tile-raster` | Experimental tile compositor |
 
-## From source
+## Building from source
 
 The workspace expects the codec repos next to its crates:
 
@@ -71,22 +121,8 @@ git clone https://github.com/SConsul/pspz
 cargo run -p gaussamer -r -- scene.ply
 ```
 
-- **Convert to PSPZ:** `cargo run -p gaussamer-io --bin to_pspz -r -- scene.ply`
-- **Browser viewer:** see [web/README.md](https://github.com/SConsul/gaussamer/blob/main/web/README.md)
-- **Benchmark:** `cargo run -p gaussamer-bench -r -- scene.ply`
-
-## Crates
-
-| Crate | Purpose |
-|-------|---------|
-| `gaussamer` | Interactive viewer |
-| `gaussamer-render` | wgpu renderer |
-| `gaussamer-gpu-sort` | GPU radix sort |
-| `gaussamer-io` | Scene loaders and PSPZ converter |
-| `gaussamer-types` | Shared data types |
-| [`spz4`](https://github.com/SConsul/spz) | SPZ v4 codec |
-| [`pspz`](https://github.com/SConsul/pspz) | Progressive SPZ codec |
+To benchmark a scene, run `cargo run -p gaussamer-bench -r -- scene.ply`.
 
 ## License
 
-MIT or Apache-2.0, at your option. `gaussamer-render` includes Apache-2.0 code from [web-splat](https://github.com/KeKsBoTer/web-splat).
+Licensed under either of [Apache License 2.0](https://github.com/SConsul/gaussamer/blob/main/LICENSE-APACHE) or [MIT](https://github.com/SConsul/gaussamer/blob/main/LICENSE-MIT), at your option. `gaussamer-render` includes Apache-2.0 code from [web-splat](https://github.com/KeKsBoTer/web-splat).

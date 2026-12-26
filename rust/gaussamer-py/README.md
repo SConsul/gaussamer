@@ -36,7 +36,7 @@ viewer.close()
 
 ## From source
 
-With Rust 1.96+, from a [source checkout](https://github.com/SConsul/gaussamer#from-source):
+With Rust 1.101+, from a [source checkout](https://github.com/SConsul/gaussamer#from-source):
 
 ```sh
 pip install maturin
