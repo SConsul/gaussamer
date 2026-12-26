@@ -17,7 +17,7 @@ cargo install gaussamer
 gaussamer scene.ply
 ```
 
-Requires Rust 1.96+. Drag to orbit, right-drag to pan, scroll to zoom, WASD to fly, and Tab for the profiler.
+Requires Rust 1.101+. Drag to orbit, right-drag to pan, scroll to zoom, WASD to fly, and Tab for the profiler.
 
 ### Python
 

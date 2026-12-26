@@ -53,8 +53,7 @@ jobs:
           args: --release --out dist
           manylinux: auto
           maturin-version: v1.17.1
-          # Rust 1.101 crashes compiling the numpy crate on Windows.
-          rust-toolchain: "1.96"
+          rust-toolchain: "1.101"
           working-directory: rust/gaussamer-py
       - uses: actions/upload-artifact@v4
         with:
