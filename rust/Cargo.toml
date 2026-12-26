@@ -75,11 +75,11 @@ winit = "0.30"
 codegen-units = 1
 lto = "thin"
 
-# Local-development override: build against the sibling clones in rust/spz4 and
-# rust/pspz (gitignored). Remove this block to use the crates.io releases.
+# Unreleased 0.3.0 dependencies. Before publishing, release them and restore the
+# path overrides for the sibling clones in rust/spz4 and rust/pspz.
 # gaussamer-types is patched too so the codecs share this workspace's copy.
 [patch.crates-io]
 gaussamer-types = { path = "gaussamer-types" }
-pspz = { path = "pspz" }
-spz4 = { path = "spz4" }
+pspz = { git = "https://github.com/SConsul/pspz", branch = "sarthak/deps-0.3.0" }
+spz4 = { git = "https://github.com/SConsul/spz", branch = "sarthak/deps-0.3.0" }
 vor = { git = "https://github.com/SConsul/vor", branch = "sarthak/deps-0.3.0" }
