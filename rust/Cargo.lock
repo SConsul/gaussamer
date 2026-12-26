@@ -748,7 +748,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1787,7 +1787,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3015,7 +3015,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.7",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3381,7 +3381,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vor"
 version = "0.3.0"
-source = "git+https://github.com/SConsul/vor?branch=sarthak%2Fdeps-0.3.0#45eff7219f9f2a828c638e0dd1dc8a1559a8f924"
+source = "git+https://github.com/SConsul/vor?branch=sarthak%2Fdeps-0.3.0#d5815c541e322299b05ed63c05cb50276cc789ff"
 dependencies = [
  "core-foundation 0.10.1",
  "egui",
@@ -3404,7 +3404,7 @@ dependencies = [
 [[package]]
 name = "vor-macros"
 version = "0.3.0"
-source = "git+https://github.com/SConsul/vor?branch=sarthak%2Fdeps-0.3.0#45eff7219f9f2a828c638e0dd1dc8a1559a8f924"
+source = "git+https://github.com/SConsul/vor?branch=sarthak%2Fdeps-0.3.0#d5815c541e322299b05ed63c05cb50276cc789ff"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3832,7 +3832,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
