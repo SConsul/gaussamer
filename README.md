@@ -8,7 +8,7 @@
 
 **A fast [3D gaussian splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) viewer and renderer in Rust, for desktop, the browser and Python.**
 
-Gaussian splatting represents a captured scene as millions of soft, coloured ellipsoids. Gaussamer opens those scenes and draws them in real time on any modern GPU. It is built on [wgpu](https://wgpu.rs), so one renderer covers Metal, Vulkan, DX12 and WebGPU, with no CUDA required.
+Gaussian splatting represents a captured scene as millions of soft, coloured ellipsoids. Gaussamer opens those scenes and draws them in real time on any modern GPU. It is built on [wgpu](https://wgpu.rs), so one renderer covers Metal, Vulkan, DX12 and WebGPU. On NVIDIA GPUs it can also be built on CUDA instead.
 
 Use it as an app to look at scenes, as a Python package to render or watch training, or as a set of crates to build on.
 
@@ -100,14 +100,24 @@ Each part is published separately, so you can depend on only what you need.
 
 Set `GSPLAT_GPU_SORT=0` to cull and sort on the CPU instead.
 
+### CUDA (experimental)
+
+On Linux and Windows with an NVIDIA GPU, you can build with CUDA in place of wgpu:
+
+```sh
+cargo install gaussamer --no-default-features --features cuda
+```
+
+It needs the NVIDIA driver (525 or newer), but not the CUDA toolkit. This viewer has the same camera controls, without the profiler or Ctrl+click.
+
 ## Cargo features
 
-Both are off by default. Enable them with, for example, `cargo install gaussamer --features lod`.
-
-| Feature | Effect |
-|---------|--------|
-| `lod` | Hierarchical level of detail; mainly helps degree-3 scenes |
-| `tile-raster` | Experimental tile compositor |
+| Feature | Default | Effect |
+|---------|---------|--------|
+| `wgpu` | yes | Render with wgpu |
+| `cuda` | no | Render with CUDA; add `--no-default-features` to leave wgpu out |
+| `lod` | no | Hierarchical level of detail; mainly helps degree-3 scenes |
+| `tile-raster` | no | Experimental tile compositor |
 
 ## Building from source
 

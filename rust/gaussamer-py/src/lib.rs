@@ -1,32 +1,29 @@
+#[cfg(not(any(feature = "cuda", feature = "wgpu")))]
+compile_error!("enable the `cuda` or `wgpu` feature");
+
+#[cfg(feature = "cuda")]
+#[path = "cuda_backend.rs"]
+mod backend;
+#[cfg(all(feature = "wgpu", not(feature = "cuda")))]
+#[path = "wgpu_backend.rs"]
+mod backend;
 mod viewer;
 
 use std::sync::Mutex;
 
-use gaussamer_render::{Camera, Renderer, SplatsResources};
+use backend::Backend;
+use gaussamer_render::Camera;
 use gaussamer_types::{Gaussians, ShDegree};
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use numpy::ndarray::Array3;
 use numpy::{PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-
-struct CachedTarget {
-    width: u32,
-    height: u32,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-}
-
-struct Inner {
-    renderer: Renderer,
-    resources: SplatsResources,
-    target: Option<CachedTarget>,
-}
 
 #[pyclass]
 struct Scene {
     bbox_max: Vec3,
     bbox_min: Vec3,
-    inner: Mutex<Inner>,
+    backend: Mutex<Backend>,
     sh_deg: u8,
     splat_count: usize,
 }
@@ -96,19 +93,13 @@ impl Scene {
         let (bbox_min, bbox_max) = compute_bbox(&gaussians.positions);
         let splat_count = gaussians.count();
         let sh_deg = gaussians.sh_degree.get();
-        let renderer = Renderer::new();
-        let mut resources = renderer.build_splats_resources(&gaussians);
-        resources.set_sh_rot_inv(transform.inverse());
+        let backend = Backend::new(&gaussians, transform.inverse());
         Self {
             bbox_max,
             bbox_min,
             splat_count,
             sh_deg,
-            inner: Mutex::new(Inner {
-                renderer,
-                resources,
-                target: None,
-            }),
+            backend: Mutex::new(backend),
         }
     }
 
@@ -129,18 +120,13 @@ impl Scene {
         let (bbox_min, bbox_max) = compute_bbox(&gaussians.positions);
         let splat_count = gaussians.count();
         let sh_deg = gaussians.sh_degree.get();
-        let renderer = Renderer::new();
-        let resources = renderer.build_splats_resources(&gaussians);
+        let backend = Backend::new(&gaussians, Mat4::IDENTITY);
         Self {
             bbox_max,
             bbox_min,
             splat_count,
             sh_deg,
-            inner: Mutex::new(Inner {
-                renderer,
-                resources,
-                target: None,
-            }),
+            backend: Mutex::new(backend),
         }
     }
 
@@ -164,8 +150,7 @@ impl Scene {
         self.bbox_max = bbox_max;
         self.splat_count = gaussians.count();
         self.sh_deg = gaussians.sh_degree.get();
-        let mut inner = self.inner.lock().unwrap();
-        inner.resources = inner.renderer.build_splats_resources(&gaussians);
+        self.backend.lock().unwrap().update(&gaussians);
     }
 
     #[getter]
@@ -215,32 +200,10 @@ impl Scene {
             diag * 1000.0,
         );
         let pixels = py.detach(|| {
-            let mut inner = self.inner.lock().unwrap();
-            inner.resources.set_foveated_strength(foveated_strength);
-            let need_new = match &inner.target {
-                Some(t) => t.width != width || t.height != height,
-                None => true,
-            };
-            if need_new {
-                let texture = inner.renderer.make_output_texture(width, height);
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                inner.target = Some(CachedTarget {
-                    width,
-                    height,
-                    texture,
-                    view,
-                });
-            }
-            let target = inner.target.as_ref().unwrap();
-            inner.renderer.render_splats_to_view(
-                &target.view,
-                &inner.resources,
-                &camera,
-                (width, height),
-            );
-            inner
-                .renderer
-                .read_back_texture(width, height, &target.texture)
+            self.backend
+                .lock()
+                .unwrap()
+                .render(&camera, (width, height), foveated_strength)
         });
         let arr = Array3::from_shape_vec((height as usize, width as usize, 4), pixels).unwrap();
         PyArray3::from_owned_array(py, arr)

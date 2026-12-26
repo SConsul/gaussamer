@@ -22,14 +22,19 @@ crate-type = ["cdylib", "rlib"]
 # needs Python symbols resolved at link time. Opt-in via this feature so
 # `cargo test --workspace` succeeds; maturin turns it on for wheel builds.
 [features]
+default = ["wgpu"]
+# Render with CUDA. For a wheel without wgpu:
+# `maturin build -r --no-default-features --features cuda,extension-module`.
+cuda = ["gaussamer-render/cuda"]
+wgpu = ["dep:wgpu", "gaussamer-render/gpu-cull"]
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 glam.workspace = true
 bytemuck.workspace = true
 gaussamer-io.workspace = true
-gaussamer-render.workspace = true
+gaussamer-render = { workspace = true, default-features = false }
 gaussamer-types.workspace = true
 numpy.workspace = true
 pyo3.workspace = true
-wgpu.workspace = true
+wgpu = { workspace = true, optional = true }
