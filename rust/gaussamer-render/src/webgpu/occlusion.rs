@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use crate::GpuCull;
+use super::GpuCull;
 
 const DEPTH_BINS: u32 = 4096;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;

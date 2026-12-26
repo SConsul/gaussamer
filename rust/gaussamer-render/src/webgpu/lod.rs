@@ -17,7 +17,9 @@ use bytemuck::{Pod, Zeroable};
 use gaussamer_types::Gaussians;
 use glam::Vec3;
 
-use crate::{Bbox, GaussianGpuFull, f16x2};
+use super::GaussianGpuFull;
+use crate::camera::Bbox;
+use crate::packing::f16x2;
 
 /// High bit of a 32-bit value-array entry. Set by the LOD cull when the
 /// entry refers to a summary splat (read from `summary_gbuf`); cleared when
