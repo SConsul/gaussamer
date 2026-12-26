@@ -24,9 +24,9 @@ struct Camera {
     foveated_strength: f32,
 };
 
-// 36 B/splat: pos full-f32, the rest f16 pairs unpacked via unpack2x16float.
+// 24 B/splat: f16 pairs unpacked via unpack2x16float. Positions split into
+// their own 12 B/splat `positions` buffer (flat f32×3).
 struct GaussianGpu {
-    px: f32, py: f32, pz: f32,
     rot_wx: u32,     // (quat.w, quat.x)
     rot_yz: u32,     // (quat.y, quat.z)
     scale_xy: u32,   // (scale.x, scale.y), already exp'd
@@ -35,7 +35,6 @@ struct GaussianGpu {
     sh_dc_b: u32,    // (sh_dc.b, _)
 };
 
-fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
 fn g_quat(g: GaussianGpu) -> vec4<f32> {
     let wx = unpack2x16float(g.rot_wx);
     let yz = unpack2x16float(g.rot_yz);
@@ -213,7 +212,7 @@ fn tile_assign(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let g_idx = sorted_splat_indices[i];
     let g = gaussians[g_idx];
-    let world_pos = g_pos(g);
+    let world_pos = pos_at(g_idx);
 
     // Clip-space center.
     let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
@@ -378,6 +377,12 @@ fn range_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
 // -----------------------------------------------------------------------------
 
 @group(0) @binding(12) var render_target: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(13) var<storage, read> positions: array<f32>;
+
+fn pos_at(idx: u32) -> vec3<f32> {
+    let b = 3u * idx;
+    return vec3<f32>(positions[b], positions[b + 1u], positions[b + 2u]);
+}
 
 // Cooperative-load batch buffer for tile_render. Each workgroup thread
 // loads ONE splat into shared memory (projecting cov2D / SH once), then
@@ -424,7 +429,7 @@ fn tile_render(
             let s = batch_start + lidx;
             let g_idx = tile_entry_values[s];
             let g = gaussians[g_idx];
-            let world_pos = g_pos(g);
+            let world_pos = pos_at(g_idx);
             let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
             // clip.w > 0.01 is guaranteed by tile_assign (which discarded
             // any splat that didn't pass that check).

@@ -22,7 +22,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SConsul/gaussamer"
 rust-version = "1.96"
-version = "0.1.1"
+version = "0.2.0"
 
 [workspace.lints.clippy]
 missing_const_for_fn = "warn"
@@ -43,11 +43,11 @@ futures-channel = { version = "0.3", default-features = false, features = [
   "std",
 ] }
 glam = { version = "0.29", features = ["bytemuck"] }
-gaussamer = { path = "gaussamer-viewer", version = "0.1.1" }
-gaussamer-gpu-sort = { path = "gaussamer-gpu-sort", version = "0.1.1" }
-gaussamer-io = { path = "gaussamer-io", version = "0.1.1" }
-gaussamer-render = { path = "gaussamer-render", version = "0.1.1" }
-gaussamer-types = { path = "gaussamer-types", version = "0.1.1" }
+gaussamer = { path = "gaussamer-viewer", version = "0.2.0" }
+gaussamer-gpu-sort = { path = "gaussamer-gpu-sort", version = "0.2.0" }
+gaussamer-io = { path = "gaussamer-io", version = "0.2.0" }
+gaussamer-render = { path = "gaussamer-render", version = "0.2.0" }
+gaussamer-types = { path = "gaussamer-types", version = "0.2.0" }
 half = "2"
 hdrhistogram = "7"
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -57,10 +57,10 @@ numpy = { version = "0.22", default-features = false }
 memory-stats = "1"
 ply-rs = "0.1"
 pollster = "0.4"
-pspz = "0.1.0"
+pspz = "0.2.0"
 pyo3 = { version = "0.22", features = ["abi3-py39"] }
 rayon = "1.10"
-spz4 = "0.1.0"
+spz4 = "0.2.0"
 thiserror = "1"
 tokio = { version = "1", default-features = false }
 tracing = "0.1"

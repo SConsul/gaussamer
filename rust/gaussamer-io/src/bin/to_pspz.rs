@@ -22,6 +22,23 @@ mod native {
         input: PathBuf,
         /// Output path. Defaults to the input with `.pspz` extension.
         output: Option<PathBuf>,
+        /// Grid-stratified coverage-aware importance ordering: every occupied
+        /// region contributes its best splats to early tiers (no prefix hole).
+        #[arg(long)]
+        coverage: bool,
+        /// Budget-aware hybrid: coverage skeleton for the first `--budget`
+        /// fraction of splats, plain importance for the tail. No prefix hole at
+        /// low fractions, dense detail recovered at high fractions.
+        #[arg(long)]
+        hybrid: bool,
+        /// Skeleton fraction for --hybrid (coverage order); the remaining tail
+        /// is importance-ordered.
+        #[arg(long, default_value_t = 0.25)]
+        budget: f32,
+        /// Force plain importance ordering, ignoring the sidecar camera
+        /// (A/B baseline for --coverage).
+        #[arg(long)]
+        importance: bool,
         /// Weight tier ordering by projected screen coverage
         /// from the sidecar's initial camera. 0 = pure importance,
         /// 2 = full projected-area model (proportional to 1/dist squared).
@@ -116,7 +133,19 @@ mod native {
         let pose = gaussamer_io::load_pose_sidecar(&cli.input)
             .unwrap_or(gaussamer_io::ScenePose::IDENTITY);
 
-        let ordering = if has_spatial {
+        let ordering = if cli.hybrid {
+            eprintln!(
+                "budget-aware hybrid coverage+importance ordering, budget={}",
+                cli.budget
+            );
+            Ordering::CoverageHybrid { budget: cli.budget }
+        } else if cli.coverage {
+            eprintln!("coverage-aware grid-stratified importance ordering");
+            Ordering::Coverage
+        } else if cli.importance {
+            eprintln!("plain importance ordering (forced)");
+            Ordering::Importance
+        } else if has_spatial {
             let camera = view_camera_raw(&pose);
             let mode = if cli.projected_weight != 0.0 {
                 SpatialMode::Projected {
@@ -149,21 +178,11 @@ mod native {
                 dist_weight: cli.dist_weight,
             }
         } else {
-            match pose.camera.and_then(|c| c.radius) {
-                Some(_) => {
-                    let camera = view_camera_raw(&pose);
-                    let mode = SpatialMode::Cone { weight: 15.0 };
-                    eprintln!(
-                        "auto spatial ordering: eye={:?} forward={:?} cos_half_fov={:.3}",
-                        camera.eye, camera.forward, camera.cos_half_fov,
-                    );
-                    Ordering::Spatial { camera, mode }
-                }
-                None => {
-                    eprintln!("no sidecar camera, using importance ordering");
-                    Ordering::Importance
-                }
-            }
+            eprintln!(
+                "default: budget-aware hybrid coverage+importance ordering, budget={}",
+                cli.budget
+            );
+            Ordering::CoverageHybrid { budget: cli.budget }
         };
         eprintln!("tier_fracs={tier_fracs_ref:?}");
 

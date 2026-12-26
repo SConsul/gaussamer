@@ -3,7 +3,8 @@
 A gaussian splat viewer and renderer in Rust, built on [wgpu](https://wgpu.rs). It runs natively and in the browser.
 
 - Loads PLY, `.splat`, [SPZ v4](https://github.com/nianticlabs/spz) (`.spz`) and [PSPZ](https://github.com/SConsul/pspz) (`.pspz`)
-- View-dependent color up to SH degree 3, with SH LOD and importance culling
+- View-dependent color up to SH degree 3, with SH LOD
+- GPU culling and depth sorting
 - Orbit and fly cameras, plus a built-in frame profiler
 - Progressive loading in the browser
 
@@ -51,13 +52,11 @@ Requires Python 3.9+. `gaussamer.Viewer` shows a scene live while you train; it 
 
 NVIDIA, AMD, Intel and Apple GPUs are used through these APIs. There is no CUDA backend.
 
-Sorting and culling run on the CPU by default. Opt in to other render paths with Cargo features, e.g. `cargo install gaussamer --features gpu-cull`:
+Culling and sorting run on the GPU by default; set `GSPLAT_GPU_SORT=0` to use the CPU instead. Two more render paths are Cargo features, e.g. `cargo install gaussamer --features lod`:
 
 | Feature | Effect |
 |---------|--------|
-| `gpu-sort` | Sort on the GPU |
-| `gpu-cull` | Cull and sort on the GPU |
-| `lod` | `gpu-cull` plus hierarchical LOD |
+| `lod` | Hierarchical LOD |
 | `tile-raster` | Experimental tile compositor |
 
 ## From source

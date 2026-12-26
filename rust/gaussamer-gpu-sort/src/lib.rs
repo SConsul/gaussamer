@@ -1,5 +1,7 @@
-//! 4-pass 8-bit LSD radix sort for `(u32 key, u32 value)` pairs, designed for
-//! gaussian-splat depth sort.
+//! Up-to-4-pass 8-bit LSD radix sort for `(u32 key, u32 value)` pairs, designed
+//! for gaussian-splat depth sort. The pass count (chosen per `SortBuffers` via
+//! [`GpuRadixSort::create_buffers`]) sets how many low key bytes are ordered: 4
+//! sorts the full 32-bit key, fewer passes order only the low bytes.
 //!
 //! Native wgpu radix sorts in the wild (notably web-splat's `wgpu_sort`) rely
 //! on a decoupled-lookback prefix scan inside the scatter pass — concurrent
@@ -18,6 +20,22 @@ use wgpu::util::DeviceExt;
 /// Keys per workgroup; also the granularity of `SortBuffers::capacity`.
 /// Synced with `BLOCK_KEYS` in the WGSL.
 pub const BLOCK_KEYS: u32 = 2048;
+
+/// Workgroup (shared) storage the `scatter` pass declares, in bytes: three
+/// `BLOCK_KEYS`-sized u32 arrays (keys/values/bit_scan) plus the per-thread and
+/// per-bin scratch. Exceeds WebGPU's default 16 KiB `maxComputeWorkgroupStorageSize`,
+/// so a wasm device must request at least this much or the scatter pipeline is
+/// invalid. Callers gate the GPU-sort path on the adapter offering it.
+pub const SCATTER_WORKGROUP_STORAGE_BYTES: u32 = 3 * BLOCK_KEYS * 4 + 3 * 256 * 4 + 16;
+
+/// GPU-timestamp span across a whole [`GpuRadixSort::record_sort_indirect`]
+/// call: `begin_index` is written at the start of the first pass, `end_index`
+/// at the end of the last pass. The query set is owned by the caller.
+pub struct SortTimestamps<'a> {
+    pub query_set: &'a wgpu::QuerySet,
+    pub begin_index: u32,
+    pub end_index: u32,
+}
 
 const BIN_COUNT: u32 = 256;
 const NUM_PASSES: u32 = 4;
@@ -42,15 +60,22 @@ pub struct GpuRadixSort {
 /// Per-scene GPU buffers + bind groups needed to sort up to `capacity` keys.
 /// `keys_a` and `values_a` are the entry+exit buffers: callers upload the
 /// unsorted (keys, values) into them, call `record_sort`, and the sorted
-/// output lands back in the same buffers (4 passes = even ping-pong count).
+/// output lands back in the same buffers. An even `num_passes` keeps the
+/// ping-pong count even so the result naturally lands in the A buffers; an
+/// odd `num_passes` finishes in the B buffers, and `record_sort` copies B→A.
 pub struct SortBuffers {
     pub keys_a: wgpu::Buffer,
     pub values_a: wgpu::Buffer,
     capacity: u32,
-    // The remaining buffers are referenced by `bind_group_a2b` / `bind_group_b2a`
-    // but not used through Rust handles; keep them owned so they stay live.
-    _keys_b: wgpu::Buffer,
-    _values_b: wgpu::Buffer,
+    /// Radix passes to run = low key bytes to order (1..=[`NUM_PASSES`]). 4
+    /// sorts the full 32-bit key; fewer passes order only the low bytes,
+    /// trading key precision for a cheaper sort.
+    num_passes: u32,
+    // keys_b/values_b are the ping-pong scratch: referenced by the bind groups
+    // and, for an odd `num_passes`, the B→A copy target-source. The remaining
+    // buffers are bind-group-only; kept owned so they stay live.
+    keys_b: wgpu::Buffer,
+    values_b: wgpu::Buffer,
     _block_hist: wgpu::Buffer,
     _bin_totals: wgpu::Buffer,
     _bin_offsets: wgpu::Buffer,
@@ -101,15 +126,27 @@ impl GpuRadixSort {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/radix_sort.wgsl").into()),
         });
 
-        let make_pipeline = |entry: &'static str, shift: u32| {
-            let label = format!("{entry}@shift{shift}");
+        // `constants` must be empty for entry points that don't reference
+        // SHIFT (block_scan, bin_scan): Safari 26's WebGPU rejects a
+        // pipeline whose override constants aren't used by its entry point
+        // ("Compute library failed creation"), which invalidates every
+        // command buffer touching the sort and blanks the whole frame.
+        let make_pipeline = |entry: &'static str, shift: Option<u32>| {
+            let label = match shift {
+                Some(shift) => format!("{entry}@shift{shift}"),
+                None => entry.to_string(),
+            };
+            let constants: &[(&str, f64)] = match shift {
+                Some(shift) => &[("SHIFT", shift as f64)],
+                None => &[],
+            };
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(&label),
                 layout: Some(&pipeline_layout),
                 module: &shader,
                 entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[("SHIFT", shift as f64)],
+                    constants,
                     ..Default::default()
                 },
                 cache: None,
@@ -117,19 +154,19 @@ impl GpuRadixSort {
         };
 
         let histogram_pipelines = [
-            make_pipeline("histogram", 0),
-            make_pipeline("histogram", 8),
-            make_pipeline("histogram", 16),
-            make_pipeline("histogram", 24),
+            make_pipeline("histogram", Some(0)),
+            make_pipeline("histogram", Some(8)),
+            make_pipeline("histogram", Some(16)),
+            make_pipeline("histogram", Some(24)),
         ];
         let scatter_pipelines = [
-            make_pipeline("scatter", 0),
-            make_pipeline("scatter", 8),
-            make_pipeline("scatter", 16),
-            make_pipeline("scatter", 24),
+            make_pipeline("scatter", Some(0)),
+            make_pipeline("scatter", Some(8)),
+            make_pipeline("scatter", Some(16)),
+            make_pipeline("scatter", Some(24)),
         ];
-        let block_scan_pipeline = make_pipeline("block_scan", 0);
-        let bin_scan_pipeline = make_pipeline("bin_scan", 0);
+        let block_scan_pipeline = make_pipeline("block_scan", None);
+        let bin_scan_pipeline = make_pipeline("bin_scan", None);
 
         Self {
             histogram_pipelines,
@@ -140,9 +177,16 @@ impl GpuRadixSort {
         }
     }
 
-    /// Allocate buffers + bind groups sized for up to `num_keys` keys. The
-    /// actual storage rounds up to the next multiple of [`BLOCK_KEYS`].
-    pub fn create_buffers(&self, device: &wgpu::Device, num_keys: u32) -> SortBuffers {
+    /// Allocate buffers + bind groups sized for up to `num_keys` keys, sorting
+    /// the low `num_passes` bytes of each key. The actual storage rounds up to
+    /// the next multiple of [`BLOCK_KEYS`].
+    pub fn create_buffers(
+        &self,
+        device: &wgpu::Device,
+        num_keys: u32,
+        num_passes: u32,
+    ) -> SortBuffers {
+        assert!((1..=NUM_PASSES).contains(&num_passes));
         let num_blocks = num_keys.div_ceil(BLOCK_KEYS).max(1);
         let capacity = num_blocks * BLOCK_KEYS;
 
@@ -255,8 +299,9 @@ impl GpuRadixSort {
             keys_a,
             values_a,
             capacity,
-            _keys_b: keys_b,
-            _values_b: values_b,
+            num_passes,
+            keys_b,
+            values_b,
             _block_hist: block_hist,
             _bin_totals: bin_totals,
             _bin_offsets: bin_offsets,
@@ -266,10 +311,11 @@ impl GpuRadixSort {
         }
     }
 
-    /// Record the 4-pass sort. Caller must upload unsorted `keys` / `values`
-    /// into `buffers.keys_a` / `buffers.values_a` (via `queue.write_buffer`)
-    /// before calling — and submit the encoder afterwards. After submit,
-    /// sorted output lives back in `keys_a` / `values_a`.
+    /// Record the sort over `buffers.num_passes` LSD passes. Caller must upload
+    /// unsorted `keys` / `values` into `buffers.keys_a` / `buffers.values_a`
+    /// (via `queue.write_buffer`) before calling — and submit the encoder
+    /// afterwards. After submit, sorted output lives back in `keys_a` /
+    /// `values_a` (an odd pass count lands in B, so a B→A copy is appended).
     pub fn record_sort(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -295,7 +341,7 @@ impl GpuRadixSort {
             }),
         );
 
-        for pass in 0..NUM_PASSES as usize {
+        for pass in 0..buffers.num_passes as usize {
             let bg = if pass % 2 == 0 {
                 &buffers.bind_group_a2b
             } else {
@@ -320,9 +366,23 @@ impl GpuRadixSort {
             cp.set_pipeline(&self.scatter_pipelines[pass]);
             cp.dispatch_workgroups(num_blocks, 1, 1);
         }
+        self.record_odd_pass_fixup(encoder, buffers);
     }
 
-    /// Record the 4-pass sort with the per-pass workgroup count taken from a
+    /// After an odd number of passes the sorted result sits in the B buffers;
+    /// copy it back to the A (entry+exit) buffers so callers always read A.
+    /// No-op for an even pass count.
+    fn record_odd_pass_fixup(&self, encoder: &mut wgpu::CommandEncoder, buffers: &SortBuffers) {
+        if buffers.num_passes.is_multiple_of(2) {
+            return;
+        }
+        let bytes = (buffers.capacity as u64) * 4;
+        encoder.copy_buffer_to_buffer(&buffers.keys_b, 0, &buffers.keys_a, 0, bytes);
+        encoder.copy_buffer_to_buffer(&buffers.values_b, 0, &buffers.values_a, 0, bytes);
+    }
+
+    /// Record the sort over `buffers.num_passes` passes with the per-pass
+    /// workgroup count taken from a
     /// GPU buffer instead of a CPU-known constant. Used by the GPU cull path:
     /// the cull pass writes the actual visible count into `buffers.uniforms`
     /// and the dispatch dimensions `[num_blocks, 1, 1]` into
@@ -339,17 +399,27 @@ impl GpuRadixSort {
         buffers: &SortBuffers,
         dispatch_buf: &wgpu::Buffer,
         dispatch_offset: u64,
+        timestamps: Option<SortTimestamps<'_>>,
     ) {
-        for pass in 0..NUM_PASSES as usize {
+        let num_passes = buffers.num_passes as usize;
+        for pass in 0..num_passes {
             let bg = if pass % 2 == 0 {
                 &buffers.bind_group_a2b
             } else {
                 &buffers.bind_group_b2a
             };
 
+            let timestamp_writes = timestamps
+                .as_ref()
+                .filter(|_| pass == 0 || pass == num_passes - 1)
+                .map(|ts| wgpu::ComputePassTimestampWrites {
+                    query_set: ts.query_set,
+                    beginning_of_pass_write_index: (pass == 0).then_some(ts.begin_index),
+                    end_of_pass_write_index: (pass == num_passes - 1).then_some(ts.end_index),
+                });
             let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("gaussamer-gpu-sort pass (indirect)"),
-                timestamp_writes: None,
+                timestamp_writes,
             });
             cp.set_bind_group(0, bg, &[]);
 
@@ -365,6 +435,7 @@ impl GpuRadixSort {
             cp.set_pipeline(&self.scatter_pipelines[pass]);
             cp.dispatch_workgroups_indirect(dispatch_buf, dispatch_offset);
         }
+        self.record_odd_pass_fixup(encoder, buffers);
     }
 }
 
@@ -455,10 +526,14 @@ mod tests {
     }
 
     fn run_sort(keys: &[u32], values: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        run_sort_passes(keys, values, NUM_PASSES)
+    }
+
+    fn run_sort_passes(keys: &[u32], values: &[u32], num_passes: u32) -> (Vec<u32>, Vec<u32>) {
         assert_eq!(keys.len(), values.len());
         let (device, queue) = make_device();
         let sorter = GpuRadixSort::new(&device);
-        let bufs = sorter.create_buffers(&device, keys.len() as u32);
+        let bufs = sorter.create_buffers(&device, keys.len() as u32, num_passes);
 
         queue.write_buffer(&bufs.keys_a, 0, bytemuck::cast_slice(keys));
         queue.write_buffer(&bufs.values_a, 0, bytemuck::cast_slice(values));
@@ -561,6 +636,133 @@ mod tests {
         let mut paired: Vec<(u32, u32)> =
             keys.iter().copied().zip(values.iter().copied()).collect();
         paired.sort_by_key(|&(k, _)| k);
+        let (exp_keys, exp_values): (Vec<u32>, Vec<u32>) = paired.into_iter().unzip();
+
+        assert_eq!(out_keys, exp_keys);
+        assert_eq!(out_values, exp_values);
+    }
+
+    // ---- 16-bit / 2-pass mode. Only the low 16 bits of each key are ordered,
+    // so all test keys stay within [0, 0xFFFF] and the reference is a *stable*
+    // sort by the 16-bit key. 2 passes keep the ping-pong even → output in A.
+    // Exercises the sub-32-bit `num_passes` parameterization.
+
+    #[test]
+    fn sort_reverse_small_16bit() {
+        let n: u32 = 100;
+        let keys: Vec<u32> = (0..n).rev().collect();
+        let values: Vec<u32> = (0..n).collect();
+        let (out_keys, out_values) = run_sort_passes(&keys, &values, 2);
+        let expected_keys: Vec<u32> = (0..n).collect();
+        let expected_values: Vec<u32> = (0..n).rev().collect();
+        assert_eq!(out_keys, expected_keys);
+        assert_eq!(out_values, expected_values);
+    }
+
+    #[test]
+    fn sort_reverse_block_boundary_16bit() {
+        // n=5000 crosses the BLOCK_KEYS=2048 boundary; keys < 0xFFFF.
+        let n: u32 = 5000;
+        let keys: Vec<u32> = (0..n).rev().collect();
+        let values: Vec<u32> = (0..n).collect();
+        let (out_keys, out_values) = run_sort_passes(&keys, &values, 2);
+        let expected_keys: Vec<u32> = (0..n).collect();
+        let expected_values: Vec<u32> = (0..n).rev().collect();
+        assert_eq!(out_keys, expected_keys);
+        assert_eq!(out_values, expected_values);
+    }
+
+    #[test]
+    fn sort_random_with_dupes_16bit() {
+        // Stability: equal 16-bit keys keep their input order.
+        let raw = [5u32, 1, 5, 3, 1, 9, 5, 0, 3, 1];
+        let keys: Vec<u32> = raw.to_vec();
+        let values: Vec<u32> = (0..raw.len() as u32).collect();
+        let (out_keys, out_values) = run_sort_passes(&keys, &values, 2);
+
+        let mut paired: Vec<(u32, u32)> =
+            keys.iter().copied().zip(values.iter().copied()).collect();
+        paired.sort_by_key(|&(k, _)| k);
+        let (exp_keys, exp_values): (Vec<u32>, Vec<u32>) = paired.into_iter().unzip();
+
+        assert_eq!(out_keys, exp_keys);
+        assert_eq!(out_values, exp_values);
+    }
+
+    #[test]
+    fn sort_large_realistic_size_16bit() {
+        // 50k keys masked to 16 bits → heavy tie density; stability must hold.
+        let n: u32 = 50_000;
+        let mut rng_state: u32 = 0xC0FFEE_u32;
+        let mut next = || {
+            rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            rng_state
+        };
+        let keys: Vec<u32> = (0..n).map(|_| next() & 0xFFFF).collect();
+        let values: Vec<u32> = (0..n).collect();
+        let (out_keys, out_values) = run_sort_passes(&keys, &values, 2);
+
+        let mut paired: Vec<(u32, u32)> =
+            keys.iter().copied().zip(values.iter().copied()).collect();
+        paired.sort_by_key(|&(k, _)| k);
+        let (exp_keys, exp_values): (Vec<u32>, Vec<u32>) = paired.into_iter().unzip();
+
+        assert_eq!(out_keys, exp_keys);
+        assert_eq!(out_values, exp_values);
+    }
+
+    #[test]
+    fn sort_large_realistic_size_24bit_3pass() {
+        // Odd pass count: result lands in B and record_sort copies it to A.
+        // Keys masked to 24 bits → 3 passes order them exactly.
+        let n: u32 = 50_000;
+        let mut rng_state: u32 = 0x1234_5678_u32;
+        let mut next = || {
+            rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            rng_state
+        };
+        let keys: Vec<u32> = (0..n).map(|_| next() & 0xFF_FFFF).collect();
+        let values: Vec<u32> = (0..n).collect();
+        let (out_keys, out_values) = run_sort_passes(&keys, &values, 3);
+
+        let mut paired: Vec<(u32, u32)> =
+            keys.iter().copied().zip(values.iter().copied()).collect();
+        paired.sort_by_key(|&(k, _)| k);
+        let (exp_keys, exp_values): (Vec<u32>, Vec<u32>) = paired.into_iter().unzip();
+
+        assert_eq!(out_keys, exp_keys);
+        assert_eq!(out_values, exp_values);
+    }
+
+    // ---- Packed depth+index / 4-pass mode: the renderer's depth-sort key is
+    // `(depth16 << 16) | (idx & 0xFFFF)`, sorted over all 4 passes. Heavy
+    // depth16 collisions (many splats clamp to the same end bucket) are broken
+    // by the index in the low bits, giving a *total* order over the 32-bit key.
+    // The point of the fix: the result must not depend on input order (the GPU
+    // cull path fills the input in a per-frame `atomicAdd` race), so feeding a
+    // scrambled input must still land in the unique total order.
+
+    #[test]
+    fn sort_packed_depth_index_4pass() {
+        let n: u32 = 50_000;
+        let mut rng_state: u32 = 0x5EED_1234_u32;
+        let mut next = || {
+            rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            rng_state
+        };
+        // Collapse depth into 4 buckets so most keys tie on depth16 — mirrors
+        // sutro's background splats piling into the clamp end bucket.
+        let keys: Vec<u32> = (0..n)
+            .map(|idx| ((next() % 4) << 16) | (idx & 0xFFFF))
+            .collect();
+        let values: Vec<u32> = (0..n).collect();
+        let (out_keys, out_values) = run_sort_passes(&keys, &values, 4);
+
+        // Total order over the full 32-bit key: input order is irrelevant, so
+        // an unstable reference sort must match exactly.
+        let mut paired: Vec<(u32, u32)> =
+            keys.iter().copied().zip(values.iter().copied()).collect();
+        paired.sort_unstable_by_key(|&(k, _)| k);
         let (exp_keys, exp_values): (Vec<u32>, Vec<u32>) = paired.into_iter().unzip();
 
         assert_eq!(out_keys, exp_keys);

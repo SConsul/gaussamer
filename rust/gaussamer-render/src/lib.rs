@@ -8,19 +8,21 @@ use wgpu::util::DeviceExt;
 pub use wgpu::Color;
 
 pub use crate::camera::{Bbox, Camera};
+pub use crate::prefix_lod::PrefixLodParams;
 
 mod camera;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_timing;
+#[cfg(not(target_arch = "wasm32"))]
 mod lod;
-// Two GPU radix sort backends:
-// - native (Metal/Vulkan/D3D12): `gaussamer_gpu_sort`, written in-tree. Stays out
-//   of the inter-workgroup decoupled-lookback trap that hangs upstream
-//   `wgpu_sort` on Apple Metal.
-// - wasm/WebGPU: `vendored_wgpu_sort` (web-splat's `gpu_rs.rs`). Upstream demo
-//   reportedly runs in Chrome on macOS even though native Metal+Naga hangs,
-//   presumably because Dawn/Tint emits MSL the Metal scheduler is happier with.
-#[cfg(target_arch = "wasm32")]
-mod vendored_wgpu_sort;
+#[cfg(not(target_arch = "wasm32"))]
+mod occlusion;
+mod prefix_lod;
+// GPU radix sort: `gaussamer_gpu_sort`, written in-tree, used on every target.
+// It stays out of the inter-workgroup decoupled-lookback trap that hangs
+// upstream `wgpu_sort` on Apple Metal (dispatch boundaries are the only
+// synchronization; no subgroup ops), which also makes it WebGPU-baseline-safe.
+// The old vendored web-splat sorter (`vendored_wgpu_sort`) is retired.
 
 pub const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -29,20 +31,20 @@ pub struct Renderer {
     centers_uniform_layout: wgpu::BindGroupLayout,
     device: wgpu::Device,
     /// GPU radix sort pipeline. `None` when the GPU-sort path isn't enabled.
-    /// On native this is `gaussamer_gpu_sort::GpuRadixSort` (works on Metal
-    /// natively because there's no inter-workgroup lookback). On wasm we
-    /// keep the vendored web-splat sorter — same WGSL the upstream demo
-    /// runs in Chrome. Activated by `GSPLAT_GPU_SORT=1` at runtime.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// `gaussamer_gpu_sort::GpuRadixSort` on every target — no inter-workgroup
+    /// lookback, so it runs on native Metal and WebGPU alike. It's the default
+    /// (faster than CPU pdqsort on every corpus scene); on native
+    /// `GSPLAT_GPU_SORT=0` opts back into the CPU sort (no runtime opt-out on
+    /// wasm — the decision is compile-time features only).
     gpu_sorter: Option<gaussamer_gpu_sort::GpuRadixSort>,
-    #[cfg(target_arch = "wasm32")]
-    gpu_sorter: Option<vendored_wgpu_sort::GPURSSorter>,
-    /// GPU-side cull pass. `Some` iff `GSPLAT_GPU_CULL=1` and the GPU sort
-    /// is also enabled. Native-only — the cull replaces the CPU pre-filter
-    /// and the 46 MB/frame keys+values upload by writing directly into the
-    /// sorter's input buffers with an atomic slot counter.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// GPU-side cull pass. `Some` unless `GSPLAT_GPU_CULL=0` (native only), and
+    /// only when the GPU sort is also active (the cull writes into the sorter's
+    /// input buffers). On by default — the cull replaces the CPU pre-filter and
+    /// the per-frame keys+values upload by writing directly into the sorter's
+    /// input buffers with an atomic slot counter.
     gpu_cull: Option<GpuCull>,
+    #[cfg(not(target_arch = "wasm32"))]
+    occlusion: Option<occlusion::Occlusion>,
     /// Tile-based compute rasterizer (3DGS paper). `Some` iff
     /// `GSPLAT_TILE_RASTER=1` *and* both gpu_sort + gpu_cull are also on.
     /// Native-only — replaces the per-splat VS/FS draw with a compute
@@ -56,6 +58,10 @@ pub struct Renderer {
     /// render time.
     #[cfg(not(target_arch = "wasm32"))]
     lod: Option<LodPipelines>,
+    /// GPU pass-timestamp telemetry. `Some` iff `GSPLAT_TS=1` and the adapter
+    /// supports `TIMESTAMP_QUERY`. Only the GPU-cull path is instrumented.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_timing: Option<gpu_timing::GpuTiming>,
     output_format: wgpu::TextureFormat,
     #[cfg(target_arch = "wasm32")]
     blit_layout: wgpu::BindGroupLayout,
@@ -83,7 +89,20 @@ pub struct Renderer {
     splats_pipeline: wgpu::RenderPipeline,
 }
 
+/// Whether a GPU-path toggle is enabled — true unless the var is set to `"0"`.
+///
+/// The GPU sort + cull path beats the CPU pdqsort default on every corpus
+/// scene, so it runs by default; the env vars are the escape hatch for A/B
+/// benchmarking and debugging on old drivers. Unset ⇒ enabled.
 #[cfg(not(target_arch = "wasm32"))]
+fn gpu_path_enabled(var: &str) -> bool {
+    match std::env::var(var) {
+        Ok(value) => value != "0",
+        Err(std::env::VarError::NotPresent) => true,
+        Err(e @ std::env::VarError::NotUnicode(_)) => panic!("{var}: {e:?}"),
+    }
+}
+
 struct GpuCull {
     init_pipeline: wgpu::ComputePipeline,
     cull_pipeline: wgpu::ComputePipeline,
@@ -161,10 +180,17 @@ pub struct SplatsResources {
     /// blocking the main thread.
     cpu_cull_proxy: Arc<Vec<[f32; 2]>>,
     gbuf: wgpu::Buffer,
+    /// World-space positions, 12 B/splat (flat f32×3), split out of `gbuf` so
+    /// the GPU-cull pass reads only positions. The VS reads both.
+    pos_buf: wgpu::Buffer,
     /// World-space positions kept on CPU for the per-frame depth-sort.
     /// Arc-wrapped so [`start_async_cull`] can hand a cheap reference to
     /// rayon workers.
     positions: Arc<Vec<Vec3>>,
+    /// Robust (2nd/98th-percentile) scene bbox, kept for per-frame depth-key
+    /// normalization. Trimming outliers concentrates the 16-bit depth-key
+    /// resolution on the geometry the camera actually orbits.
+    robust_bbox: Bbox,
     sh_degree: u8,
     sh_rest_buf: wgpu::Buffer,
     /// Inverse of the scene rotation that was baked into positions+rotations
@@ -179,17 +205,18 @@ pub struct SplatsResources {
     /// from screen center — peripheral splats need more importance to draw.
     /// Useful for zoomed-in / VR / eye-tracked views.
     foveated_strength: f32,
+    /// View-adaptive importance-prefix LOD config. `enabled == false` (native
+    /// default, no env) ⇒ the cull processes the full count, byte-identical to
+    /// no LOD. Wasm defaults it on.
+    prefix_lod: prefix_lod::PrefixLodParams,
     /// Per-scene GPU radix sort buffers. `Some` iff `Renderer.gpu_sorter` is
-    /// initialized. Native uses `gaussamer_gpu_sort::SortBuffers`; wasm uses
-    /// the vendored web-splat `PointCloudSortStuff`.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// initialized and (on wasm) the scene fits the device limits.
     gpu_sort_stuff: Option<gaussamer_gpu_sort::SortBuffers>,
-    #[cfg(target_arch = "wasm32")]
-    gpu_sort_stuff: Option<vendored_wgpu_sort::PointCloudSortStuff>,
-    /// GPU-cull per-scene state. `Some` iff `Renderer.gpu_cull` is enabled.
-    /// Native-only.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// GPU-cull per-scene state. `Some` iff `Renderer.gpu_cull` is enabled and
+    /// (on wasm) the scene fits the device limits.
     gpu_cull_stuff: Option<GpuCullStuff>,
+    #[cfg(not(target_arch = "wasm32"))]
+    occlusion_stuff: Option<occlusion::OcclusionStuff>,
     /// Tile-raster per-scene state. `Some` iff `Renderer.tile_raster` is on.
     /// Native-only. Storage texture is sized to the *last* viewport rendered;
     /// `render_splats_encode_inner` re-creates it on resize.
@@ -198,20 +225,17 @@ pub struct SplatsResources {
     /// LOD per-scene state. `Some` iff `Renderer.lod` is enabled.
     #[cfg(not(target_arch = "wasm32"))]
     lod_stuff: Option<LodStuff>,
-    /// Double-buffered compute pre-pass (64 B/splat). Alternating frames use
-    /// slot 0 vs 1 to avoid a write-after-read stall between the compute pass
-    /// (writes prepass_buf) and the previous frame's render pass (reads it).
+    /// Double-buffered compute pre-pass state. `Some` only on the wasm CPU
+    /// fallback path (no GPU cull); the GPU-cull path draws from `values_a`
+    /// via `draw_indirect` and never runs the prepass.
     #[cfg(target_arch = "wasm32")]
-    prepass_bufs: [wgpu::Buffer; 2],
-    #[cfg(target_arch = "wasm32")]
-    prepass_compute_bgs: [wgpu::BindGroup; 2],
-    #[cfg(target_arch = "wasm32")]
-    prepass_frame: std::cell::Cell<u32>,
-    #[cfg(target_arch = "wasm32")]
-    prepass_params_buf: wgpu::Buffer,
-    #[cfg(target_arch = "wasm32")]
-    prepass_render_bgs: [wgpu::BindGroup; 2],
-    sort_buf: wgpu::Buffer,
+    wasm_prepass: Option<WasmPrepass>,
+    /// Draw-time source of sorted splat indices for the VS. `None` on the
+    /// GPU-cull path, where the draw binds `gpu_sort_stuff.values_a` directly
+    /// (the radix sort leaves its output there) — saving a count×4-byte
+    /// allocation and a per-frame copy. `Some` on every path that uploads
+    /// CPU-computed indices (CPU sort, precomputed cull, wasm prepass).
+    sort_buf: Option<wgpu::Buffer>,
     ubo: wgpu::Buffer,
 }
 
@@ -229,10 +253,11 @@ struct LodStuff {
     num_clusters: u32,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct GpuCullStuff {
-    // Kept alive for the lifetime of the bind group; not accessed by name.
-    _cull_proxy_buf: wgpu::Buffer,
+    /// Per-splat `(world_radius_max, sigmoid_opacity)` on the GPU, COPY_DST so
+    /// the progressive [`Renderer::append_tier`] can write appended tiers into
+    /// the tail.
+    cull_proxy_buf: wgpu::Buffer,
     indirect_args_buf: wgpu::Buffer,
     /// 3×u32 `(workgroups_x, 1, 1)` written by `finalize` and consumed by
     /// the radix sort's histogram + scatter passes via
@@ -240,11 +265,27 @@ struct GpuCullStuff {
     /// `indirect_args_buf`) for clarity; both are GPU-written so neither
     /// has COPY_DST.
     sort_dispatch_args_buf: wgpu::Buffer,
-    _params_buf: wgpu::Buffer,
+    /// `GpuCullParams` (num_splats, capacity). COPY_DST so `append_tier` can
+    /// bump `num_splats` as progressive tiers land.
+    params_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     /// Capacity of the sort buffers (rounded up to sort `BLOCK_KEYS`). The
     /// init dispatch fills `[0..capacity)` of `keys_a` with the sentinel.
     capacity: u32,
+}
+
+/// Double-buffered compute pre-pass state for the wasm CPU-fallback path.
+/// Alternating frames use slot 0 vs 1 to avoid a write-after-read stall
+/// between the compute pass (writes `bufs`) and the previous frame's render
+/// pass (reads it).
+#[cfg(target_arch = "wasm32")]
+struct WasmPrepass {
+    bufs: [wgpu::Buffer; 2],
+    compute_bgs: [wgpu::BindGroup; 2],
+    frame: std::cell::Cell<u32>,
+    /// Per-frame visible-count buffer the host writes each frame.
+    params_buf: wgpu::Buffer,
+    render_bgs: [wgpu::BindGroup; 2],
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -291,8 +332,28 @@ impl SplatsResources {
         Arc::clone(&self.cpu_cull_proxy)
     }
 
+    /// `(min_view_z, inv_range)` for this frame's `view`, feeding the 16-bit
+    /// depth-key normalization shared by the CPU cull and the GPU cull shaders.
+    pub fn depth_key_range(&self, view: Mat4) -> (f32, f32) {
+        depth_key_range(view, &self.robust_bbox)
+    }
+
     pub const fn count(&self) -> u32 {
         self.count
+    }
+
+    /// `true` when this scene culls + sorts entirely on the GPU, so the
+    /// per-frame CPU sort over [`Self::positions`] is dead work.
+    pub const fn uses_gpu_cull(&self) -> bool {
+        self.gpu_cull_stuff.is_some()
+    }
+
+    /// Release the CPU position copy. Valid only on the GPU-cull path, where
+    /// nothing reads [`Self::positions`] per frame; the caller keeps its own
+    /// position source (e.g. the original `Gaussians`) for picking.
+    pub fn release_positions(&mut self) {
+        assert!(self.uses_gpu_cull());
+        self.positions = Arc::new(Vec::new());
     }
 
     /// Record the inverse of the scene rotation that was applied at load time
@@ -311,6 +372,17 @@ impl SplatsResources {
 
     pub const fn foveated_strength(&self) -> f32 {
         self.foveated_strength
+    }
+
+    /// Override the view-adaptive importance-prefix LOD config (see
+    /// [`prefix_lod::PrefixLodParams`]). The viewer calls this to honor the
+    /// `?lod=` URL param; unset leaves the per-platform default.
+    pub const fn set_prefix_lod(&mut self, params: prefix_lod::PrefixLodParams) {
+        self.prefix_lod = params;
+    }
+
+    pub const fn prefix_lod(&self) -> prefix_lod::PrefixLodParams {
+        self.prefix_lod
     }
 }
 
@@ -357,6 +429,16 @@ impl Renderer {
 
     pub const fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    /// Latest GPU pass timings, or `None` when telemetry is off (`GSPLAT_TS`
+    /// unset), unsupported, or no measured frame has been read back yet.
+    /// Native-only; the GPU-cull path is the only instrumented path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn gpu_pass_times(&self) -> Option<gpu_timing::GpuPassTimes> {
+        self.gpu_timing
+            .as_ref()
+            .and_then(gpu_timing::GpuTiming::latest)
     }
 
     pub fn from_device(
@@ -468,6 +550,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let splats_pipeline_layout =
@@ -526,28 +618,38 @@ impl Renderer {
             .contains(wgpu::Features::VERTEX_WRITABLE_STORAGE)
             .then(|| build_profile_pipeline(&device, output_format_for_pipeline));
 
-        // Renderer-path toggles are now Cargo features (gpu-sort, gpu-cull,
-        // tile-raster, lod). The dependency arrows live in Cargo.toml:
-        // `gpu-cull = ["gpu-sort"]`, `tile-raster = ["gpu-cull"]`,
-        // `lod = ["gpu-cull"]`. `cfg!(feature = "...")` evaluates at compile
-        // time so the alternative arm is dead-code-eliminated by the
-        // optimizer — same shape as the old env-var gates, no runtime cost.
+        // GPU sort + cull is the native default (compiled in via the `gpu-cull`
+        // default feature); `gpu_path_enabled` is the runtime opt-out. Building
+        // `--no-default-features` drops the path at compile time, so the
+        // `cfg!` guard keeps the env var inert when the code isn't there.
+        // On wasm the env-var opt-out doesn't exist (no `std::env`); the
+        // decision is compile-time features only.
         #[cfg(not(target_arch = "wasm32"))]
-        let gpu_sorter =
-            cfg!(feature = "gpu-sort").then(|| gaussamer_gpu_sort::GpuRadixSort::new(&device));
+        let gpu_sort_on = cfg!(feature = "gpu-sort") && gpu_path_enabled("GSPLAT_GPU_SORT");
         #[cfg(target_arch = "wasm32")]
-        let gpu_sorter: Option<vendored_wgpu_sort::GPURSSorter> = None;
-        #[cfg(target_arch = "wasm32")]
-        let _ = &queue; // silence unused-var when GPU sort is off on wasm
+        let gpu_sort_on = cfg!(feature = "gpu-sort");
+        let gpu_sorter = gpu_sort_on.then(|| gaussamer_gpu_sort::GpuRadixSort::new(&device));
 
         // GPU-cull pass. The cull writes straight into the sorter's input
-        // buffers, so it requires the GPU sort to be active — the
-        // `gpu-cull = ["gpu-sort"]` feature dep makes that automatic, but we
-        // still guard at runtime in case a future caller constructs a
-        // sorter-less Renderer via a different path.
+        // buffers, so it requires the GPU sort to be active; `GSPLAT_GPU_SORT=0`
+        // therefore disables the cull too.
         #[cfg(not(target_arch = "wasm32"))]
-        let gpu_cull =
-            (gpu_sorter.is_some() && cfg!(feature = "gpu-cull")).then(|| build_gpu_cull(&device));
+        let gpu_cull_on = gpu_sorter.is_some()
+            && cfg!(feature = "gpu-cull")
+            && gpu_path_enabled("GSPLAT_GPU_CULL");
+        #[cfg(target_arch = "wasm32")]
+        let gpu_cull_on = gpu_sorter.is_some() && cfg!(feature = "gpu-cull");
+        #[cfg(not(target_arch = "wasm32"))]
+        let occlusion = occlusion::requested().then(|| {
+            assert!(gpu_cull_on);
+            occlusion::Occlusion::new(&device)
+        });
+        // The occlusion passes project every candidate themselves.
+        #[cfg(not(target_arch = "wasm32"))]
+        let exact_reject = occlusion.is_none();
+        #[cfg(target_arch = "wasm32")]
+        let exact_reject = true;
+        let gpu_cull = gpu_cull_on.then(|| build_gpu_cull(&device, exact_reject));
 
         // Tile-raster path. Composes on top of gpu-cull by consuming its
         // depth-sorted visible-splat list into a per-tile binning +
@@ -560,6 +662,22 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let lod = (gpu_cull.is_some() && cfg!(feature = "lod"))
             .then(|| build_lod_pipelines(&device, output_format_for_pipeline));
+
+        // GPU pass-timestamp telemetry (opt-in via `GSPLAT_TS=1`). Requires the
+        // device to have been created with `TIMESTAMP_QUERY` — the request is
+        // gated on the same env var, so a missing feature here means the
+        // adapter lacks it. Warn once and continue without.
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu_timing = gpu_timing::requested().then(|| {
+            if device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                Some(gpu_timing::GpuTiming::new(&device, &queue))
+            } else {
+                log::warn!("GSPLAT_TS=1 but adapter lacks TIMESTAMP_QUERY; timing disabled");
+                None
+            }
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu_timing = gpu_timing.flatten();
 
         #[cfg(target_arch = "wasm32")]
         let (blit_layout, blit_pipeline, blit_sampler) =
@@ -578,12 +696,15 @@ impl Renderer {
             centers_uniform_layout,
             device,
             gpu_sorter,
-            #[cfg(not(target_arch = "wasm32"))]
             gpu_cull,
+            #[cfg(not(target_arch = "wasm32"))]
+            occlusion,
             #[cfg(not(target_arch = "wasm32"))]
             tile_raster,
             #[cfg(not(target_arch = "wasm32"))]
             lod,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_timing,
             output_format,
             #[cfg(target_arch = "wasm32")]
             blit_layout,
@@ -656,6 +777,10 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&packed),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        let splats_sort_binding: &wgpu::Buffer = match resources.sort_buf.as_ref() {
+            Some(b) => b,
+            None => &resources.gpu_sort_stuff.as_ref().unwrap().values_a,
+        };
         resources.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("splats.bind_group"),
             layout: &self.splats_layout,
@@ -670,29 +795,30 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: resources.sort_buf.as_entire_binding(),
+                    resource: splats_sort_binding.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: resources.sh_rest_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: resources.pos_buf.as_entire_binding(),
+                },
             ],
         });
+        // The prepass bind groups (fallback path only) reference `sh_rest_buf`,
+        // so rebuild them against the new buffer.
         #[cfg(target_arch = "wasm32")]
-        {
-            let (compute_bgs, render_bgs) = build_prepass_bind_groups(
-                &self.device,
-                &self.prepass_compute_layout,
-                &self.prepass_render_layout,
+        if resources.wasm_prepass.is_some() {
+            resources.wasm_prepass = Some(self.build_wasm_prepass(
                 &resources.ubo,
                 &resources.gbuf,
-                &resources.sort_buf,
+                &resources.pos_buf,
+                resources.sort_buf.as_ref().unwrap(),
                 &resources.sh_rest_buf,
-                &resources.prepass_bufs,
-                &resources.prepass_params_buf,
-            );
-            resources.prepass_compute_bgs = compute_bgs;
-            resources.prepass_render_bgs = render_bgs;
+                count,
+            ));
         }
         resources.sh_degree = sh_degree.get();
     }
@@ -712,6 +838,14 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&gpu_data),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        let positions_flat = flatten_positions(&gaussians.positions);
+        let pos_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splats.positions"),
+                contents: bytemuck::cast_slice(&positions_flat),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
         let sh_rest_packed = pack_sh_rest_f16(&gaussians.sh_rest, count, gaussians.sh_degree);
         let sh_rest_buf = self
             .device
@@ -720,18 +854,53 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&sh_rest_packed),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-        let sort_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("splats.sort"),
-            size: (count as u64) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let ubo = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splats.ubo"),
             size: std::mem::size_of::<SplatsCameraUbo>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // The GPU cull+sort path is used when the sorter is present and (on
+        // wasm) the scene's storage bindings fit the device limits; otherwise
+        // we fall back to the CPU cull + upload into `sort_buf`.
+        let gpu_ok = gpu_cull_fits_limits(&self.device, count as u32);
+        let gpu_sort_stuff = self
+            .gpu_sorter
+            .as_ref()
+            .filter(|_| gpu_ok)
+            .map(|s| s.create_buffers(&self.device, count as u32, DEPTH_SORT_PASSES));
+        let gpu_cull_stuff = match (self.gpu_cull.as_ref(), gpu_sort_stuff.as_ref()) {
+            (Some(cull), Some(sort_stuff)) => Some(build_gpu_cull_stuff(
+                &self.device,
+                &self.queue,
+                cull,
+                &ubo,
+                &gbuf,
+                &pos_buf,
+                &cpu_cull_proxy,
+                count as u32,
+                sort_stuff,
+            )),
+            (Some(_), None) | (None, _) => None,
+        };
+
+        // On the GPU-cull path the sort leaves the sorted splat indices in
+        // `gpu_sort_stuff.values_a`, which the draw binds directly — so
+        // `sort_buf` is never allocated (~23 MB on garden). Every other path
+        // uploads CPU-computed indices into `sort_buf`.
+        let draw_from_values_a = gpu_cull_stuff.is_some();
+        let sort_buf = (!draw_from_values_a).then(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("splats.sort"),
+                size: (count as u64) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let splats_sort_binding: &wgpu::Buffer = match sort_buf.as_ref() {
+            Some(b) => b,
+            None => &gpu_sort_stuff.as_ref().unwrap().values_a,
+        };
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("splats.bind_group"),
             layout: &self.splats_layout,
@@ -746,38 +915,18 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: sort_buf.as_entire_binding(),
+                    resource: splats_sort_binding.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: sh_rest_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: pos_buf.as_entire_binding(),
+                },
             ],
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        let gpu_sort_stuff = self
-            .gpu_sorter
-            .as_ref()
-            .map(|s| s.create_buffers(&self.device, count as u32));
-        #[cfg(target_arch = "wasm32")]
-        let gpu_sort_stuff = self
-            .gpu_sorter
-            .as_ref()
-            .map(|s| s.create_sort_stuff(&self.device, count));
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let gpu_cull_stuff = match (self.gpu_cull.as_ref(), gpu_sort_stuff.as_ref()) {
-            (Some(cull), Some(sort_stuff)) => Some(build_gpu_cull_stuff(
-                &self.device,
-                cull,
-                &ubo,
-                &gbuf,
-                &cpu_cull_proxy,
-                count as u32,
-                sort_stuff,
-            )),
-            _ => None,
-        };
 
         #[cfg(not(target_arch = "wasm32"))]
         let tile_raster_stuff = match (
@@ -792,6 +941,7 @@ impl Renderer {
                     tr,
                     &ubo,
                     &gbuf,
+                    &pos_buf,
                     &sh_rest_buf,
                     sort_stuff,
                     cull_stuff,
@@ -801,6 +951,41 @@ impl Renderer {
             _ => None,
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let occlusion_stuff = self.occlusion.as_ref().map(|occlusion| {
+            let sort_stuff = gpu_sort_stuff.as_ref().unwrap();
+            let cull_stuff = gpu_cull_stuff.as_ref().unwrap();
+            let candidates = occlusion::Candidates::new(&self.device, cull_stuff.capacity);
+            let cull = gpu_cull_bind_group(
+                &self.device,
+                self.gpu_cull.as_ref().unwrap(),
+                [
+                    &ubo,
+                    &pos_buf,
+                    &cull_stuff.cull_proxy_buf,
+                    &candidates.keys,
+                    &candidates.values,
+                    &candidates.args,
+                    &cull_stuff.params_buf,
+                    sort_stuff.uniforms_buffer(),
+                    &cull_stuff.sort_dispatch_args_buf,
+                    &gbuf,
+                ],
+            );
+            occlusion.build_stuff(
+                &self.device,
+                candidates,
+                cull,
+                &occlusion::SceneBuffers {
+                    camera: &ubo,
+                    draw_args: &cull_stuff.indirect_args_buf,
+                    gaussians: &gbuf,
+                    keys: &sort_stuff.keys_a,
+                    positions: &pos_buf,
+                    values: &sort_stuff.values_a,
+                },
+            )
+        });
         #[cfg(not(target_arch = "wasm32"))]
         let lod_stuff = match (
             self.lod.as_ref(),
@@ -813,6 +998,7 @@ impl Renderer {
                 gaussians,
                 &ubo,
                 &gbuf,
+                &pos_buf,
                 &sh_rest_buf,
                 &cpu_cull_proxy,
                 sort_stuff,
@@ -822,8 +1008,57 @@ impl Renderer {
             _ => None,
         };
 
+        // The compute pre-pass only serves the wasm CPU-fallback path (thin VS
+        // reading a projected-instance buffer); the GPU-cull path draws inline
+        // via `splats.wgsl` + draw_indirect, so it builds no prepass.
         #[cfg(target_arch = "wasm32")]
-        let prepass_bufs = std::array::from_fn(|i| {
+        let wasm_prepass = sort_buf
+            .as_ref()
+            .map(|sb| self.build_wasm_prepass(&ubo, &gbuf, &pos_buf, sb, &sh_rest_buf, count));
+
+        SplatsResources {
+            bind_group,
+            count: count as u32,
+            cpu_cull_proxy: Arc::new(cpu_cull_proxy),
+            foveated_strength: 0.0,
+            gbuf,
+            gpu_sort_stuff,
+            gpu_cull_stuff,
+            #[cfg(not(target_arch = "wasm32"))]
+            occlusion_stuff,
+            #[cfg(not(target_arch = "wasm32"))]
+            tile_raster_stuff,
+            #[cfg(not(target_arch = "wasm32"))]
+            lod_stuff,
+            pos_buf,
+            positions: Arc::new(gaussians.positions.clone()),
+            prefix_lod: prefix_lod::PrefixLodParams::platform_default(),
+            robust_bbox: Bbox::from_positions_robust(&gaussians.positions),
+            #[cfg(target_arch = "wasm32")]
+            wasm_prepass,
+            sh_degree: gaussians.sh_degree.get(),
+            sh_rest_buf,
+            sh_rot_inv: Mat4::IDENTITY,
+            sort_buf,
+            ubo,
+        }
+    }
+
+    /// Build the double-buffered compute pre-pass state for the CPU-fallback
+    /// render path. `count` sizes the per-instance prepass buffers (pass the
+    /// full capacity on the progressive path). `sort_buf` is the sorted-index
+    /// source the thin VS reads.
+    #[cfg(target_arch = "wasm32")]
+    fn build_wasm_prepass(
+        &self,
+        ubo: &wgpu::Buffer,
+        gbuf: &wgpu::Buffer,
+        pos_buf: &wgpu::Buffer,
+        sort_buf: &wgpu::Buffer,
+        sh_rest_buf: &wgpu::Buffer,
+        count: usize,
+    ) -> WasmPrepass {
+        let bufs = std::array::from_fn(|i| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(if i == 0 {
                     "prepass.buf.0"
@@ -835,55 +1070,30 @@ impl Renderer {
                 mapped_at_creation: false,
             })
         });
-        #[cfg(target_arch = "wasm32")]
-        let prepass_params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("prepass.params"),
             size: std::mem::size_of::<PrepassParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        #[cfg(target_arch = "wasm32")]
-        let (prepass_compute_bgs, prepass_render_bgs) = build_prepass_bind_groups(
+        let (compute_bgs, render_bgs) = build_prepass_bind_groups(
             &self.device,
             &self.prepass_compute_layout,
             &self.prepass_render_layout,
-            &ubo,
-            &gbuf,
-            &sort_buf,
-            &sh_rest_buf,
-            &prepass_bufs,
-            &prepass_params_buf,
-        );
-
-        SplatsResources {
-            bind_group,
-            count: count as u32,
-            cpu_cull_proxy: Arc::new(cpu_cull_proxy),
-            foveated_strength: 0.0,
-            gbuf,
-            gpu_sort_stuff,
-            #[cfg(not(target_arch = "wasm32"))]
-            gpu_cull_stuff,
-            #[cfg(not(target_arch = "wasm32"))]
-            tile_raster_stuff,
-            #[cfg(not(target_arch = "wasm32"))]
-            lod_stuff,
-            positions: Arc::new(gaussians.positions.clone()),
-            #[cfg(target_arch = "wasm32")]
-            prepass_bufs,
-            #[cfg(target_arch = "wasm32")]
-            prepass_compute_bgs,
-            #[cfg(target_arch = "wasm32")]
-            prepass_frame: std::cell::Cell::new(0),
-            #[cfg(target_arch = "wasm32")]
-            prepass_params_buf,
-            #[cfg(target_arch = "wasm32")]
-            prepass_render_bgs,
-            sh_degree: gaussians.sh_degree.get(),
-            sh_rest_buf,
-            sh_rot_inv: Mat4::IDENTITY,
-            sort_buf,
             ubo,
+            gbuf,
+            pos_buf,
+            sort_buf,
+            sh_rest_buf,
+            &bufs,
+            &params_buf,
+        );
+        WasmPrepass {
+            bufs,
+            compute_bgs,
+            frame: std::cell::Cell::new(0),
+            params_buf,
+            render_bgs,
         }
     }
 
@@ -892,9 +1102,10 @@ impl Renderer {
     /// into the tail via [`Self::append_tier`] — no rebuild, no re-pack of
     /// already-loaded splats. Used by the progressive (`.pspz`) web path.
     ///
-    /// Wasm renders via the CPU depth-sort over `positions`, so growing
-    /// `positions` + a partially-filled capacity buffer Just Works; the
-    /// bind group (built once here) stays valid across appends.
+    /// The GPU cull+sort path (default) reads `num_splats` from a uniform the
+    /// append bumps, so a partially-filled capacity buffer Just Works; the CPU
+    /// fallback grows `positions` + `sort_buf` the same way. The bind groups
+    /// built once here stay valid across appends.
     #[cfg(target_arch = "wasm32")]
     pub fn build_splats_resources_capacity(
         &self,
@@ -916,6 +1127,18 @@ impl Renderer {
         self.queue
             .write_buffer(&gbuf, 0, bytemuck::cast_slice(&gpu_data));
 
+        let pos_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splats.positions.capacity"),
+            size: (capacity * std::mem::size_of::<[f32; 3]>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(
+            &pos_buf,
+            0,
+            bytemuck::cast_slice(&flatten_positions(&first.positions)),
+        );
+
         let sh_rest_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splats.sh_rest.capacity"),
             size: (capacity * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
@@ -926,18 +1149,48 @@ impl Renderer {
         self.queue
             .write_buffer(&sh_rest_buf, 0, bytemuck::cast_slice(&sh_rest_packed));
 
-        let sort_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("splats.sort"),
-            size: (capacity as u64) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let ubo = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splats.ubo"),
             size: std::mem::size_of::<SplatsCameraUbo>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        // Buffers are pre-sized to the full capacity, so the limits check uses
+        // `capacity` (not `n0`): a later tier can't grow past it.
+        let gpu_ok = gpu_cull_fits_limits(&self.device, capacity as u32);
+        let gpu_sort_stuff = self
+            .gpu_sorter
+            .as_ref()
+            .filter(|_| gpu_ok)
+            .map(|s| s.create_buffers(&self.device, capacity as u32, DEPTH_SORT_PASSES));
+        let gpu_cull_stuff = match (self.gpu_cull.as_ref(), gpu_sort_stuff.as_ref()) {
+            (Some(cull), Some(sort_stuff)) => Some(build_gpu_cull_stuff(
+                &self.device,
+                &self.queue,
+                cull,
+                &ubo,
+                &gbuf,
+                &pos_buf,
+                &cpu_cull_proxy,
+                n0 as u32,
+                sort_stuff,
+            )),
+            (Some(_), None) | (None, _) => None,
+        };
+        let draw_from_values_a = gpu_cull_stuff.is_some();
+        let sort_buf = (!draw_from_values_a).then(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("splats.sort"),
+                size: (capacity as u64) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let splats_sort_binding: &wgpu::Buffer = match sort_buf.as_ref() {
+            Some(b) => b,
+            None => &gpu_sort_stuff.as_ref().unwrap().values_a,
+        };
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("splats.bind_group"),
             layout: &self.splats_layout,
@@ -952,49 +1205,26 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: sort_buf.as_entire_binding(),
+                    resource: splats_sort_binding.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: sh_rest_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: pos_buf.as_entire_binding(),
+                },
             ],
         });
-        let gpu_sort_stuff = self
-            .gpu_sorter
+
+        let wasm_prepass = sort_buf
             .as_ref()
-            .map(|s| s.create_sort_stuff(&self.device, capacity));
-        let prepass_bufs = std::array::from_fn(|i| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(if i == 0 {
-                    "prepass.buf.0"
-                } else {
-                    "prepass.buf.1"
-                }),
-                size: (capacity as u64) * 64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
-        });
-        let prepass_params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("prepass.params"),
-            size: std::mem::size_of::<PrepassParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let (prepass_compute_bgs, prepass_render_bgs) = build_prepass_bind_groups(
-            &self.device,
-            &self.prepass_compute_layout,
-            &self.prepass_render_layout,
-            &ubo,
-            &gbuf,
-            &sort_buf,
-            &sh_rest_buf,
-            &prepass_bufs,
-            &prepass_params_buf,
-        );
+            .map(|sb| self.build_wasm_prepass(&ubo, &gbuf, &pos_buf, sb, &sh_rest_buf, capacity));
+
         let mut positions = Vec::with_capacity(capacity);
         positions.extend_from_slice(&first.positions);
+        let robust_bbox = Bbox::from_positions_robust(&positions);
         SplatsResources {
             bind_group,
             count: n0 as u32,
@@ -1002,12 +1232,12 @@ impl Renderer {
             foveated_strength: 0.0,
             gbuf,
             gpu_sort_stuff,
+            gpu_cull_stuff,
+            pos_buf,
             positions: Arc::new(positions),
-            prepass_bufs,
-            prepass_compute_bgs,
-            prepass_frame: std::cell::Cell::new(0),
-            prepass_params_buf,
-            prepass_render_bgs,
+            prefix_lod: prefix_lod::PrefixLodParams::platform_default(),
+            robust_bbox,
+            wasm_prepass,
             sh_degree: first.sh_degree.get(),
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
@@ -1030,15 +1260,42 @@ impl Renderer {
             (offset * std::mem::size_of::<GaussianGpu>()) as u64,
             bytemuck::cast_slice(&gpu_data),
         );
+        self.queue.write_buffer(
+            &resources.pos_buf,
+            (offset * std::mem::size_of::<[f32; 3]>()) as u64,
+            bytemuck::cast_slice(&flatten_positions(&tier.positions)),
+        );
         let packed = pack_sh_rest_f16(&tier.sh_rest, tier.count(), tier.sh_degree);
         self.queue.write_buffer(
             &resources.sh_rest_buf,
             (offset * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
             bytemuck::cast_slice(&packed),
         );
+        // The GPU cull reads the appended tier straight from `cull_proxy_buf`
+        // and bounds itself by `params.num_splats`, so write the proxy tail and
+        // bump the count in the uniform. Without this the cull would ignore the
+        // newly appended splats.
+        if let Some(cull_stuff) = resources.gpu_cull_stuff.as_ref() {
+            self.queue.write_buffer(
+                &cull_stuff.cull_proxy_buf,
+                (offset * std::mem::size_of::<[f32; 2]>()) as u64,
+                bytemuck::cast_slice(&cull_proxy),
+            );
+            let params = GpuCullParams {
+                num_splats: resources.count + tier.count() as u32,
+                capacity: cull_stuff.capacity,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            self.queue
+                .write_buffer(&cull_stuff.params_buf, 0, bytemuck::bytes_of(&params));
+        }
         Arc::make_mut(&mut resources.positions).extend_from_slice(&tier.positions);
         Arc::make_mut(&mut resources.cpu_cull_proxy).extend_from_slice(&cull_proxy);
         resources.count += tier.count() as u32;
+        // Widen the depth-key range to cover the newly appended tier so its
+        // splats don't all clamp to one 16-bit bucket.
+        resources.robust_bbox = Bbox::from_positions_robust(&resources.positions);
     }
 
     /// Native fallback: progressive incremental upload is a wasm/web path
@@ -1110,25 +1367,34 @@ impl Renderer {
         // shader reads positions/cull_proxy from GPU buffers, writes
         // (keys, values) into the sorter's input buffers, and bumps the
         // indirect-draw instance count. CPU never learns the visible count.
-        #[cfg(not(target_arch = "wasm32"))]
         let use_gpu_cull = self.gpu_cull.is_some() && resources.gpu_cull_stuff.is_some();
-        #[cfg(target_arch = "wasm32")]
-        let use_gpu_cull = false;
+        // Importance-prefix LOD cap (disabled = full count → byte-identical).
+        let eff_count = prefix_lod::effective_count(
+            &resources.prefix_lod,
+            resources.count,
+            &resources.robust_bbox,
+            camera,
+            viewport,
+        );
         #[cfg(not(target_arch = "wasm32"))]
         let use_lod = self.lod.is_some() && resources.lod_stuff.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let use_tile_raster = self.tile_raster.is_some() && resources.tile_raster_stuff.is_some();
-        #[cfg(target_arch = "wasm32")]
-        let _use_tile_raster: bool = false;
 
         let view_m = camera.view;
-        const GPU_IMPORTANCE_CULL: f32 = 1.85;
+        // Importance-cull floor at a 720p reference, scaled by viewport height so
+        // culling is resolution-independent (mirrors gpu_cull.wgsl / splats.wgsl).
+        const GPU_IMPORTANCE_CULL: f32 = 2.0;
+        const IMPORTANCE_CULL_REF_HEIGHT: f32 = 720.0;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167; // 3 * sqrt(0.3)
+        let importance_cull =
+            GPU_IMPORTANCE_CULL * (viewport.1 as f32 / IMPORTANCE_CULL_REF_HEIGHT);
         let proj00 = camera.proj.x_axis.x;
         let proj11 = camera.proj.y_axis.y;
         let frustum = (proj00, proj11);
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
         let cull_proxy = &resources.cpu_cull_proxy;
+        let (depth_min, depth_inv_range) = resources.depth_key_range(view_m);
         let sort_start = Instant::now();
         let use_gpu_sort = self.gpu_sorter.is_some() && resources.gpu_sort_stuff.is_some();
         let cull_u64 = |(i, p): (usize, &glam::Vec3)| -> Option<u64> {
@@ -1137,8 +1403,10 @@ impl Renderer {
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
-                GPU_IMPORTANCE_CULL,
+                importance_cull,
                 frustum,
+                depth_min,
+                depth_inv_range,
                 i as u32,
             )
         };
@@ -1148,8 +1416,10 @@ impl Renderer {
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
-                GPU_IMPORTANCE_CULL,
+                importance_cull,
                 frustum,
+                depth_min,
+                depth_inv_range,
                 i as u32,
             )
         };
@@ -1211,58 +1481,57 @@ impl Renderer {
         let sort_elapsed = sort_start.elapsed();
 
         let encode_start = Instant::now();
-        let camera_ubo = SplatsCameraUbo::from((
+        let camera_ubo = SplatsCameraUbo::new(
             camera,
             [width as f32, height as f32],
             resources.sh_degree,
             resources.sh_rot_inv,
             resources.foveated_strength,
-        ));
+            depth_min,
+            depth_inv_range,
+        );
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
         if let Some((keys, values)) = gpu_keys_values.as_ref() {
             // Upload unsorted (keys, values) into the sorter's input buffers.
+            // gaussamer_gpu_sort writes the uniforms itself inside record_sort
+            // (num_keys + num_blocks from the `visible` count passed below).
             let sort_stuff = resources.gpu_sort_stuff.as_ref().unwrap();
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.queue
-                    .write_buffer(&sort_stuff.keys_a, 0, bytemuck::cast_slice(keys));
-                self.queue
-                    .write_buffer(&sort_stuff.values_a, 0, bytemuck::cast_slice(values));
-                // gaussamer_gpu_sort writes the uniforms itself inside record_sort
-                // (it needs num_keys + num_blocks, computed from this frame's
-                // `visible` count we pass in below).
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                self.queue
-                    .write_buffer(&sort_stuff.sorter_b_a, 0, bytemuck::cast_slice(keys));
-                self.queue
-                    .write_buffer(&sort_stuff.sorter_p_a, 0, bytemuck::cast_slice(values));
-                // Overwrite GeneralInfo.keys_size (first u32 of sorter_uni)
-                // with this frame's visible count.
-                self.queue.write_buffer(
-                    &sort_stuff.sorter_uni,
-                    0,
-                    bytemuck::bytes_of(&(visible as u32)),
-                );
-            }
+            self.queue
+                .write_buffer(&sort_stuff.keys_a, 0, bytemuck::cast_slice(keys));
+            self.queue
+                .write_buffer(&sort_stuff.values_a, 0, bytemuck::cast_slice(values));
         } else if let Some(cull) = precomputed_cull {
             if sort_dirty {
                 self.queue.write_buffer(
-                    &resources.sort_buf,
+                    resources.sort_buf.as_ref().unwrap(),
                     0,
                     bytemuck::cast_slice(&cull.sort_idx),
                 );
             }
-        } else {
+        } else if let Some(sort_buf) = resources.sort_buf.as_ref() {
+            // GPU-cull path has no `sort_buf` (draws from `values_a`) and
+            // leaves `sort_idx` empty, so this only fires on the CPU path.
             self.queue
-                .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&sort_idx));
+                .write_buffer(sort_buf, 0, bytemuck::cast_slice(&sort_idx));
         }
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // GPU pass-timestamp telemetry: only the plain GPU-cull path writes all
+        // six slots (cull pass + sort + splats render pass). LOD / tile-raster
+        // take different pass structures, so they're left uninstrumented.
+        // `before_encode` advances the one-frame-late readback and reports
+        // whether this frame's passes should carry timestamp writes.
+        #[cfg(not(target_arch = "wasm32"))]
+        let ts = if use_gpu_cull && !use_lod && !use_tile_raster {
+            self.gpu_timing.as_ref()
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let measure = ts.is_some_and(gpu_timing::GpuTiming::before_encode);
         #[cfg(not(target_arch = "wasm32"))]
         if use_lod {
             // LOD cull: one workgroup per cluster, K threads each. Emits
@@ -1304,18 +1573,28 @@ impl Renderer {
                 sort_stuff,
                 &lod_stuff.sort_dispatch_args_buf,
                 0,
+                None,
             );
             // No copy to resources.sort_buf: the LOD splats pipeline binds
             // sort_stuff.values_a at binding 2 directly. Saves a per-frame
             // copy that the gpu_cull path can't avoid (its VS reads through
             // the existing sort_buf binding).
-        } else if use_gpu_cull {
-            // Init: zero indirect_args + fill keys_a with 0xFFFFFFFF sentinels.
-            // Cull: per-splat depth-test → atomic-allocated write into keys/values.
-            // Finalize: read the visible count and prime the sort's uniforms +
-            //           indirect-dispatch args so the sort only processes the
-            //           visible prefix instead of the full capacity.
-            // Sort: indirect dispatch over the visible range.
+        }
+
+        // GPU cull+sort. Runs on native and wasm alike (the sorter has no
+        // inter-workgroup lookback, so it's WebGPU-baseline-safe). LOD, above,
+        // takes the same cull+sort tail with its own dispatch, so exclude it.
+        //   Init: zero indirect_args + fill keys_a with 0xFFFFFFFF sentinels.
+        //   Cull: per-splat depth-test → atomic-allocated write into keys/values.
+        //   Finalize: read the visible count and prime the sort's uniforms +
+        //             indirect-dispatch args so the sort only processes the
+        //             visible prefix instead of the full capacity.
+        //   Sort: indirect dispatch over the visible range.
+        #[cfg(not(target_arch = "wasm32"))]
+        let run_gpu_cull = use_gpu_cull && !use_lod;
+        #[cfg(target_arch = "wasm32")]
+        let run_gpu_cull = use_gpu_cull;
+        if run_gpu_cull {
             let cull = self.gpu_cull.as_ref().unwrap();
             let stuff = resources.gpu_cull_stuff.as_ref().unwrap();
             let sort_stuff = resources.gpu_sort_stuff.as_ref().unwrap();
@@ -1323,36 +1602,83 @@ impl Renderer {
             let capacity = stuff.capacity;
             const BLOCK_SIZE: u32 = 256;
             {
+                // Pass-timestamp telemetry is native-only.
+                #[cfg(not(target_arch = "wasm32"))]
+                let cull_timestamps = measure.then(|| wgpu::ComputePassTimestampWrites {
+                    query_set: ts.unwrap().query_set(),
+                    beginning_of_pass_write_index: Some(gpu_timing::CULL_BEGIN),
+                    end_of_pass_write_index: Some(gpu_timing::CULL_END),
+                });
+                #[cfg(target_arch = "wasm32")]
+                let cull_timestamps: Option<wgpu::ComputePassTimestampWrites> = None;
                 let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gpu_cull"),
-                    timestamp_writes: None,
+                    timestamp_writes: cull_timestamps,
                 });
                 cp.set_bind_group(0, &stuff.bind_group, &[]);
                 cp.set_pipeline(&cull.init_pipeline);
                 cp.dispatch_workgroups(capacity.div_ceil(BLOCK_SIZE), 1, 1);
-                cp.set_pipeline(&cull.cull_pipeline);
-                cp.dispatch_workgroups(resources.count.div_ceil(BLOCK_SIZE), 1, 1);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(occlusion), Some(occlusion_stuff)) =
+                    (self.occlusion.as_ref(), resources.occlusion_stuff.as_ref())
+                {
+                    drop(cp);
+                    occlusion.record(
+                        &self.device,
+                        &mut encoder,
+                        occlusion_stuff,
+                        cull,
+                        eff_count,
+                        viewport,
+                    );
+                    cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("gpu_cull.finalize"),
+                        timestamp_writes: None,
+                    });
+                    cp.set_bind_group(0, &stuff.bind_group, &[]);
+                } else {
+                    cp.set_pipeline(&cull.cull_pipeline);
+                    cp.dispatch_workgroups(eff_count.div_ceil(BLOCK_SIZE), 1, 1);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    cp.set_pipeline(&cull.cull_pipeline);
+                    cp.dispatch_workgroups(eff_count.div_ceil(BLOCK_SIZE), 1, 1);
+                }
                 cp.set_pipeline(&cull.finalize_pipeline);
                 cp.dispatch_workgroups(1, 1, 1);
             }
             // Indirect sort: histogram + scatter dispatch_x = num_blocks
             // written by finalize. Sentinels in unused slots beyond visible
             // would otherwise inflate the sort by ~30× on garden.
-            sorter.record_sort_indirect(&mut encoder, sort_stuff, &stuff.sort_dispatch_args_buf, 0);
-            // CPU doesn't know `visible`, but `instance_count` (read by
-            // draw_indirect) bounds what the VS iterates. We copy the full
-            // per-scene `count * 4` bytes because that's the size of
-            // `sort_buf`; the slots beyond instance_count hold garbage but
-            // are never read.
-            encoder.copy_buffer_to_buffer(
-                &sort_stuff.values_a,
+            #[cfg(not(target_arch = "wasm32"))]
+            let sort_ts = measure.then(|| gaussamer_gpu_sort::SortTimestamps {
+                query_set: ts.unwrap().query_set(),
+                begin_index: gpu_timing::SORT_BEGIN,
+                end_index: gpu_timing::SORT_END,
+            });
+            #[cfg(target_arch = "wasm32")]
+            let sort_ts: Option<gaussamer_gpu_sort::SortTimestamps> = None;
+            sorter.record_sort_indirect(
+                &mut encoder,
+                sort_stuff,
+                &stuff.sort_dispatch_args_buf,
                 0,
-                &resources.sort_buf,
-                0,
-                (resources.count as u64) * 4,
+                sort_ts,
             );
-        } else if let (Some(sorter), Some(sort_stuff)) =
-            (self.gpu_sorter.as_ref(), resources.gpu_sort_stuff.as_ref())
+            // No copy: the draw binds `sort_stuff.values_a` (where the sort
+            // leaves its output) at binding 2 directly. `instance_count`
+            // (read by draw_indirect) bounds what the VS iterates; slots
+            // beyond it hold garbage but are never read.
+        }
+
+        // CPU-cull + GPU-sort copy path (native only; the wasm fallback uses
+        // the CPU pdqsort, so `gpu_sort_stuff` is `None` there).
+        #[cfg(not(target_arch = "wasm32"))]
+        if !use_lod
+            && !use_gpu_cull
+            && let (Some(sorter), Some(sort_stuff)) =
+                (self.gpu_sorter.as_ref(), resources.gpu_sort_stuff.as_ref())
             && visible > 0
         {
             // After the sort the payload (= sorted splat indices) lives in
@@ -1362,21 +1688,7 @@ impl Renderer {
             encoder.copy_buffer_to_buffer(
                 &sort_stuff.values_a,
                 0,
-                &resources.sort_buf,
-                0,
-                (visible as u64) * 4,
-            );
-        }
-        #[cfg(target_arch = "wasm32")]
-        if let (Some(sorter), Some(sort_stuff)) =
-            (self.gpu_sorter.as_ref(), resources.gpu_sort_stuff.as_ref())
-            && visible > 0
-        {
-            sorter.record_sort(&sort_stuff.sorter_bg, visible, &mut encoder);
-            encoder.copy_buffer_to_buffer(
-                &sort_stuff.sorter_p_a,
-                0,
-                &resources.sort_buf,
+                resources.sort_buf.as_ref().unwrap(),
                 0,
                 (visible as u64) * 4,
             );
@@ -1404,6 +1716,7 @@ impl Renderer {
                         &mut stuff,
                         &resources.ubo,
                         &resources.gbuf,
+                        &resources.pos_buf,
                         &resources.sh_rest_buf,
                         resources.gpu_sort_stuff.as_ref().unwrap(),
                         resources.gpu_cull_stuff.as_ref().unwrap(),
@@ -1447,6 +1760,7 @@ impl Renderer {
                 &stuff.tile_sort_stuff,
                 &stuff.sort_dispatch_args_buf,
                 0,
+                None,
             );
             {
                 let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1496,7 +1810,11 @@ impl Renderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: measure.then(|| wgpu::RenderPassTimestampWrites {
+                    query_set: ts.unwrap().query_set(),
+                    beginning_of_pass_write_index: Some(gpu_timing::RENDER_BEGIN),
+                    end_of_pass_write_index: Some(gpu_timing::RENDER_END),
+                }),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1517,70 +1835,104 @@ impl Renderer {
                 }
             }
         }
+        // Resolve the query set once all six timestamps have been written. The
+        // caller submits `encoder`; the result is read back next measured frame.
+        #[cfg(not(target_arch = "wasm32"))]
+        if measure {
+            ts.unwrap().record_resolve(&mut encoder);
+        }
         #[cfg(target_arch = "wasm32")]
-        {
-            if visible > 0 {
-                let slot = (resources.prepass_frame.get() & 1) as usize;
-                resources
-                    .prepass_frame
-                    .set(resources.prepass_frame.get().wrapping_add(1));
-                self.queue.write_buffer(
-                    &resources.prepass_params_buf,
-                    0,
-                    bytemuck::bytes_of(&PrepassParams {
-                        visible: visible as u32,
-                    }),
-                );
-                {
-                    let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("prepass"),
-                        timestamp_writes: None,
-                    });
-                    cp.set_pipeline(&self.prepass_compute_pipeline);
-                    cp.set_bind_group(0, &resources.prepass_compute_bgs[slot], &[]);
-                    cp.dispatch_workgroups((visible as u32).div_ceil(256), 1, 1);
-                }
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("splats_prepass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(BG),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
+        if use_gpu_cull {
+            // GPU-cull path: one indirect draw over the visible instances the
+            // cull compacted + sorted into `values_a`. The per-vertex splat VS
+            // (splats.wgsl) projects inline — on desktop-class GPUs this beats
+            // the compute pre-pass, which materializes a 64 B/instance buffer
+            // the fallback path uses for weaker per-vertex throughput.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("splats"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(BG),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.splats_pipeline);
+            pass.set_bind_group(0, &resources.bind_group, &[]);
+            let stuff = resources.gpu_cull_stuff.as_ref().unwrap();
+            pass.draw_indirect(&stuff.indirect_args_buf, 0);
+        } else if visible > 0 {
+            // CPU-fallback path: compute pre-pass projects each visible instance
+            // once, then the thin VS reads the pre-pass buffer.
+            let prepass = resources.wasm_prepass.as_ref().unwrap();
+            let slot = (prepass.frame.get() & 1) as usize;
+            prepass.frame.set(prepass.frame.get().wrapping_add(1));
+            self.queue.write_buffer(
+                &prepass.params_buf,
+                0,
+                bytemuck::bytes_of(&PrepassParams {
+                    visible: visible as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                }),
+            );
+            {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("prepass"),
                     timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
                 });
-                pass.set_pipeline(&self.prepass_render_pipeline);
-                pass.set_bind_group(0, &resources.prepass_render_bgs[slot], &[]);
-                pass.draw(0..6, 0..visible as u32);
-            } else {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("splats_clear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(BG),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                cp.set_pipeline(&self.prepass_compute_pipeline);
+                cp.set_bind_group(0, &prepass.compute_bgs[slot], &[]);
+                cp.dispatch_workgroups((visible as u32).div_ceil(256), 1, 1);
             }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("splats_prepass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(BG),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.prepass_render_pipeline);
+            pass.set_bind_group(0, &prepass.render_bgs[slot], &[]);
+            pass.draw(0..6, 0..visible as u32);
+        } else {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("splats_clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(BG),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
         }
         let encode_elapsed = encode_start.elapsed();
         let reported_visible = if use_gpu_cull {
-            resources.count
+            eff_count
         } else {
             visible as u32
         };
@@ -1640,17 +1992,23 @@ impl Renderer {
         let proj11 = camera.proj.y_axis.y;
         let frustum = (proj00, proj11);
         let focal_x = (viewport.0 as f32) * 0.5 * proj00;
-        const GPU_IMPORTANCE_CULL: f32 = 1.85;
+        const GPU_IMPORTANCE_CULL: f32 = 2.0;
+        const IMPORTANCE_CULL_REF_HEIGHT: f32 = 720.0;
         const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
+        let importance_cull =
+            GPU_IMPORTANCE_CULL * (viewport.1 as f32 / IMPORTANCE_CULL_REF_HEIGHT);
         let cull_proxy = &resources.cpu_cull_proxy;
+        let (depth_min, depth_inv_range) = resources.depth_key_range(view_m);
         let cull = |(i, p): (usize, &Vec3)| -> Option<u64> {
             cull_pack_opt(
                 (view_m * p.extend(1.0)).truncate(),
                 cull_proxy[i],
                 focal_x,
                 GPU_RADIUS_FLOOR_PX,
-                GPU_IMPORTANCE_CULL,
+                importance_cull,
                 frustum,
+                depth_min,
+                depth_inv_range,
                 i as u32,
             )
         };
@@ -1666,17 +2024,26 @@ impl Renderer {
             pairs.par_iter().map(|p| *p as u32).collect()
         };
         let visible = sort_idx.len();
-        let camera_ubo = SplatsCameraUbo::from((
+        let camera_ubo = SplatsCameraUbo::new(
             camera,
             [width as f32, height as f32],
             resources.sh_degree,
             resources.sh_rot_inv,
             resources.foveated_strength,
-        ));
+            depth_min,
+            depth_inv_range,
+        );
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
+        // The GPU-cull path has no `sort_buf`; this diagnostic frame does its
+        // own CPU cull + sort, so upload into (and bind) `values_a` instead —
+        // no sort runs here to overwrite it.
+        let profile_sort_target: &wgpu::Buffer = match resources.sort_buf.as_ref() {
+            Some(b) => b,
+            None => &resources.gpu_sort_stuff.as_ref().unwrap().values_a,
+        };
         self.queue
-            .write_buffer(&resources.sort_buf, 0, bytemuck::cast_slice(&sort_idx));
+            .write_buffer(profile_sort_target, 0, bytemuck::cast_slice(&sort_idx));
 
         let counters_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("profile.counters"),
@@ -1711,7 +2078,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: resources.sort_buf.as_entire_binding(),
+                    resource: profile_sort_target.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1720,6 +2087,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: counters_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: resources.pos_buf.as_entire_binding(),
                 },
             ],
         });
@@ -1967,6 +2338,15 @@ impl Renderer {
     }
 }
 
+/// `true` when GPU pass-timestamp telemetry is requested (`GSPLAT_TS=1`).
+///
+/// External device-creation paths (e.g. the viewer) call this to decide
+/// whether to request `TIMESTAMP_QUERY` on the device.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn gpu_timestamps_requested() -> bool {
+    gpu_timing::requested()
+}
+
 pub fn create_default_device(
     compatible_surface: Option<&wgpu::Surface<'_>>,
 ) -> (wgpu::Device, wgpu::Queue) {
@@ -1983,6 +2363,15 @@ pub fn create_default_device(
         force_fallback_adapter: false,
     }))
     .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    let want = {
+        let mut want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
+        if gpu_timing::requested() {
+            want |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        want
+    };
+    #[cfg(target_arch = "wasm32")]
     let want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
     let features = adapter.features() & want;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -2017,22 +2406,35 @@ impl From<&Camera> for CameraUniform {
     }
 }
 
-/// Per-splat data read by the VS for *every* visible splat — so its byte
-/// width is the dominant per-frame bandwidth cost (the prior precompute_cov3d
-/// experiment proved the renderer is bandwidth-bound: +32 B/splat of reads
-/// regressed even though it saved VS math).
+/// Per-splat attributes read by the VS for *every* visible splat. Positions
+/// are split into a separate 12 B/splat buffer (see `pos_buf`) so the GPU-cull
+/// pass — which needs only positions — strides through 12 B records instead of
+/// the full per-splat width. This struct holds everything else.
 ///
-/// Packed to 36 B (was 64 B as four `vec4<f32>`). `pos` stays full f32 — it's
-/// quality-critical and large scenes (sutro) span a wide extent — but the rest
-/// is half-precision: rotation (unit quaternion, components in [-1,1]), scale
+/// Packed to 24 B: rotation (unit quaternion, components in [-1,1]), scale
 /// (already `exp`'d), opacity (already sigmoid'd, in [0,1]) and the SH-DC
 /// colour all sit in ranges f16 represents to ≥3 significant digits, well
-/// inside the 8-bit-on-the-wire source quantisation. The VS unpacks each pair
-/// with `unpack2x16float`. Scalar `pos` floats (not a `vec3`) keep the WGSL
-/// struct 4-byte-aligned so its 36 B stride matches this Rust layout.
+/// inside the 8-bit-on-the-wire source quantisation, so each is stored as an
+/// f16 pair in one `u32`. The VS unpacks each pair with `unpack2x16float`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GaussianGpu {
+    rot_wx: u32,
+    rot_yz: u32,
+    scale_xy: u32,
+    scale_z_op: u32,
+    sh_dc_rg: u32,
+    sh_dc_b: u32,
+}
+
+/// Positions-inlined variant (36 B). Used only for LOD cluster summaries,
+/// which are few enough that embedding the position beats maintaining a
+/// parallel summary-positions buffer. `pos` stays full f32 (quality-critical
+/// and large scenes span a wide extent); scalar floats keep the WGSL struct
+/// 4-byte-aligned so its 36 B stride matches this layout.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GaussianGpuFull {
     pos: [f32; 3],
     rot_wx: u32,
     rot_yz: u32,
@@ -2060,11 +2462,26 @@ struct SplatsCameraUbo {
     screen_to_view: [f32; 2],
     sh_degree: u32,
     foveated_strength: f32,
+    /// Depth-key normalization: `depth16 = clamp((view_z - depth_key_min) *
+    /// depth_key_inv_range, 0, 1) * 65535`, packed as `(depth16 << 16) | idx16`.
+    /// Read by `gpu_cull.wgsl` / `gpu_cull_lod.wgsl`; matches
+    /// [`normalized_depth_key`] on the CPU.
+    depth_key_min: f32,
+    depth_key_inv_range: f32,
+    // Pad the uniform to a 16-byte multiple (256 B).
+    _pad: [f32; 2],
 }
 
-impl From<(&Camera, [f32; 2], u8, Mat4, f32)> for SplatsCameraUbo {
-    fn from(input: (&Camera, [f32; 2], u8, Mat4, f32)) -> Self {
-        let (camera, viewport, sh_degree, sh_rot_inv, foveated_strength) = input;
+impl SplatsCameraUbo {
+    fn new(
+        camera: &Camera,
+        viewport: [f32; 2],
+        sh_degree: u8,
+        sh_rot_inv: Mat4,
+        foveated_strength: f32,
+        depth_key_min: f32,
+        depth_key_inv_range: f32,
+    ) -> Self {
         let proj = camera.proj.to_cols_array_2d();
         let focal = [
             viewport[0] * 0.5 * proj[0][0],
@@ -2081,6 +2498,9 @@ impl From<(&Camera, [f32; 2], u8, Mat4, f32)> for SplatsCameraUbo {
             screen_to_view,
             sh_degree: sh_degree as u32,
             foveated_strength,
+            depth_key_min,
+            depth_key_inv_range,
+            _pad: [0.0; 2],
         }
     }
 }
@@ -2161,6 +2581,9 @@ fn build_blit_pipeline(
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PrepassParams {
     visible: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2210,7 +2633,8 @@ fn build_prepass_pipelines(
                 },
                 count: None,
             },
-            uniform(5),
+            storage_ro(5),
+            storage_ro(6),
         ],
     });
     let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -2308,6 +2732,7 @@ fn build_prepass_bind_groups(
     render_layout: &wgpu::BindGroupLayout,
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     sort_buf: &wgpu::Buffer,
     sh_rest_buf: &wgpu::Buffer,
     prepass_bufs: &[wgpu::Buffer; 2],
@@ -2341,6 +2766,10 @@ fn build_prepass_bind_groups(
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: pos_buf.as_entire_binding(),
                 },
             ],
         });
@@ -2417,6 +2846,16 @@ fn build_profile_pipeline(
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2471,9 +2910,18 @@ fn build_profile_pipeline(
     ProfilePipeline { layout, pipeline }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn build_gpu_cull(device: &wgpu::Device) -> GpuCull {
-    let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/gpu_cull.wgsl"));
+fn build_gpu_cull(device: &wgpu::Device, exact_reject: bool) -> GpuCull {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gpu_cull"),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("shaders/projection.wgsl"),
+                "\n",
+                include_str!("shaders/gpu_cull.wgsl"),
+            )
+            .into(),
+        ),
+    });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gpu_cull.bind_group_layout"),
         entries: &[
@@ -2488,7 +2936,7 @@ fn build_gpu_cull(device: &wgpu::Device) -> GpuCull {
                 },
                 count: None,
             },
-            // 1: gaussians (read)
+            // 1: positions (read)
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -2576,6 +3024,17 @@ fn build_gpu_cull(device: &wgpu::Device) -> GpuCull {
                 },
                 count: None,
             },
+            // 9: gaussians (read)
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2583,39 +3042,52 @@ fn build_gpu_cull(device: &wgpu::Device) -> GpuCull {
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let mk = |entry: &'static str, label: &str| {
+    let mk = |entry: &'static str, constants: &[(&str, f64)]| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
+            label: Some(entry),
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some(entry),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
             cache: None,
         })
     };
     GpuCull {
-        init_pipeline: mk("init", "gpu_cull.init"),
-        cull_pipeline: mk("cull", "gpu_cull.cull"),
-        finalize_pipeline: mk("finalize", "gpu_cull.finalize"),
+        init_pipeline: mk("init", &[]),
+        cull_pipeline: mk(
+            "cull",
+            &[("EXACT_REJECT", f64::from(u8::from(exact_reject)))],
+        ),
+        finalize_pipeline: mk("finalize", &[]),
         layout,
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn build_gpu_cull_stuff(
     device: &wgpu::Device,
+    queue: &wgpu::Queue,
     cull: &GpuCull,
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     cpu_cull_proxy: &[[f32; 2]],
     num_splats: u32,
     sort_stuff: &gaussamer_gpu_sort::SortBuffers,
 ) -> GpuCullStuff {
-    let cull_proxy_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let capacity = sort_stuff.capacity();
+    // Sized to the sort capacity (≥ the full scene count) and COPY_DST so the
+    // progressive `append_tier` can write appended tiers' proxies into the tail.
+    let cull_proxy_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("gpu_cull.cull_proxy"),
-        contents: bytemuck::cast_slice(cpu_cull_proxy),
-        usage: wgpu::BufferUsages::STORAGE,
+        size: (capacity as u64) * std::mem::size_of::<[f32; 2]>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
+    queue.write_buffer(&cull_proxy_buf, 0, bytemuck::cast_slice(cpu_cull_proxy));
     // 4 × u32: vertex_count, instance_count, first_vertex, first_instance.
     // INDIRECT for `draw_indirect`, STORAGE for the cull shader's atomic
     // writes, COPY_DST not needed (init dispatch writes the whole struct).
@@ -2634,7 +3106,6 @@ fn build_gpu_cull_stuff(
         usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
-    let capacity = sort_stuff.capacity();
     let params = GpuCullParams {
         num_splats,
         capacity,
@@ -2644,57 +3115,102 @@ fn build_gpu_cull_stuff(
     let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("gpu_cull.params"),
         contents: bytemuck::bytes_of(&params),
-        usage: wgpu::BufferUsages::UNIFORM,
+        // COPY_DST so `append_tier` can bump `num_splats` on progressive loads.
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("gpu_cull.bind_group"),
-        layout: &cull.layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ubo.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: gbuf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: cull_proxy_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: sort_stuff.keys_a.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: sort_stuff.values_a.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: indirect_args_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: params_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: sort_stuff.uniforms_buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: sort_dispatch_args_buf.as_entire_binding(),
-            },
+    let bind_group = gpu_cull_bind_group(
+        device,
+        cull,
+        [
+            ubo,
+            pos_buf,
+            &cull_proxy_buf,
+            &sort_stuff.keys_a,
+            &sort_stuff.values_a,
+            &indirect_args_buf,
+            &params_buf,
+            sort_stuff.uniforms_buffer(),
+            &sort_dispatch_args_buf,
+            gbuf,
         ],
-    });
+    );
     GpuCullStuff {
-        _cull_proxy_buf: cull_proxy_buf,
+        cull_proxy_buf,
         indirect_args_buf,
         sort_dispatch_args_buf,
-        _params_buf: params_buf,
+        params_buf,
         bind_group,
         capacity,
+    }
+}
+
+/// `buffers` are in binding order.
+fn gpu_cull_bind_group(
+    device: &wgpu::Device,
+    cull: &GpuCull,
+    buffers: [&wgpu::Buffer; 10],
+) -> wgpu::BindGroup {
+    let entries = (0..)
+        .zip(buffers)
+        .map(|(binding, buffer)| wgpu::BindGroupEntry {
+            binding,
+            resource: buffer.as_entire_binding(),
+        })
+        .collect::<Vec<_>>();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gpu_cull.bind_group"),
+        layout: &cull.layout,
+        entries: &entries,
+    })
+}
+
+/// Whether the GPU cull+sort path's storage bindings fit the device limits.
+///
+/// The path binds `gbuf`, `sh_rest`, `positions`, `cull_proxy` and the sort's
+/// keys/values buffers as storage. On wasm/WebGPU a binding over
+/// `max_storage_buffer_binding_size` would fail bind-group creation, so the
+/// caller falls back to the CPU path with a warning. Always `true` on native
+/// (desktop adapters expose the full-buffer limit).
+// The native body is trivially const-eligible; the wasm body isn't. `allow`
+// (not `expect`) so the wasm build doesn't see an unfulfilled expectation.
+#[allow(clippy::missing_const_for_fn)]
+fn gpu_cull_fits_limits(device: &wgpu::Device, count: u32) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (device, count);
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let limits = device.limits();
+        let limit = limits.max_storage_buffer_binding_size;
+        let n = count as u64;
+        let cap = (count.div_ceil(gaussamer_gpu_sort::BLOCK_KEYS).max(1)
+            * gaussamer_gpu_sort::BLOCK_KEYS) as u64;
+        let largest = (n * std::mem::size_of::<GaussianGpu>() as u64)
+            .max(n * SH_REST_PAIRS_PER_SPLAT as u64 * 4)
+            .max(n * 12)
+            .max(cap * 4);
+        if largest > limit {
+            log::warn!(
+                "gpu cull+sort path needs a {largest}-byte storage binding but the \
+                 device max is {limit}; falling back to the CPU cull path"
+            );
+            return false;
+        }
+        // The radix sort's scatter pass needs more workgroup storage than the
+        // WebGPU default; the device requests the adapter max, but a weak
+        // adapter may still fall short.
+        let wg = limits.max_compute_workgroup_storage_size;
+        if wg < gaussamer_gpu_sort::SCATTER_WORKGROUP_STORAGE_BYTES {
+            log::warn!(
+                "gpu sort needs {}-byte compute workgroup storage but the device max \
+                 is {wg}; falling back to the CPU cull path",
+                gaussamer_gpu_sort::SCATTER_WORKGROUP_STORAGE_BYTES
+            );
+            return false;
+        }
+        true
     }
 }
 
@@ -2774,6 +3290,7 @@ fn build_tile_raster(device: &wgpu::Device, output_format: wgpu::TextureFormat) 
                 },
                 count: None,
             },
+            storage(13, true), // positions (split-out 12 B/splat)
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2904,6 +3421,7 @@ fn build_tile_raster_stuff(
     tr: &TileRaster,
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     sh_rest_buf: &wgpu::Buffer,
     sort_stuff: &gaussamer_gpu_sort::SortBuffers,
     cull_stuff: &GpuCullStuff,
@@ -2916,7 +3434,8 @@ fn build_tile_raster_stuff(
     let entries_capacity = num_splats
         .saturating_mul(TILE_ENTRY_CAPACITY_MULT)
         .max(500_000);
-    let tile_sort_stuff = sorter.create_buffers(device, entries_capacity);
+    // Tile entries sort by a full 32-bit (tile_id, depth) key → all 4 passes.
+    let tile_sort_stuff = sorter.create_buffers(device, entries_capacity, 4);
     let actual_capacity = tile_sort_stuff.capacity();
     let entry_count_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("tile_raster.entry_count"),
@@ -3026,6 +3545,10 @@ fn build_tile_raster_stuff(
                 binding: 12,
                 resource: wgpu::BindingResource::TextureView(&render_target_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: pos_buf.as_entire_binding(),
+            },
         ],
     });
     let blit_bind_group = make_blit_bind_group(device, tr, &render_target_view);
@@ -3092,6 +3615,7 @@ fn rebuild_tile_render_target(
     stuff: &mut TileRasterStuff,
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     sh_rest_buf: &wgpu::Buffer,
     sort_stuff: &gaussamer_gpu_sort::SortBuffers,
     cull_stuff: &GpuCullStuff,
@@ -3188,6 +3712,10 @@ fn rebuild_tile_render_target(
                 binding: 12,
                 resource: wgpu::BindingResource::TextureView(&render_target_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: pos_buf.as_entire_binding(),
+            },
         ],
     });
     let blit_bind_group = make_blit_bind_group(device, tr, &render_target_view);
@@ -3207,6 +3735,7 @@ fn rebuild_tile_render_target(
 
 /// Run the CPU importance cull + depth sort. Returns sorted splat indices
 /// ready for direct upload to the GPU sort buffer.
+#[allow(clippy::too_many_arguments)]
 pub fn cpu_cull_and_sort(
     positions: &[Vec3],
     cull_proxy: &[[f32; 2]],
@@ -3214,6 +3743,8 @@ pub fn cpu_cull_and_sort(
     focal_x: f32,
     importance_cull: f32,
     frustum: (f32, f32),
+    depth_min: f32,
+    depth_inv_range: f32,
 ) -> CullResult {
     use rayon::prelude::*;
     const GPU_RADIUS_FLOOR_PX: f32 = 1.643_167;
@@ -3225,6 +3756,8 @@ pub fn cpu_cull_and_sort(
             GPU_RADIUS_FLOOR_PX,
             importance_cull,
             frustum,
+            depth_min,
+            depth_inv_range,
             i as u32,
         )
     };
@@ -3262,6 +3795,7 @@ pub fn cpu_cull_and_sort(
 /// The receiver delivers the [`CullResult`] once the workers finish.
 /// Frame N draws with frame N-1's result while the current cull runs in
 /// the background.
+#[allow(clippy::too_many_arguments)]
 pub fn start_async_cull(
     positions: Arc<Vec<Vec3>>,
     cull_proxy: Arc<Vec<[f32; 2]>>,
@@ -3269,6 +3803,8 @@ pub fn start_async_cull(
     focal_x: f32,
     importance_cull: f32,
     frustum: (f32, f32),
+    depth_min: f32,
+    depth_inv_range: f32,
 ) -> mpsc::Receiver<CullResult> {
     let (tx, rx) = mpsc::sync_channel(1);
     rayon::spawn(move || {
@@ -3279,6 +3815,8 @@ pub fn start_async_cull(
             focal_x,
             importance_cull,
             frustum,
+            depth_min,
+            depth_inv_range,
         );
         match tx.send(result) {
             Ok(()) => {}
@@ -3286,6 +3824,12 @@ pub fn start_async_cull(
         }
     });
     rx
+}
+
+/// Flatten world positions to the split positions buffer layout: 3 contiguous
+/// f32 per splat (12 B/splat), read in WGSL as `array<f32>` via `pos_at`.
+fn flatten_positions(positions: &[Vec3]) -> Vec<[f32; 3]> {
+    positions.iter().map(|p| p.to_array()).collect()
 }
 
 fn build_per_splat_arrays(gaussians: &Gaussians) -> (Vec<GaussianGpu>, Vec<[f32; 2]>) {
@@ -3319,7 +3863,6 @@ fn build_gpu_row(gaussians: &Gaussians, i: usize) -> GaussianGpu {
     let opacity = 1.0 / (1.0 + (-gaussians.opacity[i]).exp());
     let dc = gaussians.sh_dc[i];
     GaussianGpu {
-        pos: gaussians.positions[i].into(),
         rot_wx: f16x2(q[0] * inv, q[1] * inv),
         rot_yz: f16x2(q[2] * inv, q[3] * inv),
         scale_xy: f16x2(scale.x, scale.y),
@@ -3336,6 +3879,59 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
     [max_world_radius, op]
 }
 
+/// Radix passes the depth sort runs = low key bytes ordered. Depth keys pack
+/// a 16-bit depth into the high half and the splat index into the low half
+/// (see [`normalized_depth_key`]), so all 4 passes are needed to order the
+/// full 32-bit key. The index in the low bits is a deterministic tie-break for
+/// equal-depth splats; ordering only the high bytes would leave those ties to
+/// the GPU cull path's per-frame slot race and reintroduce the shimmer.
+const DEPTH_SORT_PASSES: u32 = 4;
+
+/// Quantize a view-space depth to a 16-bit back-to-front sort key over the
+/// per-frame scene depth range, packed into the high 16 bits with the splat
+/// index in the low 16 bits: `key = (depth16 << 16) | (idx & 0xFFFF)`.
+///
+/// `min_view_z` is the far end (most negative view z) of the robust scene
+/// bbox and `inv_range = 1 / (near_view_z - min_view_z)`, so the key rises as
+/// a splat approaches the camera — matching the ascending order the radix sort
+/// produces (far splats drawn first). Concentrating 65536 buckets across the
+/// robust range keeps depth resolution where the geometry is; splats beyond
+/// the robust range clamp to the ends, where mutual order barely matters.
+///
+/// The index in the low bits makes the tie order among equal-depth splats
+/// deterministic: the radix sort is stable but its input order on the GPU cull
+/// path is a per-frame `atomicAdd` race, so without this the blend order of
+/// tied splats reshuffles every frame — a static-camera shimmer. Packing the
+/// index as a secondary sort key pins that order (see `DEPTH_SORT_PASSES`).
+///
+/// Byte-identical to the GPU key producers in `gpu_cull.wgsl` /
+/// `gpu_cull_lod.wgsl`, which read `min_view_z` / `inv_range` from the camera
+/// uniform.
+fn normalized_depth_key(view_z: f32, min_view_z: f32, inv_range: f32, idx: u32) -> u32 {
+    let depth16 = (((view_z - min_view_z) * inv_range).clamp(0.0, 1.0) * 65535.0) as u32;
+    (depth16 << 16) | (idx & 0xFFFF)
+}
+
+/// View-space depth-key normalization range for a scene bbox: `(min_view_z,
+/// inv_range)` where `inv_range = 1 / (max_view_z - min_view_z)`, ready to
+/// feed [`normalized_depth_key`]. view_z is affine in world position, so its
+/// extremes over the box are attained at the 8 corners.
+fn depth_key_range(view: Mat4, bbox: &Bbox) -> (f32, f32) {
+    let (mut min_view_z, mut max_view_z) = (f32::INFINITY, f32::NEG_INFINITY);
+    for i in 0u32..8 {
+        let corner = Vec3::new(
+            if i & 1 == 0 { bbox.min.x } else { bbox.max.x },
+            if i & 2 == 0 { bbox.min.y } else { bbox.max.y },
+            if i & 4 == 0 { bbox.min.z } else { bbox.max.z },
+        );
+        let view_z = (view * corner.extend(1.0)).z;
+        min_view_z = min_view_z.min(view_z);
+        max_view_z = max_view_z.max(view_z);
+    }
+    assert!(max_view_z > min_view_z);
+    (min_view_z, 1.0 / (max_view_z - min_view_z))
+}
+
 /// Same as [`cull_pack_opt`] but returns `(depth_key_u32, idx_u32)` instead of
 /// a packed `u64`. The GPU radix sort path wants the two arrays split.
 /// Division-free importance cull. The original test is:
@@ -3343,8 +3939,7 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
 /// Rearranged into two branch tests — no division, no `max`:
 ///   `floor * opacity >= threshold`  (z-independent fast path for opaque splats)
 ///   OR  `world_radius * focal * safety * opacity >= threshold * (-z)`
-/// Depth key: z < -0.01 guarantees the sign bit is set, so
-/// `depth_bits_to_sortable_u32` always takes the `!bits` branch — inlined.
+#[allow(clippy::too_many_arguments)]
 fn cull_split_opt(
     view_xyz: Vec3,
     cull_proxy: [f32; 2],
@@ -3352,6 +3947,8 @@ fn cull_split_opt(
     gpu_radius_floor_px: f32,
     importance_cull: f32,
     frustum: (f32, f32),
+    depth_min: f32,
+    depth_inv_range: f32,
     idx: u32,
 ) -> Option<(u32, u32)> {
     let Vec3 {
@@ -3378,9 +3975,13 @@ fn cull_split_opt(
             return None;
         }
     }
-    Some((!view_z.to_bits(), idx))
+    Some((
+        normalized_depth_key(view_z, depth_min, depth_inv_range, idx),
+        idx,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cull_pack_opt(
     view_xyz: Vec3,
     cull_proxy: [f32; 2],
@@ -3388,6 +3989,8 @@ fn cull_pack_opt(
     gpu_radius_floor_px: f32,
     importance_cull: f32,
     frustum: (f32, f32),
+    depth_min: f32,
+    depth_inv_range: f32,
     idx: u32,
 ) -> Option<u64> {
     let Vec3 {
@@ -3414,30 +4017,8 @@ fn cull_pack_opt(
             return None;
         }
     }
-    Some(pack_depth_idx(view_z, idx))
-}
-
-/// Pack (depth: f32, idx: u32) into a u64 whose natural ordering matches
-/// ascending depth (back-to-front for our view-space z where forward is −z).
-///
-/// The f32→u32 sign-bit trick maps the IEEE 754 binary32 ordering onto the
-/// natural u32 ordering: negative floats become small u32s, the most positive
-/// float becomes u32::MAX. NaNs land at the high end and would mis-sort, but
-/// no NaN reaches this path — depth is a projected world coordinate.
-const fn pack_depth_idx(depth: f32, idx: u32) -> u64 {
-    let bits = depth.to_bits();
-    let key = depth_bits_to_sortable_u32(bits);
-    ((key as u64) << 32) | (idx as u64)
-}
-
-/// Same f32→u32 ordering trick as `pack_depth_idx`, exposed so the GPU radix
-/// sort path can build separate `keys: &[u32]` and `values: &[u32]` arrays.
-const fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
-    if bits & 0x8000_0000 != 0 {
-        !bits
-    } else {
-        bits ^ 0x8000_0000
-    }
+    let key = normalized_depth_key(view_z, depth_min, depth_inv_range, idx);
+    Some(((key as u64) << 32) | (idx as u64))
 }
 
 /// Number of `u32` words a single splat's SH-3 rest occupies once packed as
@@ -3606,6 +4187,16 @@ fn build_lod_pipelines(device: &wgpu::Device, output_format: wgpu::TextureFormat
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ],
     });
     let splats_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3678,6 +4269,7 @@ fn build_lod_stuff(
     gaussians: &Gaussians,
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
     sh_rest_buf: &wgpu::Buffer,
     cpu_cull_proxy: &[[f32; 2]],
     sort_stuff: &gaussamer_gpu_sort::SortBuffers,
@@ -3757,7 +4349,7 @@ fn build_lod_stuff(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: gbuf.as_entire_binding(),
+                resource: pos_buf.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -3821,6 +4413,10 @@ fn build_lod_stuff(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: summary_gbuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: pos_buf.as_entire_binding(),
             },
         ],
     });

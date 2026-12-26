@@ -14,8 +14,9 @@ struct Camera {
     foveated_strength: f32,
 };
 
+// 24 B/splat: f16 pairs. Positions split into their own 12 B/splat
+// `positions` buffer (flat f32×3).
 struct GaussianGpu {
-    px: f32, py: f32, pz: f32,
     rot_wx: u32,
     rot_yz: u32,
     scale_xy: u32,
@@ -35,8 +36,16 @@ struct PrepassData {
     alpha_norm: vec2<f32>,
 };
 
+// 16 B: `visible` is the first word. On the GPU-cull path this binding is the
+// radix sorter's uniforms buffer (num_keys = visible, written on the GPU by the
+// cull's finalize); on the CPU-fallback path it's a small buffer the host
+// writes the visible count into each frame. Storage (not uniform) so the
+// GPU-written variant works without a host round-trip.
 struct Params {
     visible: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -44,9 +53,13 @@ struct Params {
 @group(0) @binding(2) var<storage, read> sort: array<u32>;
 @group(0) @binding(3) var<storage, read> sh_rest: array<u32>;
 @group(0) @binding(4) var<storage, read_write> prepass: array<PrepassData>;
-@group(0) @binding(5) var<uniform> params: Params;
+@group(0) @binding(5) var<storage, read> params: Params;
+@group(0) @binding(6) var<storage, read> positions: array<f32>;
 
-fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
+fn pos_at(idx: u32) -> vec3<f32> {
+    let b = 3u * idx;
+    return vec3<f32>(positions[b], positions[b + 1u], positions[b + 2u]);
+}
 fn g_quat(g: GaussianGpu) -> vec4<f32> {
     let wx = unpack2x16float(g.rot_wx);
     let yz = unpack2x16float(g.rot_yz);
@@ -172,7 +185,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let g_idx = sort[iid];
     let g = gaussians[g_idx];
-    let world_pos = g_pos(g);
+    let world_pos = pos_at(g_idx);
 
     let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
     if clip_center.w <= 0.01 {

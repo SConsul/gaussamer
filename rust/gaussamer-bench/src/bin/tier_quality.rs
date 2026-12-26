@@ -126,7 +126,7 @@ fn main() {
 
     let bytes = std::fs::read(&cli.pspz).unwrap();
     let header = pspz::parse_header(&bytes);
-    let mut acc = pspz::ProgAccum::default();
+    let mut acc = pspz::ProgAccum::with_capacity(header.num_points, header.sh_degree);
 
     eprintln!("tier\tcum_splats\tcum_pct\tpsnr_dB\tssim\tcum_bytes");
     let mut cum_bytes = header.tiers[0].file_offset;

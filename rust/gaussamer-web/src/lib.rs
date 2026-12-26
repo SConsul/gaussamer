@@ -72,23 +72,80 @@ fn query_param_u32(win: &web_sys::Window, key: &str) -> Option<u32> {
 pub async fn start() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
 
-    let win = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
+    // wasm-bindgen-rayon spawns its worker pool by re-instantiating this
+    // same wasm module inside dedicated workers; each worker's init still
+    // runs `#[wasm_bindgen(start)]`. In a worker `web_sys::window()` is
+    // None, and there's nothing here for a worker to do — the actual
+    // worker entry point is `wbg_rayon_start_worker`, which
+    // `workerHelpers.js` calls right after this returns. Returning an
+    // error here makes the worker's async-start Promise reject; Chrome's
+    // rayon spinlock takes over before the microtask queue processes the
+    // rejection so nothing shows, but Safari 26 fires the rejection first
+    // — killing the worker before it can postMessage('ready'), so the
+    // main thread hangs forever in `Promise.all(workers…'ready')`. Return
+    // Ok early instead so the worker cleanly proceeds into
+    // `wbg_rayon_start_worker`.
+    let Some(win) = web_sys::window() else {
+        return Ok(());
+    };
 
     // Spin up the rayon pool BEFORE any rayon work (parse + per-frame cull
     // + per-frame sort are all parallelized through it). Workers are spawned
     // as ES modules; they share the wasm linear memory via SharedArrayBuffer,
     // which requires the page be served cross-origin-isolated (COOP+COEP).
-    // `gaussamer-serve` already sets both headers.
-    let nav = win.navigator();
-    let pool_size = threads_from_query(&win)
-        .unwrap_or_else(|| target_pool_size(nav.hardware_concurrency() as u32));
-    let pool_start = Instant::now();
-    JsFuture::from(init_thread_pool(pool_size)).await?;
-    let pool_ms = pool_start.elapsed().as_secs_f64() * 1e3;
-    let rayon_threads = rayon::current_num_threads();
-    log(&format!(
-        "gaussamer-web: io.pool_size={pool_size} io.pool_init_ms={pool_ms:.1} io.rayon_num_threads={rayon_threads}"
-    ));
+    // `gaussamer-serve` already sets both headers; hosts that can't (GitHub
+    // Pages) rely on a service-worker shim that only controls the page from
+    // the SECOND load onward. On a non-isolated first visit, skip the pool
+    // and run rayon in its sequential fallback instead of dying in
+    // `initThreadPool` — decode is slower, rendering is unaffected (GPU
+    // cull+sort path is thread-independent).
+    let isolated =
+        js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crossOriginIsolated"))
+            .map(|v| v.as_bool() == Some(true))?;
+
+    // Safari 26.2 hangs inside wasm-bindgen-rayon's pool init — even with
+    // pool_size=1, the worker posts 'ready' but the rayon channel handshake
+    // (Atomics.wait/notify over shared memory) never completes on Safari's
+    // WebKit build. Chrome/WebKit-trunk are unaffected. Skip the pool on
+    // Safari and run rayon's sequential fallback — decode is slower but
+    // rendering (GPU cull+sort path) is thread-independent.
+    //
+    // Detection: real Safari's UA is `... Version/26.x Safari/...` with no
+    // `Chrome/` or `Chromium/` token. Chrome-on-macOS carries `Chrome/`;
+    // Safari Technology Preview (which we do want threads for) carries
+    // `Safari/605...` too, so we key on the `Version/` product token that
+    // ships in shipping Safari only.
+    let is_shipping_safari = win
+        .navigator()
+        .user_agent()
+        .map(|ua| {
+            ua.contains("Version/")
+                && ua.contains("Safari/")
+                && !ua.contains("Chrome/")
+                && !ua.contains("Chromium/")
+        })
+        .unwrap_or(false);
+
+    if isolated && !is_shipping_safari {
+        let nav = win.navigator();
+        let pool_size = threads_from_query(&win)
+            .unwrap_or_else(|| target_pool_size(nav.hardware_concurrency() as u32));
+        let pool_start = Instant::now();
+        JsFuture::from(init_thread_pool(pool_size)).await?;
+        let pool_ms = pool_start.elapsed().as_secs_f64() * 1e3;
+        let rayon_threads = rayon::current_num_threads();
+        log(&format!(
+            "gaussamer-web: io.pool_size={pool_size} io.pool_init_ms={pool_ms:.1} io.rayon_num_threads={rayon_threads}"
+        ));
+    } else if is_shipping_safari {
+        log(
+            "gaussamer-web: shipping Safari detected — skipping rayon pool (Safari 26.2 hangs in wasm-bindgen-rayon Atomics.wait); rendering runs single-threaded",
+        );
+    } else {
+        log(
+            "gaussamer-web: not crossOriginIsolated (COOP/COEP absent — first visit before the isolation service worker activates?); running single-threaded",
+        );
+    }
 
     let scene_url = scene_url_from_query(&win).unwrap_or_else(|| "scene.ply".to_string());
     let start = Instant::now();
@@ -475,36 +532,38 @@ async fn launch_streaming(
     Ok(())
 }
 
-/// Read network chunks into `buf` until it holds at least `target` bytes.
-/// Returns `false` if the stream ended first.
-async fn read_until(
+/// Read one network chunk into `scratch`. `Ok(None)` means the stream ended.
+async fn read_chunk<'a>(
     reader: &ReadableStreamDefaultReader,
-    buf: &mut Vec<u8>,
-    scratch: &mut Vec<u8>,
-    target: usize,
-) -> Result<bool, JsValue> {
-    while buf.len() < target {
-        let result = JsFuture::from(reader.read()).await?;
-        let obj = js_sys::Object::from(result);
-        let done = js_sys::Reflect::get(&obj, &"done".into())?
-            .as_bool()
-            .unwrap_or(false);
-        if done {
-            return Ok(false);
-        }
-        let value = js_sys::Reflect::get(&obj, &"value".into())?;
-        let chunk = copy_uint8_array_into(&value, scratch);
-        buf.extend_from_slice(chunk);
+    scratch: &'a mut Vec<u8>,
+) -> Result<Option<&'a [u8]>, JsValue> {
+    let result = JsFuture::from(reader.read()).await?;
+    let obj = js_sys::Object::from(result);
+    let done = js_sys::Reflect::get(&obj, &"done".into())?
+        .as_bool()
+        .unwrap_or(false);
+    if done {
+        return Ok(None);
     }
-    Ok(true)
+    let value = js_sys::Reflect::get(&obj, &"value".into())?;
+    Ok(Some(copy_uint8_array_into(&value, scratch)))
 }
 
-/// Stream an importance-ordered progressive `NGPR` (`.pspz`) scene:
-/// render the first tier (~6 % of splats — a complete coarse scene) on
-/// glass, then push each later tier's cumulative scene through the
-/// [`SceneUpdate`] queue so the viewer densifies tier by tier. The
-/// progressive-JPEG analog: coarse whole scene fast, sharpening as bytes
-/// arrive.
+/// Stream an importance-ordered progressive `NGPR` (`.pspz`) scene.
+///
+/// The viewer opens **before** any tier decodes: an empty 1-splat
+/// placeholder + a `SceneUpdate` queue lets `winit` create the canvas /
+/// egui / TAB profiler as soon as the WebGPU device is ready, instead
+/// of blocking on ZSTD decompression of tier 0 (which is hundreds of
+/// milliseconds on Safari's single-threaded fallback). A background
+/// task then drains the network stream and pushes:
+///   * tier 0 as [`SceneOp::ReplaceWithCapacity`] — rebuilds GPU buffers
+///     at the real `num_points` (learned from the pspz header),
+///   * every later tier as [`SceneOp::AppendTier`] — cheap tail-appends
+///     into the pre-sized buffers.
+/// The progressive-JPEG analog: coarse whole scene fast, sharpening as
+/// bytes arrive. [`pspz::StreamingDecoder`] overlaps each tier's ZSTD
+/// decompression with its network arrival.
 async fn launch_progressive(
     resp: Response,
     transform: glam::Mat4,
@@ -517,73 +576,48 @@ async fn launch_progressive(
         .body()
         .ok_or_else(|| JsValue::from_str("response has no body"))?;
     let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into()?;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut scratch: Vec<u8> = Vec::with_capacity(1 << 16);
 
-    // NGPR header is 16 B; byte 13 is num_tiers, then num_tiers × 12 B TOC.
-    read_until(&reader, &mut buf, &mut scratch, 16).await?;
-    let toc_end = 16 + buf[13] as usize * 12;
-    read_until(&reader, &mut buf, &mut scratch, toc_end).await?;
-    let header = pspz::parse_header(&buf);
-    let sh_degree = header.sh_degree;
-    let num_points = header.num_points;
-    let flags = header.flags;
-    let tiers = header.tiers;
-
-    // Tier 0 — the coarse first frame (delta = just this tier's splats;
-    // the renderer pre-sizes buffers to `num_points` and later tiers
-    // append into the tail).
-    let t0 = tiers[0];
-    read_until(
-        &reader,
-        &mut buf,
-        &mut scratch,
-        t0.file_offset + t0.compressed_size,
-    )
-    .await?;
-    let mut acc0 = pspz::ProgAccum::default();
-    pspz::decode_tier(
-        &buf[t0.file_offset..t0.file_offset + t0.compressed_size],
-        &t0,
-        sh_degree,
-        flags,
-        &mut acc0,
-    );
-    let mut g0 = acc0.into_gaussians(sh_degree);
-    if transform != glam::Mat4::IDENTITY {
-        gaussamer_io::apply_transform(&mut g0, &transform);
-    }
-    let first_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
-    log(&format!(
-        "gaussamer-web: io.first_renderable_ms={first_ms:.1} progressive.tier0_splats={} of {num_points} pre_viewer_ms={:.1}",
-        g0.count(),
-        start.elapsed().as_secs_f64() * 1e3,
-    ));
-    let mut io = IoTimings::new();
-    io.fetch_ms = Some(first_ms);
-
-    // `with_capacity` tells the viewer to pre-size GPU buffers for the
-    // full splat count, so each tier appends into the tail (no rebuild).
-    let pending = gaussamer_viewer::SceneUpdate::with_capacity(num_points);
+    // Launch the viewer immediately with an 8-splat placeholder;
+    // the background task below fills it in as tiers decode.
+    // `with_capacity(8)` puts the initial resources on the capacity path
+    // (8-splat buffers) so the first `ReplaceWithCapacity` swap has
+    // matching resource shape and later `AppendTier`s just work. The
+    // placeholder is the 8 corners of a unit cube around the origin, all
+    // fully transparent — invisible but gives `Bbox` a non-degenerate
+    // volume so both `Bbox::from_positions_robust` and the depth-range
+    // assert in `cull_split_opt` pass during initial camera setup.
+    let placeholder = {
+        let mut positions = Vec::with_capacity(8);
+        for i in 0..8u32 {
+            positions.push(glam::Vec3::new(
+                if i & 1 == 0 { -1.0 } else { 1.0 },
+                if i & 2 == 0 { -1.0 } else { 1.0 },
+                if i & 4 == 0 { -1.0 } else { 1.0 },
+            ));
+        }
+        gaussamer_types::Gaussians::new(
+            vec![0.0; 8],
+            positions,
+            vec![[0.0, 0.0, 0.0, 1.0]; 8],
+            vec![glam::Vec3::splat(-10.0); 8],
+            vec![glam::Vec3::ZERO; 8],
+            gaussamer_types::ShDegree::new(0),
+            Vec::new(),
+        )
+    };
+    let pending = gaussamer_viewer::SceneUpdate::with_capacity(8);
     let pending_for_task = pending.clone();
 
-    // Phase 2: read + decode each remaining tier as an independent delta
-    // and push it for the viewer to append.
     wasm_bindgen_futures::spawn_local(async move {
-        let mut buf = buf;
-        let mut scratch = scratch;
-        for i in 1..tiers.len() {
-            let t = tiers[i];
-            match read_until(
-                &reader,
-                &mut buf,
-                &mut scratch,
-                t.file_offset + t.compressed_size,
-            )
-            .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
+        let mut scratch: Vec<u8> = Vec::with_capacity(1 << 16);
+        let mut decoder = pspz::StreamingDecoder::new();
+        let mut bytes_received: u64 = 0;
+        let mut num_points: usize = 0;
+        let mut first_renderable_logged = false;
+        while !decoder.is_done() {
+            let chunk = match read_chunk(&reader, &mut scratch).await {
+                Ok(Some(c)) => c,
+                Ok(None) => {
                     log("gaussamer-web: progressive stream ended early");
                     return;
                 }
@@ -591,33 +625,56 @@ async fn launch_progressive(
                     log(&format!("gaussamer-web: progressive read error: {e:?}"));
                     return;
                 }
+            };
+            bytes_received += chunk.len() as u64;
+            for ev in decoder.extend(chunk) {
+                match ev {
+                    pspz::StreamEvent::Header(h) => {
+                        num_points = h.num_points;
+                        log(&format!(
+                            "gaussamer-web: progressive.header_ms={:.1} num_points={num_points}",
+                            fetch_start.elapsed().as_secs_f64() * 1e3,
+                        ));
+                    }
+                    pspz::StreamEvent::TierReady {
+                        index,
+                        mut gaussians,
+                    } => {
+                        if transform != glam::Mat4::IDENTITY {
+                            gaussamer_io::apply_transform(&mut gaussians, &transform);
+                        }
+                        let tm = fetch_start.elapsed().as_secs_f64() * 1e3;
+                        let n = gaussians.count();
+                        if index == 0 {
+                            if !first_renderable_logged {
+                                log(&format!(
+                                    "gaussamer-web: io.first_renderable_ms={tm:.1} progressive.tier0_splats={n} of {num_points} pre_viewer_ms={:.1}",
+                                    start.elapsed().as_secs_f64() * 1e3,
+                                ));
+                                first_renderable_logged = true;
+                            }
+                            pending_for_task.push(gaussamer_viewer::SceneOp::ReplaceWithCapacity {
+                                gaussians,
+                                capacity: num_points,
+                            });
+                        } else {
+                            log(&format!(
+                                "gaussamer-web: progressive.tier{index}_ms={tm:.1} tier_splats={n}"
+                            ));
+                            pending_for_task.push(gaussamer_viewer::SceneOp::AppendTier(gaussians));
+                        }
+                    }
+                }
             }
-            let mut acc = pspz::ProgAccum::default();
-            pspz::decode_tier(
-                &buf[t.file_offset..t.file_offset + t.compressed_size],
-                &t,
-                sh_degree,
-                flags,
-                &mut acc,
-            );
-            let mut g = acc.into_gaussians(sh_degree);
-            if transform != glam::Mat4::IDENTITY {
-                gaussamer_io::apply_transform(&mut g, &transform);
-            }
-            let tm = fetch_start.elapsed().as_secs_f64() * 1e3;
-            log(&format!(
-                "gaussamer-web: progressive.tier{i}_ms={tm:.1} tier_splats={}",
-                g.count()
-            ));
-            pending_for_task.push(gaussamer_viewer::SceneOp::AppendTier(g));
         }
         let done_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
-        vor::record_io(fetch_start.elapsed().as_nanos() as u64, buf.len() as u64);
+        vor::record_io(fetch_start.elapsed().as_nanos() as u64, bytes_received);
         log(&format!("gaussamer-web: progressive.done_ms={done_ms:.1}"));
     });
 
+    let io = IoTimings::new();
     gaussamer_viewer::run_app_with_options(
-        g0,
+        placeholder,
         transform.inverse(),
         io,
         bench,

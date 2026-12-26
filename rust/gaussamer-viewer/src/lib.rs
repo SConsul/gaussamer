@@ -24,8 +24,11 @@ pub use crate::io_timings::IoTimings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod listen;
 
+mod adaptive_lod;
 mod axis_indicator;
 mod io_timings;
+
+use adaptive_lod::AdaptiveLod;
 
 /// A queued scene refinement applied by the viewer's redraw.
 pub enum SceneOp {
@@ -34,6 +37,16 @@ pub enum SceneOp {
     /// Replace the whole scene — full rebuild (or fast SH-rest-only swap
     /// when only SH-rest changed). Used by the NGSP streaming swaps.
     Replace(Gaussians),
+    /// Rebuild resources with the given capacity target, seeded with the
+    /// given gaussians. Used by the progressive path's first tier so the
+    /// viewer can be launched with a 1-splat placeholder up front (window
+    /// + WebGPU device + egui / TAB profiler come up while the scene is
+    /// still being fetched) and then re-sized correctly when tier 0
+    /// arrives with the real `num_points`.
+    ReplaceWithCapacity {
+        gaussians: Gaussians,
+        capacity: usize,
+    },
     /// Append a progressive tier's splats to the tail of capacity-built
     /// resources — cheap incremental GPU upload, no rebuild.
     AppendTier(Gaussians),
@@ -343,6 +356,17 @@ const ROT_STEP_RAD: f32 = 0.05;
 /// ~12.6 s.
 const AUTO_SPIN_RAD_PER_S: f32 = 0.5;
 
+/// Minimum wall-clock gap between rendered frames during auto-spin, capping
+/// it to ~60 fps. On a 120 Hz (ProMotion) display, free-running the redraw
+/// loop at the native rAF rate presents on an uneven mix of vsync slots
+/// (e.g. an 81 fps average = frames bouncing between the 8.3 ms and 16.7 ms
+/// slots), which reads as judder even though the average is high. Rendering
+/// on a fixed ~16.7 ms cadence locks presentation to a clean vsync divisor
+/// (every 2nd refresh at 120 Hz, every refresh at 60 Hz). `AUTO_SPIN_RAD_PER_S`
+/// is dt-based, so the rotation speed is unchanged. 1/70 s (~14.3 ms) leaves
+/// tolerance so the eligible rAF is the ~16.7 ms one, not the 8.3 ms one.
+const AUTO_SPIN_MIN_FRAME_S: f32 = 1.0 / 70.0;
+
 /// Map "how zoomed in is the user" → foveated-cull strength.
 ///
 /// `radius` is the orbit distance from the look-at target; `bbox_diag` is the
@@ -404,6 +428,10 @@ const fn sh_degree_of(r: &FrameRecord) -> f64 {
 }
 
 struct State {
+    /// Runtime frame-budget controller. `Some` ⇒ the controller owns the
+    /// prefix-LOD fraction and steps it to hold ~60 fps; `None` ⇒ LOD is
+    /// static (native default off, or a `?lod=` / `?adapt=0` web opt-out).
+    adaptive_lod: Option<AdaptiveLod>,
     /// Robust-bbox diagonal captured at scene load; reference for the
     /// adaptive foveated-strength ramp (engage as user zooms inside the
     /// scene).
@@ -441,6 +469,11 @@ struct State {
     initial_orbit: Orbit,
     last_anim_at: Instant,
     last_frame_at: Instant,
+    /// Timestamp of the last frame we actually rendered under auto-spin
+    /// pacing. Distinct from `last_frame_at` (which records every presented
+    /// frame for the FPS readout) — this one only advances on rendered
+    /// frames and gates the 60 fps auto-spin cap.
+    last_spin_render_at: Instant,
     last_motion_at: Option<Instant>,
     /// Timestamp of the most recent left mouse press. Two presses within
     /// the double-click window reset the orbit to `initial_orbit`.
@@ -475,6 +508,15 @@ struct State {
     /// the renderer's `sh_rot_inv` can be re-set when [`pending_scene`]
     /// swaps in a new `Gaussians`.
     sh_rot_inv: Mat4,
+    /// Total backing-pixel budget (absolute pixels) the render surface is
+    /// capped to, honored on every (re)configure. `None` renders at the
+    /// full winit physical size.
+    render_px_budget: Option<f32>,
+    /// Uniform downscale applied to the physical size to meet
+    /// [`Self::render_px_budget`] (`1.0` when uncapped). Multiplies egui's
+    /// render-target pixels_per_point so the HUD tessellates into the
+    /// scaled surface at the correct scale.
+    render_scale: f32,
     renderer: Renderer,
     resources: SplatsResources,
     selected_tab: ProfilerTab,
@@ -547,8 +589,18 @@ impl App {
         // stale (or 0×0) canvas size. Sync to the current size now, before the
         // first redraw.
         let size = state.window.inner_size();
-        state.surface_config.width = size.width.max(1);
-        state.surface_config.height = size.height.max(1);
+        let RenderTarget {
+            width,
+            height,
+            scale,
+        } = budgeted_target(
+            size.width.max(1),
+            size.height.max(1),
+            state.render_px_budget,
+        );
+        state.surface_config.width = width;
+        state.surface_config.height = height;
+        state.render_scale = scale;
         state
             .surface
             .configure(state.renderer.device(), &state.surface_config);
@@ -650,6 +702,105 @@ fn boot_log(msg: &str) {
     eprintln!("gaussamer: {msg}");
 }
 
+/// A physical surface size downscaled to fit within a pixel budget.
+struct RenderTarget {
+    width: u32,
+    height: u32,
+    scale: f32,
+}
+
+/// Downscale a physical surface size uniformly so its total backing-pixel
+/// count fits within `budget_px`, preserving aspect. `None` budget → the
+/// physical size unchanged (`scale == 1.0`). Never upscales.
+fn budgeted_target(physical_w: u32, physical_h: u32, budget_px: Option<f32>) -> RenderTarget {
+    assert!(physical_w >= 1 && physical_h >= 1);
+    let scale = match budget_px {
+        Some(budget) => {
+            assert!(budget > 0.0);
+            (budget / (physical_w as f32 * physical_h as f32))
+                .sqrt()
+                .min(1.0)
+        }
+        None => 1.0,
+    };
+    RenderTarget {
+        width: ((physical_w as f32 * scale) as u32).max(1),
+        height: ((physical_h as f32 * scale) as u32).max(1),
+        scale,
+    }
+}
+
+/// `?render_px=<millions>` URL-param backing-pixel budget (wasm only).
+///
+/// A retina-fullscreen canvas drives 8-12M fragments through the splat
+/// raster; splats upscale near-losslessly, so capping the render surface
+/// to a pixel budget and letting the browser CSS-stretch it back up trades
+/// imperceptible sharpness for a large fragment-shading win. Absent →
+/// `None` (render at full physical size).
+#[cfg(target_arch = "wasm32")]
+fn render_px_budget_from_query() -> Option<f32> {
+    let search = web_sys::window()?.location().search().ok()?;
+    let q = search.strip_prefix('?').unwrap_or(&search);
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "render_px"
+        {
+            let millions = v.parse::<f32>().ok()?;
+            assert!(millions > 0.0);
+            return Some(millions * 1.0e6);
+        }
+    }
+    None
+}
+
+/// `?lod=<density>` URL-param override for the view-adaptive importance-prefix
+/// LOD (wasm only). `lod=0` disables it (A/B against the full render); any
+/// value > 0 enables it with that splats-per-pixel density. Absent → the
+/// renderer's per-platform default (on, at the tuned density).
+#[cfg(target_arch = "wasm32")]
+fn prefix_lod_from_query() -> Option<gaussamer_render::PrefixLodParams> {
+    let search = web_sys::window()?.location().search().ok()?;
+    let q = search.strip_prefix('?').unwrap_or(&search);
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "lod"
+        {
+            let density = v.parse::<f32>().ok()?;
+            assert!(density >= 0.0);
+            let mut params = gaussamer_render::PrefixLodParams::web_default();
+            if density == 0.0 {
+                params.enabled = false;
+            } else {
+                params.density = density;
+            }
+            return Some(params);
+        }
+    }
+    None
+}
+
+/// `?adapt=0` disables the runtime adaptive-LOD controller (wasm A/B escape),
+/// falling back to the static per-platform prefix-LOD default. Any other value
+/// (or absence) leaves the controller on.
+#[cfg(target_arch = "wasm32")]
+fn adapt_disabled_from_query() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(search) = window.location().search() else {
+        return false;
+    };
+    let q = search.strip_prefix('?').unwrap_or(&search);
+    q.split('&').any(|pair| pair == "adapt=0")
+}
+
+/// Native opt-in for the adaptive-LOD controller (`GSPLAT_ADAPT=1`). Default
+/// off keeps native bench / golden runs byte-identical.
+#[cfg(not(target_arch = "wasm32"))]
+fn adaptive_enabled_native() -> bool {
+    std::env::var("GSPLAT_ADAPT").is_ok_and(|s| s == "1")
+}
+
 async fn build_state(
     window: Arc<Window>,
     gaussians: Gaussians,
@@ -694,6 +845,11 @@ async fn build_state(
         let mut limits = wgpu::Limits::defaults().using_resolution(adapter_limits.clone());
         limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
         limits.max_buffer_size = adapter_limits.max_buffer_size;
+        // The GPU radix sort's scatter pass needs ~27 KB of workgroup storage,
+        // over WebGPU's 16 KB default. Ask for what the adapter offers; if it
+        // can't cover the sort, the renderer falls back to the CPU cull path.
+        limits.max_compute_workgroup_storage_size =
+            adapter_limits.max_compute_workgroup_storage_size;
         limits
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -703,7 +859,17 @@ async fn build_state(
     // bench-via-viewer-runtimes also get profile output. WebGPU base spec
     // doesn't include VERTEX_WRITABLE_STORAGE, so the request only succeeds
     // on native / Chrome with experimental features.
-    let req_features = adapter.features() & wgpu::Features::VERTEX_WRITABLE_STORAGE;
+    #[cfg(not(target_arch = "wasm32"))]
+    let want_features = {
+        let mut want = wgpu::Features::VERTEX_WRITABLE_STORAGE;
+        if gaussamer_render::gpu_timestamps_requested() {
+            want |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        want
+    };
+    #[cfg(target_arch = "wasm32")]
+    let want_features = wgpu::Features::VERTEX_WRITABLE_STORAGE;
+    let req_features = adapter.features() & want_features;
     boot_log("requesting device");
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
@@ -717,6 +883,15 @@ async fn build_state(
         .await
         .unwrap();
     let size = window.inner_size();
+    #[cfg(target_arch = "wasm32")]
+    let render_px_budget = render_px_budget_from_query();
+    #[cfg(not(target_arch = "wasm32"))]
+    let render_px_budget: Option<f32> = None;
+    let RenderTarget {
+        width: render_w,
+        height: render_h,
+        scale: render_scale,
+    } = budgeted_target(size.width.max(1), size.height.max(1), render_px_budget);
     let surface_caps = surface.get_capabilities(&adapter);
     let format = surface_caps
         .formats
@@ -735,14 +910,26 @@ async fn build_state(
         surface_caps.alpha_modes[0]
     };
     boot_log(&format!(
-        "surface format={format:?} alpha_mode={alpha_mode:?} size={}x{}",
+        "surface format={format:?} alpha_mode={alpha_mode:?} physical={}x{} render={render_w}x{render_h} render_scale={render_scale:.3}",
         size.width, size.height
     ));
+    // On wasm, add COPY_SRC to the swapchain usage. `RENDER_ATTACHMENT`
+    // alone is enough to draw, but Safari 26.2's WebGPU compositor doesn't
+    // pick up the rendered texture — the canvas stays fully transparent
+    // even though every frame's texel readback shows real pixels.
+    // Configuring the swapchain with COPY_SRC (which forces the driver to
+    // keep the texture in a compositor-visible form) makes Safari present
+    // correctly; Chrome / WebKit-trunk are unaffected by the extra bit.
+    let usage = if cfg!(target_arch = "wasm32") {
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+    } else {
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+    };
     let surface_config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage,
         format,
-        width: size.width.max(1),
-        height: size.height.max(1),
+        width: render_w,
+        height: render_h,
         present_mode: wgpu::PresentMode::AutoVsync,
         alpha_mode,
         view_formats: vec![],
@@ -763,6 +950,29 @@ async fn build_state(
         None => renderer.build_splats_resources(&gaussians),
     };
     let build_resources_ms = build_start.elapsed().as_secs_f64() * 1e3;
+    // Prefix-LOD mode. A `?lod=` pin or `?adapt=0` opt-out leaves LOD static
+    // (controller `None`); otherwise the runtime controller owns the fraction,
+    // starting at full quality (K = N) so a device with headroom never leaves
+    // it. Native defaults to static/off unless `GSPLAT_ADAPT=1`.
+    #[cfg(target_arch = "wasm32")]
+    let adaptive_lod = {
+        if let Some(params) = prefix_lod_from_query() {
+            resources.set_prefix_lod(params);
+            None
+        } else if adapt_disabled_from_query() {
+            None
+        } else {
+            resources.set_prefix_lod(gaussamer_render::PrefixLodParams::disabled());
+            Some(AdaptiveLod::new())
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let adaptive_lod = if adaptive_enabled_native() {
+        resources.set_prefix_lod(gaussamer_render::PrefixLodParams::disabled());
+        Some(AdaptiveLod::new())
+    } else {
+        None
+    };
     // Extend the launcher's IO seed with the per-renderer timings; the IO
     // tab in the egui sidebar reads from this merged struct.
     let mut io_timings = io_seed;
@@ -781,6 +991,14 @@ async fn build_state(
     // If a transform sidecar was applied, feed its inverse to the renderer
     // so SH view-direction rotates back into the pre-transform frame.
     resources.set_sh_rot_inv(sh_rot_inv);
+    // On the GPU-cull path the per-frame CPU sort never runs, so the position
+    // copy `SplatsResources` holds is dead weight; picking reads the retained
+    // `Gaussians` instead. Wasm keeps the copy: the progressive `append_tier`
+    // recomputes the robust depth-key bbox from it as tiers land.
+    #[cfg(not(target_arch = "wasm32"))]
+    if resources.uses_gpu_cull() {
+        resources.release_positions();
+    }
 
     let egui_ctx = egui::Context::default();
     let egui_state = EguiState::new(
@@ -805,6 +1023,7 @@ async fn build_state(
     let now = Instant::now();
     vor::enable();
     State {
+        adaptive_lod,
         bbox_diag,
         auto_spin: false,
         #[cfg(target_arch = "wasm32")]
@@ -833,6 +1052,7 @@ async fn build_state(
         initial_orbit,
         last_anim_at: now,
         last_frame_at: now,
+        last_spin_render_at: now,
         last_motion_at: None,
         last_left_press: None,
         last_mouse: None,
@@ -848,6 +1068,8 @@ async fn build_state(
         #[cfg(target_arch = "wasm32")]
         presented_sh_degree: 0,
         sh_rot_inv,
+        render_px_budget,
+        render_scale,
         renderer,
         resources,
         selected_tab: ProfilerTab::Performance,
@@ -1041,8 +1263,14 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::ModifiersChanged(m) => state.modifiers = m.state(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                state.surface_config.width = size.width;
-                state.surface_config.height = size.height;
+                let RenderTarget {
+                    width,
+                    height,
+                    scale,
+                } = budgeted_target(size.width, size.height, state.render_px_budget);
+                state.surface_config.width = width;
+                state.surface_config.height = height;
+                state.render_scale = scale;
                 state
                     .surface
                     .configure(state.renderer.device(), &state.surface_config);
@@ -1189,6 +1417,20 @@ impl ApplicationHandler for App {
                 if state.occluded {
                     return;
                 }
+                // Pace auto-spin to ~60 fps so presentation lands on a clean
+                // vsync divisor instead of bouncing between slots on a 120 Hz
+                // panel. Skipped rAFs still re-arm the loop; interactive
+                // (drag/zoom) and load-time frames render unthrottled.
+                if state.auto_spin && state.bench.is_none() {
+                    let now = Instant::now();
+                    if now.duration_since(state.last_spin_render_at).as_secs_f32()
+                        < AUTO_SPIN_MIN_FRAME_S
+                    {
+                        state.window.request_redraw();
+                        return;
+                    }
+                    state.last_spin_render_at = now;
+                }
                 redraw(state);
                 state.window.request_redraw();
             }
@@ -1242,6 +1484,21 @@ fn replace_scene(state: &mut State, new_gaussians: Gaussians, start: Instant) {
         let mut new_resources = state.renderer.build_splats_resources(&new_gaussians);
         new_resources.set_sh_rot_inv(state.sh_rot_inv);
         new_resources.set_foveated_strength(state.foveated_strength);
+        // Carry the controller's current fraction onto the rebuilt
+        // resources; otherwise honor a static `?lod=` pin.
+        if let Some(adaptive) = state.adaptive_lod.as_ref() {
+            new_resources.set_prefix_lod(adaptive.params(new_resources.count()));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if state.adaptive_lod.is_none()
+            && let Some(params) = prefix_lod_from_query()
+        {
+            new_resources.set_prefix_lod(params);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if new_resources.uses_gpu_cull() {
+            new_resources.release_positions();
+        }
         state.resources = new_resources;
     }
     state.gaussians = new_gaussians;
@@ -1269,9 +1526,14 @@ fn redraw(state: &mut State) {
     // SH-0-partial → SH-3-full streaming swap), take the fast path
     // and replace just `sh_rest_buf` + the bind group. Saves a
     // ~192 MB re-upload of `gbuf` versus the full rebuild.
+    // Set when the scene's resources change this frame (tier append / rebuild);
+    // its present interval carries GPU-upload cost, so the adaptive controller
+    // must exclude it and restart its warmup window.
+    let mut resources_changed = false;
     if let Some(channel) = state.pending_scene.as_ref()
         && let Some(op) = channel.take()
     {
+        resources_changed = true;
         let t = Instant::now();
         match op {
             // Progressive: append the tier into the pre-sized buffers.
@@ -1294,6 +1556,42 @@ fn redraw(state: &mut State) {
                 state.orbit = Orbit::from_bbox(&bbox, None);
                 state.initial_orbit = state.orbit;
                 replace_scene(state, new_gaussians, t);
+            }
+            // Progressive first tier: rebuild resources at the real target
+            // capacity so subsequent AppendTier ops can grow into them.
+            // Mirrors the non-sh_rest branch of Replace but goes through
+            // `build_splats_resources_capacity`.
+            SceneOp::ReplaceWithCapacity {
+                gaussians: new_gaussians,
+                capacity,
+            } => {
+                let mut new_resources = state
+                    .renderer
+                    .build_splats_resources_capacity(&new_gaussians, capacity);
+                new_resources.set_sh_rot_inv(state.sh_rot_inv);
+                new_resources.set_foveated_strength(state.foveated_strength);
+                if let Some(adaptive) = state.adaptive_lod.as_ref() {
+                    new_resources.set_prefix_lod(adaptive.params(new_resources.count()));
+                }
+                #[cfg(target_arch = "wasm32")]
+                if state.adaptive_lod.is_none()
+                    && let Some(params) = prefix_lod_from_query()
+                {
+                    new_resources.set_prefix_lod(params);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if new_resources.uses_gpu_cull() {
+                    new_resources.release_positions();
+                }
+                state.resources = new_resources;
+                state.gaussians = new_gaussians;
+                state.last_cull = None;
+                state.last_cull_importance = 0.0;
+                state.last_cull_view = None;
+                boot_log(&format!(
+                    "scene_swap_ms={:.1} path=capacity capacity={capacity}",
+                    t.elapsed().as_secs_f64() * 1e3,
+                ));
             }
             SceneOp::Replace(new_gaussians) => replace_scene(state, new_gaussians, t),
         }
@@ -1354,6 +1652,39 @@ fn redraw(state: &mut State) {
         state.frame_stats.record_ns(dt_ns);
     }
     state.last_frame_at = frame_start;
+
+    // Runtime adaptive LOD: feed the present interval to the controller and
+    // apply any quality step it decides on. Skipped in bench mode so the timed
+    // trajectory renders at a fixed K. The controller only adapts once the
+    // scene is fully loaded and a post-load warmup has elapsed; a resources
+    // change this frame is a tier-upload transient, excluded from the window.
+    if dt_ns > 0 && state.bench.is_none() {
+        // Fully loaded once the appended count reaches the progressive
+        // capacity; an eager (non-progressive) load is complete immediately.
+        let fully_loaded = match state.pending_scene.as_ref().and_then(SceneUpdate::capacity) {
+            Some(capacity) => state.resources.count() as usize >= capacity,
+            None => true,
+        };
+        let mut step = None;
+        if let Some(adaptive) = state.adaptive_lod.as_mut() {
+            if resources_changed {
+                adaptive.interrupt();
+            } else {
+                adaptive.observe(dt_ns as f32 / 1e6);
+            }
+            if fully_loaded {
+                adaptive.set_loaded();
+            }
+            if let Some(frac) = adaptive.tick() {
+                step = Some((frac, adaptive.params(state.resources.count())));
+            }
+        }
+        if let Some((frac, params)) = step {
+            state.resources.set_prefix_lod(params);
+            let k = params.fixed_cap.unwrap_or(state.resources.count());
+            boot_log(&format!("adaptive_lod: quality_frac={frac:.3} K={k}"));
+        }
+    }
 
     let view = frame
         .texture
@@ -1469,7 +1800,13 @@ fn redraw(state: &mut State) {
     const IMPORTANCE_MOVING: f32 = 12.0;
     let view_changed = state.last_cull_view != Some(camera.view);
     let needs_refine = !view_changed && state.last_cull_importance > IMPORTANCE_STATIC;
-    if state.pending_cull.is_none() && (view_changed || needs_refine) {
+    // The GPU-cull path culls + sorts on device every frame; the CPU cull's
+    // `sort_idx` would only be overwritten by the GPU cull's copy into
+    // `sort_buf`, so skip the whole async-cull machinery there.
+    if !state.resources.uses_gpu_cull()
+        && state.pending_cull.is_none()
+        && (view_changed || needs_refine)
+    {
         let importance = if view_changed {
             IMPORTANCE_MOVING
         } else {
@@ -1485,6 +1822,7 @@ fn redraw(state: &mut State) {
         let proj00 = cull_camera.proj.x_axis.x;
         let proj11 = cull_camera.proj.y_axis.y;
         let focal_x = w as f32 * 0.5 * proj00;
+        let (depth_min, depth_inv_range) = state.resources.depth_key_range(cull_camera.view);
         let rx = gaussamer_render::start_async_cull(
             state.resources.positions_arc(),
             state.resources.cull_proxy_arc(),
@@ -1492,6 +1830,8 @@ fn redraw(state: &mut State) {
             focal_x,
             importance,
             (proj00, proj11),
+            depth_min,
+            depth_inv_range,
         );
         state.pending_cull = Some(rx);
         state.last_cull_view = Some(camera.view);
@@ -1508,9 +1848,14 @@ fn redraw(state: &mut State) {
     let primitives = state
         .egui_ctx
         .tessellate(full_output.shapes, full_output.pixels_per_point);
+    // egui lays out in points against winit's (unscaled) physical size and
+    // scale_factor, so cursor hit-testing stays aligned. The render target is
+    // the scaled surface [w, h]; scaling pixels_per_point by render_scale maps
+    // those points into the scaled buffer so the HUD fills it (and CSS-stretches
+    // back to full size) rather than being clipped to a sub-rectangle.
     let screen_descriptor = ScreenDescriptor {
         size_in_pixels: [w, h],
-        pixels_per_point: state.window.scale_factor() as f32,
+        pixels_per_point: state.window.scale_factor() as f32 * state.render_scale,
     };
     for (id, image_delta) in &full_output.textures_delta.set {
         state.egui_renderer.update_texture(
@@ -1654,7 +1999,7 @@ fn pick_target(state: &State) -> Option<Vec3> {
     let view_proj = state.orbit.camera(w / h).view_proj();
     const PICK_RADIUS_PX: f32 = 16.0;
     let mut best: Option<(f32, Vec3)> = None;
-    for &p in state.resources.positions() {
+    for &p in &state.gaussians.positions {
         let clip = view_proj * p.extend(1.0);
         if clip.w <= 0.0 {
             continue; // behind the camera
@@ -1716,6 +2061,16 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
                 state.resources.count() as f64 / 1e6,
             ));
             ui.label(format!("sh{}", state.gaussians.sh_degree.get()));
+            // Adaptive-LOD readout: shown only once the controller has stepped
+            // below full quality, so a strong device's HUD is unchanged.
+            if let Some(frac) = state
+                .adaptive_lod
+                .as_ref()
+                .map(AdaptiveLod::quality_frac)
+                .filter(|f| *f < 1.0)
+            {
+                ui.label(format!("lod {:.0}%", frac * 100.0));
+            }
             ui.label(format!(
                 "yaw {:+.1}° pitch {:+.1}° r {:.2}",
                 state.orbit.yaw.to_degrees(),
@@ -1791,11 +2146,37 @@ fn perf_tab(ui: &mut egui::Ui, state: &mut State) {
             });
         });
         vor::viz::show(ui, &mut state.flame, &state.frame_history, METRICS);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t) = state.renderer.gpu_pass_times() {
+            ui.separator();
+            gpu_timing_block(ui, t);
+        }
         ui.separator();
         load_timings_block(ui, &state.io_timings);
         ui.separator();
         scene_block(ui, state);
     });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu_timing_block(ui: &mut egui::Ui, times: gaussamer_render::gpu_timing::GpuPassTimes) {
+    let gaussamer_render::gpu_timing::GpuPassTimes {
+        cull_ms,
+        sort_ms,
+        render_ms,
+        span_ms,
+    } = times;
+    ui.label(egui::RichText::new("GPU passes (ts)").strong());
+    let row = |ui: &mut egui::Ui, k: &str, v: f32| {
+        ui.horizontal(|ui| {
+            ui.label(format!("{k:<24}"));
+            ui.label(egui::RichText::new(format!("{v:.3} ms")).monospace());
+        });
+    };
+    row(ui, "cull_ms", cull_ms);
+    row(ui, "sort_ms", sort_ms);
+    row(ui, "render_ms", render_ms);
+    row(ui, "span_ms", span_ms);
 }
 
 fn load_timings_block(ui: &mut egui::Ui, io: &IoTimings) {

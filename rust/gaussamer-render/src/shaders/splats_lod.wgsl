@@ -18,9 +18,9 @@ struct Camera {
     foveated_strength: f32,
 };
 
-// 36 B/splat: pos full-f32, the rest f16 pairs unpacked via unpack2x16float.
+// Main-gbuf attributes (24 B/splat); positions come from the split `positions`
+// buffer. Cluster summaries keep their position embedded (`Summary`, 36 B).
 struct GaussianGpu {
-    px: f32, py: f32, pz: f32,
     rot_wx: u32,     // (quat.w, quat.x)
     rot_yz: u32,     // (quat.y, quat.z)
     scale_xy: u32,   // (scale.x, scale.y), already exp'd
@@ -29,7 +29,16 @@ struct GaussianGpu {
     sh_dc_b: u32,    // (sh_dc.b, _)
 };
 
-fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
+struct Summary {
+    px: f32, py: f32, pz: f32,
+    rot_wx: u32,
+    rot_yz: u32,
+    scale_xy: u32,
+    scale_z_op: u32,
+    sh_dc_rg: u32,
+    sh_dc_b: u32,
+};
+
 fn g_quat(g: GaussianGpu) -> vec4<f32> {
     let wx = unpack2x16float(g.rot_wx);
     let yz = unpack2x16float(g.rot_yz);
@@ -57,7 +66,28 @@ fn shc(base: u32, k: u32) -> f32 {
     let pair = unpack2x16float(sh_rest[base + (k >> 1u)]);
     return select(pair.x, pair.y, (k & 1u) == 1u);
 }
-@group(0) @binding(4) var<storage, read> summaries: array<GaussianGpu>;
+@group(0) @binding(4) var<storage, read> summaries: array<Summary>;
+@group(0) @binding(5) var<storage, read> positions: array<f32>;
+
+fn pos_at(idx: u32) -> vec3<f32> {
+    let b = 3u * idx;
+    return vec3<f32>(positions[b], positions[b + 1u], positions[b + 2u]);
+}
+
+fn s_pos(s: Summary) -> vec3<f32> { return vec3<f32>(s.px, s.py, s.pz); }
+
+// Copy a summary's attribute fields (all but position) into a GaussianGpu so
+// the shared g_* helpers apply to both paths.
+fn summary_attr(s: Summary) -> GaussianGpu {
+    var g: GaussianGpu;
+    g.rot_wx = s.rot_wx;
+    g.rot_yz = s.rot_yz;
+    g.scale_xy = s.scale_xy;
+    g.scale_z_op = s.scale_z_op;
+    g.sh_dc_rg = s.sh_dc_rg;
+    g.sh_dc_b = s.sh_dc_b;
+    return g;
+}
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -178,12 +208,15 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let is_summary = (raw & LOD_SUMMARY_BIT) != 0u;
     let g_idx = raw & 0x7FFFFFFFu;
     var g: GaussianGpu;
+    var world_pos: vec3<f32>;
     if is_summary {
-        g = summaries[g_idx];
+        let s = summaries[g_idx];
+        g = summary_attr(s);
+        world_pos = s_pos(s);
     } else {
         g = gaussians[g_idx];
+        world_pos = pos_at(g_idx);
     }
-    let world_pos = g_pos(g);
 
     let clip_center = camera.view_proj * vec4<f32>(world_pos, 1.0);
     if clip_center.w <= 0.01 {

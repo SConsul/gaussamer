@@ -18,30 +18,12 @@
 //                   Without this the sort would have to run over the full
 //                   buffer capacity (~30× more work on garden).
 
-struct Camera {
-    view_proj: mat4x4<f32>,
-    view: mat4x4<f32>,
-    sh_rot_inv: mat4x4<f32>,
-    eye: vec4<f32>,
-    viewport: vec2<f32>,
-    focal: vec2<f32>,
-    screen_to_view: vec2<f32>,
-    sh_degree: u32,
-    foveated_strength: f32,
-};
-
-// 36 B/splat: pos full-f32, the rest f16 pairs (only pos is read here).
-struct GaussianGpu {
-    px: f32, py: f32, pz: f32,
-    rot_wx: u32,
-    rot_yz: u32,
-    scale_xy: u32,
-    scale_z_op: u32,
-    sh_dc_rg: u32,
-    sh_dc_b: u32,
-};
-
-fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
+// Positions live in their own 12 B/splat buffer (flat f32×3), split out of the
+// packed attribute gbuf so this pass strides through only the data it reads.
+fn pos_at(idx: u32) -> vec3<f32> {
+    let b = 3u * idx;
+    return vec3<f32>(positions[b], positions[b + 1u], positions[b + 2u]);
+}
 
 // IndirectArgs layout matches wgpu::DrawIndirectArgs:
 //   [vertex_count, instance_count, first_vertex, first_instance].
@@ -65,7 +47,7 @@ struct SortUniforms {
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
-@group(0) @binding(1) var<storage, read> gaussians: array<GaussianGpu>;
+@group(0) @binding(1) var<storage, read> positions: array<f32>;
 @group(0) @binding(2) var<storage, read> cull_proxy: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(4) var<storage, read_write> values: array<u32>;
@@ -73,6 +55,10 @@ struct SortUniforms {
 @group(0) @binding(6) var<uniform> params: Params;
 @group(0) @binding(7) var<storage, read_write> sort_uniforms: SortUniforms;
 @group(0) @binding(8) var<storage, read_write> sort_dispatch_args: array<u32, 3>;
+@group(0) @binding(9) var<storage, read> gaussians: array<GaussianGpu>;
+
+// Splats the vertex shader would discard still cost a sort slot and six vertex runs.
+override EXACT_REJECT: bool = true;
 
 struct Params {
     num_splats: u32,
@@ -84,16 +70,27 @@ struct Params {
 // Keep in sync with `gaussamer_gpu_sort::BLOCK_KEYS`.
 const SORT_BLOCK_KEYS: u32 = 2048u;
 
-// Matches `depth_bits_to_sortable_u32` in lib.rs: maps IEEE-754 f32 bits onto
-// a u32 whose natural order matches ascending depth.
-fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
-    if (bits & 0x80000000u) != 0u {
-        return ~bits;
-    }
-    return bits ^ 0x80000000u;
+// Matches `normalized_depth_key` in lib.rs: quantizes view-space z to a 16-bit
+// back-to-front sort key over the per-frame robust depth range, packed into the
+// high 16 bits with the splat index in the low 16 bits. The index breaks
+// equal-depth ties deterministically — this pass writes slots in a per-frame
+// `atomicAdd` race, so without it the stable sort would reshuffle tied splats
+// every frame. The 4-pass radix sort orders the full 32-bit key.
+fn normalized_depth_key(view_z: f32, idx: u32) -> u32 {
+    let t = clamp((view_z - camera.depth_key_min) * camera.depth_key_inv_range, 0.0, 1.0);
+    let depth16 = u32(t * 65535.0);
+    return (depth16 << 16u) | (idx & 0xFFFFu);
 }
 
-const GPU_IMPORTANCE_CULL: f32 = 1.85;
+// Importance-cull floor, expressed at a 720p reference height. The test is
+// `screen_radius_px · opacity`, which grows with resolution (a splat's pixel
+// radius ∝ focal ∝ viewport height), so a fixed value culls fewer splats at
+// higher resolution — leaving full-res views overdraw-bound. Scaling the
+// threshold by `viewport.y / REF_HEIGHT` makes the cull resolution-independent
+// (same angular splats dropped at any resolution): 720p unchanged, 1080p culls
+// ~1.5× harder. Keep in sync with the same consts in splats.wgsl and lib.rs.
+const GPU_IMPORTANCE_CULL: f32 = 2.0;
+const IMPORTANCE_CULL_REF_HEIGHT: f32 = 720.0;
 const GPU_RADIUS_FLOOR_PX: f32 = 1.643167; // 3 * sqrt(0.3)
 const OFF_AXIS_SAFETY: f32 = 1.75;
 const BLOCK_SIZE: u32 = 256u;
@@ -127,7 +124,7 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let world_pos = g_pos(gaussians[idx]);
+    let world_pos = pos_at(idx);
     let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
     let z = view_pos.z;
     if z >= -0.01 {
@@ -137,14 +134,34 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     let proxy = cull_proxy[idx];
     let world_radius_max = proxy.x;
     let opacity = proxy.y;
+
+    // Lateral frustum reject, mirroring `cull_split_opt` in lib.rs. Without it
+    // splats in front of the near plane but outside the left/right/top/bottom
+    // planes are kept, sorted, and rastered — a 30x visible-set blowup on tall
+    // scenes whose framing puts most splats off-axis (e.g. sutro_tower).
+    let neg_vz = -z;
+    let proj00 = camera.focal.x * 2.0 / camera.viewport.x;
+    let proj11 = camera.focal.y * 2.0 / camera.viewport.y;
+    if (view_pos.x - world_radius_max) * proj00 > neg_vz
+        || (view_pos.x + world_radius_max) * proj00 < -neg_vz
+        || (view_pos.y - world_radius_max) * proj11 > neg_vz
+        || (view_pos.y + world_radius_max) * proj11 < -neg_vz {
+        return;
+    }
+
     let proxy_screen_radius = world_radius_max * camera.focal.x * (1.0 / -z) * OFF_AXIS_SAFETY;
     let upper_importance = max(proxy_screen_radius, GPU_RADIUS_FLOOR_PX) * opacity;
-    if upper_importance < GPU_IMPORTANCE_CULL {
+    let importance_threshold = GPU_IMPORTANCE_CULL * (camera.viewport.y / IMPORTANCE_CULL_REF_HEIGHT);
+    if upper_importance < importance_threshold {
+        return;
+    }
+
+    if EXACT_REJECT && !project(gaussians[idx], world_pos).visible {
         return;
     }
 
     let slot = atomicAdd(&indirect_args.instance_count, 1u);
-    keys[slot] = depth_bits_to_sortable_u32(bitcast<u32>(z));
+    keys[slot] = normalized_depth_key(z, idx);
     values[slot] = idx;
 }
 

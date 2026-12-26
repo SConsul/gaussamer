@@ -92,7 +92,7 @@ fn main() {
         let bytes = std::fs::read(path).unwrap();
         let header = pspz::parse_header(&bytes);
         let t0 = header.tiers[0];
-        let mut acc = pspz::ProgAccum::default();
+        let mut acc = pspz::ProgAccum::with_capacity(t0.count, header.sh_degree);
         pspz::decode_tier(
             &bytes[t0.file_offset..t0.file_offset + t0.compressed_size],
             &t0,

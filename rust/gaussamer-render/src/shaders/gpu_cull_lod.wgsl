@@ -22,10 +22,13 @@ struct Camera {
     screen_to_view: vec2<f32>,
     sh_degree: u32,
     foveated_strength: f32,
+    depth_key_min: f32,
+    depth_key_inv_range: f32,
 };
 
-// 36 B/splat: pos full-f32, the rest f16 pairs (only pos is read here).
-struct GaussianGpu {
+// Cluster summaries keep their position embedded (36 B/splat) — they're few.
+// Main-gbuf member positions come from the split `positions` buffer.
+struct Summary {
     px: f32, py: f32, pz: f32,
     rot_wx: u32,
     rot_yz: u32,
@@ -35,12 +38,17 @@ struct GaussianGpu {
     sh_dc_b: u32,
 };
 
-fn g_pos(g: GaussianGpu) -> vec3<f32> { return vec3<f32>(g.px, g.py, g.pz); }
-fn g_scale(g: GaussianGpu) -> vec3<f32> {
-    let xy = unpack2x16float(g.scale_xy);
-    return vec3<f32>(xy.x, xy.y, unpack2x16float(g.scale_z_op).x);
+fn s_pos(s: Summary) -> vec3<f32> { return vec3<f32>(s.px, s.py, s.pz); }
+fn s_scale(s: Summary) -> vec3<f32> {
+    let xy = unpack2x16float(s.scale_xy);
+    return vec3<f32>(xy.x, xy.y, unpack2x16float(s.scale_z_op).x);
 }
-fn g_opacity(g: GaussianGpu) -> f32 { return unpack2x16float(g.scale_z_op).y; }
+fn s_opacity(s: Summary) -> f32 { return unpack2x16float(s.scale_z_op).y; }
+
+fn pos_at(idx: u32) -> vec3<f32> {
+    let b = 3u * idx;
+    return vec3<f32>(positions[b], positions[b + 1u], positions[b + 2u]);
+}
 
 struct IndirectArgs {
     vertex_count: atomic<u32>,
@@ -68,7 +76,7 @@ struct LodParams {
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
-@group(0) @binding(1) var<storage, read> gaussians: array<GaussianGpu>;
+@group(0) @binding(1) var<storage, read> positions: array<f32>;
 @group(0) @binding(2) var<storage, read> cull_proxy: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(4) var<storage, read_write> values: array<u32>;
@@ -76,7 +84,7 @@ struct LodParams {
 @group(0) @binding(6) var<uniform> params: LodParams;
 @group(0) @binding(7) var<storage, read_write> sort_uniforms: SortUniforms;
 @group(0) @binding(8) var<storage, read_write> sort_dispatch_args: array<u32, 3>;
-@group(0) @binding(9) var<storage, read> summaries: array<GaussianGpu>;
+@group(0) @binding(9) var<storage, read> summaries: array<Summary>;
 @group(0) @binding(10) var<storage, read> member_table: array<u32>;
 
 const SORT_BLOCK_KEYS: u32 = 2048u;
@@ -86,17 +94,21 @@ const OFF_AXIS_SAFETY: f32 = 1.75;
 const LOD_SUMMARY_BIT: u32 = 0x80000000u;
 const MAX_K: u32 = 256u;
 
-fn depth_bits_to_sortable_u32(bits: u32) -> u32 {
-    if (bits & 0x80000000u) != 0u {
-        return ~bits;
-    }
-    return bits ^ 0x80000000u;
+// Matches `normalized_depth_key` in lib.rs (and gpu_cull.wgsl): quantizes
+// view-space z to a 16-bit back-to-front sort key over the robust depth range,
+// packed into the high 16 bits with an entry index in the low 16 bits (splat
+// index for members, cluster index for summaries). The index breaks
+// equal-depth ties deterministically across the per-frame slot-allocation race.
+fn normalized_depth_key(view_z: f32, idx: u32) -> u32 {
+    let t = clamp((view_z - camera.depth_key_min) * camera.depth_key_inv_range, 0.0, 1.0);
+    let depth16 = u32(t * 65535.0);
+    return (depth16 << 16u) | (idx & 0xFFFFu);
 }
 
 // Workgroup-shared decision flag. 1u = use summary, 0u = expand members.
 var<workgroup> use_summary: u32;
-// Workgroup-shared depth bits for the summary (only valid when use_summary == 1).
-var<workgroup> summary_depth_bits: u32;
+// Workgroup-shared depth sort key for the summary (only valid when use_summary == 1).
+var<workgroup> summary_depth_key: u32;
 
 @compute @workgroup_size(32)
 fn cull_lod(
@@ -115,7 +127,7 @@ fn cull_lod(
     // Thread 0 makes the summary-vs-members decision.
     if t == 0u {
         let s = summaries[c];
-        let world_pos = g_pos(s);
+        let world_pos = s_pos(s);
         let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
         let z = view_pos.z;
         if z >= -0.01 {
@@ -127,9 +139,9 @@ fn cull_lod(
             // Reproduce the per-splat proxy: world_radius = 3 * max(scale).
             // Scale is pre-exp'd / opacity pre-sigmoid'd at scene load.
             // Summary scale is isotropic; scale.x is the radius.
-            let world_radius = 3.0 * g_scale(s).x;
+            let world_radius = 3.0 * s_scale(s).x;
             let screen_radius = world_radius * camera.focal.x * (1.0 / -z) * OFF_AXIS_SAFETY;
-            let opacity = g_opacity(s);
+            let opacity = s_opacity(s);
             // Importance test: if the summary itself is below the importance
             // floor, neither summary nor members would render. Skip the
             // workgroup.
@@ -138,7 +150,7 @@ fn cull_lod(
                 use_summary = 2u;
             } else if screen_radius < params.threshold_px {
                 use_summary = 1u;
-                summary_depth_bits = depth_bits_to_sortable_u32(bitcast<u32>(z));
+                summary_depth_key = normalized_depth_key(z, c);
             } else {
                 use_summary = 0u;
             }
@@ -153,7 +165,7 @@ fn cull_lod(
     if use_summary == 1u {
         if t == 0u {
             let slot = atomicAdd(&indirect_args.instance_count, 1u);
-            keys[slot] = summary_depth_bits;
+            keys[slot] = summary_depth_key;
             values[slot] = c | LOD_SUMMARY_BIT;
         }
         return;
@@ -171,7 +183,7 @@ fn cull_lod(
         let splat_idx = member_table[table_idx];
         if splat_idx != 0xFFFFFFFFu {
             // Replicate the per-splat cull from gpu_cull.wgsl::cull.
-            let world_pos = g_pos(gaussians[splat_idx]);
+            let world_pos = pos_at(splat_idx);
             let view_pos = camera.view * vec4<f32>(world_pos, 1.0);
             let z = view_pos.z;
             if z < -0.01 {
@@ -182,7 +194,7 @@ fn cull_lod(
                 let upper_importance = max(proxy_screen_radius, GPU_RADIUS_FLOOR_PX) * opacity;
                 if upper_importance >= GPU_IMPORTANCE_CULL {
                     let slot = atomicAdd(&indirect_args.instance_count, 1u);
-                    keys[slot] = depth_bits_to_sortable_u32(bitcast<u32>(z));
+                    keys[slot] = normalized_depth_key(z, splat_idx);
                     values[slot] = splat_idx;
                 }
             }

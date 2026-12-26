@@ -2,8 +2,7 @@
 authors.workspace = true
 description = "Gaussian splat renderer built on wgpu"
 edition.workspace = true
-# AND Apache-2.0: src/vendored_wgpu_sort.rs and its shader come from web-splat.
-license = "(MIT OR Apache-2.0) AND Apache-2.0"
+license.workspace = true
 name = "gaussamer-render"
 repository.workspace = true
 rust-version.workspace = true
@@ -12,19 +11,18 @@ version.workspace = true
 [lints]
 workspace = true
 
+# `gpu-cull` (⇒ `gpu-sort`) is on by default: the GPU sort + cull path beats
+# the CPU pdqsort default on every corpus scene. On native it is a runtime
+# opt-out — `GSPLAT_GPU_SORT=0` / `GSPLAT_GPU_CULL=0` disable it without a
+# rebuild (A/B benchmarking, old-driver debugging). On wasm the feature is
+# inert (the vendored sorter path is gated separately). `--no-default-features`
+# drops back to the CPU path at compile time.
 [features]
-default = []
+default = ["gpu-cull"]
 wgsl = []
 
-# Opt-in renderer-path features. Each is off by default; the default build
-# uses the original CPU pdqsort path (zero runtime conditional cost — the
-# alternative branches are dead-code-eliminated). The dependency arrows
-# (e.g. `gpu-cull` implies `gpu-sort`) match the runtime requirements that
-# the env-var gating used to enforce manually.
-#
-# Suggested combinations:
-#   --features gpu-cull       : current best on native M3 (GPU sort + GPU cull).
-#   --features lod            : adds opt-in hierarchical LOD on top of gpu-cull.
+# Opt-in composed paths, each layered on top of gpu-cull:
+#   --features lod            : hierarchical LOD (only wins on sh3 scenes).
 #   --features tile-raster    : 3DGS-style tile compositor (regression on M3,
 #                                kept for future hardware / experimentation).
 gpu-sort = []
@@ -35,6 +33,7 @@ lod = ["gpu-cull"]
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
+gaussamer-gpu-sort.workspace = true
 gaussamer-types.workspace = true
 half.workspace = true
 log.workspace = true
@@ -45,9 +44,6 @@ rayon.workspace = true
 vor.workspace = true
 web-time.workspace = true
 wgpu.workspace = true
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-gaussamer-gpu-sort.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 vor = { workspace = true, features = ["mac"] }
