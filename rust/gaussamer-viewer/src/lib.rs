@@ -39,9 +39,9 @@ pub enum SceneOp {
     Replace(Gaussians),
     /// Rebuild resources with the given capacity target, seeded with the
     /// given gaussians. Used by the progressive path's first tier so the
-    /// viewer can be launched with a 1-splat placeholder up front (window
-    /// + WebGPU device + egui / TAB profiler come up while the scene is
-    /// still being fetched) and then re-sized correctly when tier 0
+    /// viewer can be launched with a 1-splat placeholder up front (the
+    /// window, WebGPU device and egui / TAB profiler come up while the scene
+    /// is still being fetched) and then re-sized correctly when tier 0
     /// arrives with the real `num_points`.
     ReplaceWithCapacity {
         gaussians: Gaussians,
