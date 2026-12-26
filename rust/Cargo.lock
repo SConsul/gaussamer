@@ -2414,6 +2414,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 [[package]]
 name = "pspz"
 version = "0.3.0"
+source = "git+https://github.com/SConsul/pspz?branch=sarthak%2Fdeps-0.3.0#6e9a026e375962dc3b65921c25cc688e69677ad8"
 dependencies = [
  "gaussamer-types",
  "glam",
@@ -2922,6 +2923,7 @@ dependencies = [
 [[package]]
 name = "spz4"
 version = "0.3.0"
+source = "git+https://github.com/SConsul/spz?branch=sarthak%2Fdeps-0.3.0#076b4e7b46919cd4daa01b7e98f42348dcaadb8b"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
