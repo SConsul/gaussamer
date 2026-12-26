@@ -80,6 +80,5 @@ lto = "thin"
 # gaussamer-types is patched too so the codecs share this workspace's copy.
 [patch.crates-io]
 gaussamer-types = { path = "gaussamer-types" }
-pspz = { git = "https://github.com/SConsul/pspz", branch = "sarthak/deps-0.3.0" }
-spz4 = { git = "https://github.com/SConsul/spz", branch = "sarthak/deps-0.3.0" }
-vor = { git = "https://github.com/SConsul/vor", branch = "sarthak/deps-0.3.0" }
+pspz = { path = "pspz" }
+spz4 = { path = "spz4" }
