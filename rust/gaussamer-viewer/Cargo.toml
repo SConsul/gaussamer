@@ -16,7 +16,18 @@ workspace = true
 
 # Passthrough to gaussamer-render's renderer-path features.
 [features]
-default = []
+default = ["wgpu"]
+# Render with CUDA. For a viewer without wgpu: `--no-default-features --features cuda`.
+cuda = ["dep:softbuffer", "gaussamer-render/cuda"]
+wgpu = [
+  "dep:egui",
+  "dep:egui-wgpu",
+  "dep:egui-winit",
+  "dep:pollster",
+  "dep:vor",
+  "dep:wgpu",
+  "gaussamer-render/gpu-cull",
+]
 gpu-sort = ["gaussamer-render/gpu-sort"]
 gpu-cull = ["gaussamer-render/gpu-cull"]
 tile-raster = ["gaussamer-render/tile-raster"]
@@ -32,26 +43,27 @@ path = "src/main.rs"
 
 [dependencies]
 bytemuck.workspace = true
-egui.workspace = true
-egui-wgpu.workspace = true
-egui-winit.workspace = true
+egui = { workspace = true, optional = true }
+egui-wgpu = { workspace = true, optional = true }
+egui-winit = { workspace = true, optional = true }
 glam.workspace = true
 gaussamer-io.workspace = true
-gaussamer-render.workspace = true
+gaussamer-render = { workspace = true, default-features = false }
 gaussamer-types.workspace = true
-vor = { workspace = true, features = ["viz"] }
+softbuffer = { workspace = true, optional = true }
+vor = { workspace = true, features = ["viz"], optional = true }
 web-time.workspace = true
-wgpu.workspace = true
+wgpu = { workspace = true, optional = true }
 winit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster.workspace = true
+pollster = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-vor = { workspace = true, features = ["mac", "viz"] }
+vor = { workspace = true, features = ["mac", "viz"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-vor = { workspace = true, features = ["web", "viz"] }
+vor = { workspace = true, features = ["web", "viz"], optional = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = [

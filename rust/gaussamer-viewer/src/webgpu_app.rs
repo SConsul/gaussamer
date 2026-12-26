@@ -1,12 +1,12 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use web_time::Instant;
 
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
-use gaussamer_render::{Bbox, Camera, CullResult, Renderer, SplatsResources};
+use gaussamer_render::{Bbox, CullResult, Renderer, SplatsResources};
 use gaussamer_types::Gaussians;
 use glam::{Mat4, Vec3};
 use vor::FrameStats;
@@ -19,207 +19,14 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-pub use crate::io_timings::IoTimings;
-
-#[cfg(not(target_arch = "wasm32"))]
-pub mod listen;
+use crate::io_timings::IoTimings;
+use crate::orbit::{AUTO_SPIN_RAD_PER_S, ControlFrame, Orbit, foveated_strength_for_zoom};
+use crate::scene_update::{SceneOp, SceneUpdate};
 
 mod adaptive_lod;
 mod axis_indicator;
-mod io_timings;
 
 use adaptive_lod::AdaptiveLod;
-
-/// A queued scene refinement applied by the viewer's redraw.
-pub enum SceneOp {
-    /// Replace the whole scene and frame the camera on it.
-    Open(Gaussians),
-    /// Replace the whole scene — full rebuild (or fast SH-rest-only swap
-    /// when only SH-rest changed). Used by the NGSP streaming swaps.
-    Replace(Gaussians),
-    /// Rebuild resources with the given capacity target, seeded with the
-    /// given gaussians. Used by the progressive path's first tier so the
-    /// viewer can be launched with a 1-splat placeholder up front (the
-    /// window, WebGPU device and egui / TAB profiler come up while the scene
-    /// is still being fetched) and then re-sized correctly when tier 0
-    /// arrives with the real `num_points`.
-    ReplaceWithCapacity {
-        gaussians: Gaussians,
-        capacity: usize,
-    },
-    /// Append a progressive tier's splats to the tail of capacity-built
-    /// resources — cheap incremental GPU upload, no rebuild.
-    AppendTier(Gaussians),
-}
-
-/// FIFO queue the launcher writes to and the viewer's per-frame redraw
-/// drains one [`SceneOp`] at a time, in push order — order matters since
-/// each op layers on the previous (rotation swap → SH-rest swap; tier →
-/// tier). `capacity` is `Some` for progressive loads, telling the viewer
-/// to pre-size GPU buffers for the full splat count so tiers append.
-///
-/// On wasm the producer and consumer share one thread (the
-/// `wasm_bindgen_futures::spawn_local` task and the `winit` event
-/// loop), but the type is still `Send` so the same shape works on
-/// native if a future caller decides to stream there too.
-#[derive(Clone, Default)]
-pub struct SceneUpdate {
-    inner: Arc<Mutex<VecDeque<SceneOp>>>,
-    /// Splat capacity to pre-size GPU buffers for, when the viewer should
-    /// build incrementally (progressive). `None` → build sized to the
-    /// initial scene (the eager / NGSP-swap path).
-    capacity: Option<usize>,
-}
-
-impl SceneUpdate {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Construct for incremental (progressive) loading: GPU buffers are
-    /// pre-sized for `capacity` splats and grown by [`SceneOp::AppendTier`].
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(VecDeque::new())),
-            capacity: Some(capacity),
-        }
-    }
-
-    pub const fn capacity(&self) -> Option<usize> {
-        self.capacity
-    }
-
-    /// Enqueue an op for the viewer to apply on a later frame, in push order.
-    pub fn push(&self, op: SceneOp) {
-        self.inner.lock().unwrap().push_back(op);
-    }
-
-    pub fn take(&self) -> Option<SceneOp> {
-        self.inner.lock().unwrap().pop_front()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ControlFrame {
-    Camera,
-    Standard,
-}
-
-impl ControlFrame {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Camera => "Camera",
-            Self::Standard => "Standard",
-        }
-    }
-
-    const fn toggle(self) -> Self {
-        match self {
-            Self::Camera => Self::Standard,
-            Self::Standard => Self::Camera,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Orbit {
-    far: f32,
-    fov_y: f32,
-    near: f32,
-    pitch: f32,
-    radius: f32,
-    /// Roll angle in radians, applied to the camera's up vector around the
-    /// view axis. 0 = up aligned with world-Z-derived up (standard orbit).
-    roll: f32,
-    target: Vec3,
-    yaw: f32,
-}
-
-impl Orbit {
-    /// Build the load-time orbit. `camera` is the optional sidecar
-    /// override: any of its `Option` fields supplied → that value
-    /// wins. Anything left as `None` → bbox-derived default (radius =
-    /// `diag · 1.5`, yaw/pitch/roll = 0, target = `bbox.center()`).
-    /// Authors typically only fill `radius` to tighten the framing
-    /// on scenes where `bbox_diag` is inflated by outlier splats.
-    fn from_bbox(bbox: &Bbox, camera: Option<gaussamer_io::CameraPose>) -> Self {
-        let diag = bbox.diag();
-        let cam = camera.unwrap_or_default();
-        let radius = cam.radius.unwrap_or(diag * 1.5);
-        let yaw = cam.yaw_deg.unwrap_or(0.0).to_radians();
-        let pitch = cam.pitch_deg.unwrap_or(0.0).to_radians();
-        let roll = cam.roll_deg.unwrap_or(0.0).to_radians();
-        let fov_y = cam.fov_y_deg.unwrap_or(60.0).to_radians();
-        let target = cam.target.unwrap_or_else(|| bbox.center());
-        Self {
-            far: diag * 100.0,
-            fov_y,
-            near: diag * 0.01,
-            pitch,
-            radius,
-            roll,
-            target,
-            yaw,
-        }
-    }
-
-    fn camera(&self, aspect: f32) -> Camera {
-        let (forward, _right, up) = self.local_basis();
-        let eye = self.target - forward * self.radius;
-        let fov_y = if aspect < 1.0 {
-            2.0 * ((self.fov_y * 0.5).tan() / aspect).atan()
-        } else {
-            self.fov_y
-        };
-        Camera::look_at(eye, self.target, up, fov_y, aspect, self.near, self.far)
-    }
-
-    /// Camera-local orthonormal basis (Z-up standard frame).
-    ///
-    /// Returns `(forward, right, up)` with roll applied. Yaw orbits in
-    /// XY, pitch tilts toward +Z. At yaw=0, pitch=0 the eye sits at +X
-    /// from target, looking along -X.
-    fn local_basis(&self) -> (Vec3, Vec3, Vec3) {
-        let dir_e_from_t = Vec3::new(
-            self.pitch.cos() * self.yaw.cos(),
-            self.pitch.cos() * self.yaw.sin(),
-            self.pitch.sin(),
-        );
-        let forward = -dir_e_from_t;
-        let side = Vec3::new(-self.yaw.sin(), self.yaw.cos(), 0.0);
-        let up_unrolled = dir_e_from_t.cross(side);
-        let (sr, cr) = self.roll.sin_cos();
-        let up = up_unrolled * cr - side * sr;
-        let right = side * cr + up_unrolled * sr;
-        (forward, right, up)
-    }
-
-    /// Translate the orbit rig along the camera-local basis (first-person fly
-    /// camera). All three axes follow pitch, yaw, *and roll*, so when the
-    /// camera is rolled, Q/E rises in the direction the camera reads as up.
-    /// Each unit = `5 % × radius` so the visual rate stays constant across
-    /// zoom levels.
-    fn fly(&mut self, forward: f32, right: f32, up: f32) {
-        let (f, r, u) = self.local_basis();
-        let step = self.radius * 0.05;
-        self.target += (f * forward + r * right + u * up) * step;
-    }
-
-    /// Translate the orbit rig along the standard (world) frame axes.
-    /// W/S = +/-Y, A/D = -/+X, Q/E = -/+Z. Step scales with radius.
-    fn fly_standard(&mut self, x: f32, y: f32, z: f32) {
-        let step = self.radius * 0.05;
-        self.target += Vec3::new(x, y, z) * step;
-    }
-
-    /// Pan the orbit target in the camera's screen plane (right/up), keeping
-    /// depth unchanged. Used by right-drag and shift+scroll.
-    fn pan(&mut self, right_px: f32, up_px: f32) {
-        let (_, r, u) = self.local_basis();
-        let scale = self.radius * 0.002;
-        self.target += (r * right_px + u * up_px) * scale;
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProfilerTab {
@@ -349,13 +156,6 @@ fn emit_bench_results(bench: &BenchState) {
     boot_log(&format!("bench: bench.visible_avg={visible_avg}"));
 }
 
-/// Per-keypress rotation step ≈ 3°. Key repeat rate makes holding feel smooth.
-const ROT_STEP_RAD: f32 = 0.05;
-
-/// Auto-orbit angular rate (`R` toggle): ~0.5 rad/s → a full revolution in
-/// ~12.6 s.
-const AUTO_SPIN_RAD_PER_S: f32 = 0.5;
-
 /// Minimum wall-clock gap between rendered frames during auto-spin, capping
 /// it to ~60 fps. On a 120 Hz (ProMotion) display, free-running the redraw
 /// loop at the native rAF rate presents on an uneven mix of vsync slots
@@ -366,27 +166,6 @@ const AUTO_SPIN_RAD_PER_S: f32 = 0.5;
 /// is dt-based, so the rotation speed is unchanged. 1/70 s (~14.3 ms) leaves
 /// tolerance so the eligible rAF is the ~16.7 ms one, not the 8.3 ms one.
 const AUTO_SPIN_MIN_FRAME_S: f32 = 1.0 / 70.0;
-
-/// Map "how zoomed in is the user" → foveated-cull strength.
-///
-/// `radius` is the orbit distance from the look-at target; `bbox_diag` is the
-/// scene's robust-bbox diagonal. At the default load-time orbit
-/// (radius = 1.5 · bbox_diag) the user can see the whole scene, so foveated
-/// rendering would just degrade visible content — return 0. As they zoom in
-/// (radius shrinks), most of the frame is one region of the scene and the
-/// periphery is wasted work — ramp the foveated strength up.
-///
-/// The ramp: 0 while `radius ≥ bbox_diag`, linear up to 1.0 by the time
-/// `radius ≤ 0.3 · bbox_diag`. The renderer's importance threshold scales as
-/// `1.85 · (1 + strength · ndc_r²)`, so at strength = 1.0 the periphery
-/// (ndc_r² ≈ 1) needs ~3.7 px·opacity to draw, vs 1.85 at center.
-fn foveated_strength_for_zoom(radius: f32, bbox_diag: f32) -> f32 {
-    if bbox_diag <= 0.0 {
-        return 0.0;
-    }
-    let zoom_in = (bbox_diag / radius - 1.0).max(0.0);
-    (zoom_in * 0.5).clamp(0.0, 1.0)
-}
 
 /// Per-frame workload signals — app-specific metrics that go
 /// alongside vor's automatic system row (frame_ms / memory_mb /
@@ -1185,52 +964,6 @@ impl ApplicationHandler for App {
                 {
                     state.control_frame = state.control_frame.toggle();
                 }
-                // Fly controls: in Camera mode axes follow the camera basis;
-                // in Standard mode axes follow the world frame (X/Y ground, Z up).
-                KeyCode::KeyW | KeyCode::ArrowUp if !state.expanded => match state.control_frame {
-                    ControlFrame::Camera => state.orbit.fly(1.0, 0.0, 0.0),
-                    ControlFrame::Standard => state.orbit.fly_standard(0.0, 1.0, 0.0),
-                },
-                KeyCode::KeyS | KeyCode::ArrowDown if !state.expanded => {
-                    match state.control_frame {
-                        ControlFrame::Camera => state.orbit.fly(-1.0, 0.0, 0.0),
-                        ControlFrame::Standard => state.orbit.fly_standard(0.0, -1.0, 0.0),
-                    }
-                }
-                KeyCode::KeyA | KeyCode::ArrowLeft if !state.expanded => {
-                    match state.control_frame {
-                        ControlFrame::Camera => state.orbit.fly(0.0, -1.0, 0.0),
-                        ControlFrame::Standard => state.orbit.fly_standard(-1.0, 0.0, 0.0),
-                    }
-                }
-                KeyCode::KeyD | KeyCode::ArrowRight if !state.expanded => {
-                    match state.control_frame {
-                        ControlFrame::Camera => state.orbit.fly(0.0, 1.0, 0.0),
-                        ControlFrame::Standard => state.orbit.fly_standard(1.0, 0.0, 0.0),
-                    }
-                }
-                KeyCode::KeyE if !state.expanded => match state.control_frame {
-                    ControlFrame::Camera => state.orbit.fly(0.0, 0.0, 1.0),
-                    ControlFrame::Standard => state.orbit.fly_standard(0.0, 0.0, 1.0),
-                },
-                KeyCode::KeyQ if !state.expanded => match state.control_frame {
-                    ControlFrame::Camera => state.orbit.fly(0.0, 0.0, -1.0),
-                    ControlFrame::Standard => state.orbit.fly_standard(0.0, 0.0, -1.0),
-                },
-                // Rotation cluster (right-hand keys, mirroring WASD/QE on the
-                // left). Each press is one `ROT_STEP_RAD` increment; key repeat
-                // gives continuous rotation. Signs are chosen so pressing in a
-                // direction makes the scene appear to move in that direction.
-                //
-                //   PITCH (look up / down):   I = up,    K = down
-                //   YAW   (look left / right):J = left,  L = right
-                //   ROLL  (bank L / R):       U = left,  O = right
-                KeyCode::KeyI if !state.expanded => state.orbit.pitch -= ROT_STEP_RAD,
-                KeyCode::KeyK if !state.expanded => state.orbit.pitch += ROT_STEP_RAD,
-                KeyCode::KeyJ if !state.expanded => state.orbit.yaw += ROT_STEP_RAD,
-                KeyCode::KeyL if !state.expanded => state.orbit.yaw -= ROT_STEP_RAD,
-                KeyCode::KeyU if !state.expanded => state.orbit.roll -= ROT_STEP_RAD,
-                KeyCode::KeyO if !state.expanded => state.orbit.roll += ROT_STEP_RAD,
                 // "C" (without Ctrl+Shift) — print orbit as a sidecar block.
                 KeyCode::KeyC
                     if !state.expanded && !is_repeat && !state.modifiers.control_key() =>
@@ -1243,7 +976,9 @@ impl ApplicationHandler for App {
                     state.auto_spin = !state.auto_spin;
                     state.last_anim_at = Instant::now();
                 }
-                _other => handled = false,
+                _other => {
+                    handled = !state.expanded && state.orbit.press_key(*code, state.control_frame);
+                }
             }
             if handled {
                 state.window.request_redraw();
@@ -1347,8 +1082,7 @@ impl ApplicationHandler for App {
                         state.orbit.pan(-dx, dy);
                         state.window.request_redraw();
                     } else if state.drag {
-                        state.orbit.yaw -= dx * 0.005;
-                        state.orbit.pitch += dy * 0.005;
+                        state.orbit.drag(dx, dy);
                         state.window.request_redraw();
                     }
                 }
@@ -1362,7 +1096,7 @@ impl ApplicationHandler for App {
                 if state.modifiers.shift_key() {
                     state.orbit.pan(-scroll_x * 3.0, scroll_y * 3.0);
                 } else {
-                    state.orbit.radius *= (-scroll_y * 0.1).exp();
+                    state.orbit.scroll(scroll_y);
                 }
                 state.window.request_redraw();
             }
@@ -1391,8 +1125,7 @@ impl ApplicationHandler for App {
                     if state.primary_touch == Some(id) {
                         let (x, y) = (location.x, location.y);
                         if let Some((px, py)) = state.last_mouse {
-                            state.orbit.yaw -= (x - px) as f32 * 0.005;
-                            state.orbit.pitch += (y - py) as f32 * 0.005;
+                            state.orbit.drag((x - px) as f32, (y - py) as f32);
                             state.window.request_redraw();
                         }
                         state.last_mouse = Some((x, y));

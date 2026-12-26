@@ -34,7 +34,7 @@ gaussamer-io.workspace = true
 # gaussamer-render listed as a direct dep (in addition to its transitive
 # pull-in via gaussamer) so that the `[features]` passthrough below
 # can target it — Cargo features can only forward to direct dependencies.
-gaussamer-render.workspace = true
+gaussamer-render = { workspace = true, features = ["gpu-cull"] }
 gaussamer-types.workspace = true
 gaussamer.workspace = true
 js-sys.workspace = true

@@ -53,7 +53,7 @@ glam = { version = "0.34", features = ["bytemuck"] }
 gaussamer = { path = "gaussamer-viewer", version = "0.3.0" }
 gaussamer-gpu-sort = { path = "gaussamer-gpu-sort", version = "0.3.0" }
 gaussamer-io = { path = "gaussamer-io", version = "0.3.0" }
-gaussamer-render = { path = "gaussamer-render", version = "0.3.0" }
+gaussamer-render = { path = "gaussamer-render", version = "0.3.0", default-features = false }
 gaussamer-types = { path = "gaussamer-types", version = "0.3.0" }
 half = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -67,6 +67,7 @@ pspz = "0.3.0"
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 rayon = "1.10"
 spz4 = "0.3.0"
+softbuffer = "0.4"
 strum = { version = "0.28", features = ["derive"] }
 tokio = { version = "1", default-features = false }
 tiny_http = "0.12"
