@@ -21,7 +21,7 @@ authors = ["Sarthak Consul <sarthakconsul@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SConsul/gaussamer"
-rust-version = "1.96"
+rust-version = "1.101"
 version = "0.3.0"
 
 [workspace.lints.clippy]
