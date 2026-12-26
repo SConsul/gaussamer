@@ -2462,8 +2462,8 @@ struct SplatsCameraUbo {
     screen_to_view: [f32; 2],
     sh_degree: u32,
     foveated_strength: f32,
-    /// Depth-key normalization: `depth16 = clamp((view_z - depth_key_min) *
-    /// depth_key_inv_range, 0, 1) * 65535`, packed as `(depth16 << 16) | idx16`.
+    /// Depth-key normalization over `(view_z - depth_key_min) *
+    /// depth_key_inv_range`, packed as `(depth16 << 16) | idx16`.
     /// Read by `gpu_cull.wgsl` / `gpu_cull_lod.wgsl`; matches
     /// [`normalized_depth_key`] on the CPU.
     depth_key_min: f32,
@@ -3887,6 +3887,11 @@ fn cull_proxy_row(gaussians: &Gaussians, i: usize) -> [f32; 2] {
 /// the GPU cull path's per-frame slot race and reintroduce the shimmer.
 const DEPTH_SORT_PASSES: u32 = 4;
 
+/// Share of the key space for splats beyond each end of the robust depth range.
+///
+/// Clamping them to the end keys instead would blend distant scenery in index order.
+const DEPTH_KEY_TAIL: f32 = 0.125;
+
 /// Quantize a view-space depth to a 16-bit back-to-front sort key over the
 /// per-frame scene depth range, packed into the high 16 bits with the splat
 /// index in the low 16 bits: `key = (depth16 << 16) | (idx & 0xFFFF)`.
@@ -3908,7 +3913,15 @@ const DEPTH_SORT_PASSES: u32 = 4;
 /// `gpu_cull_lod.wgsl`, which read `min_view_z` / `inv_range` from the camera
 /// uniform.
 fn normalized_depth_key(view_z: f32, min_view_z: f32, inv_range: f32, idx: u32) -> u32 {
-    let depth16 = (((view_z - min_view_z) * inv_range).clamp(0.0, 1.0) * 65535.0) as u32;
+    let t = (view_z - min_view_z) * inv_range;
+    let normalized = if t < 0.0 {
+        DEPTH_KEY_TAIL / (1.0 - t)
+    } else if t > 1.0 {
+        1.0 - DEPTH_KEY_TAIL / t
+    } else {
+        DEPTH_KEY_TAIL + t * (1.0 - 2.0 * DEPTH_KEY_TAIL)
+    };
+    let depth16 = (normalized * 65535.0) as u32;
     (depth16 << 16) | (idx & 0xFFFF)
 }
 
@@ -4429,5 +4442,19 @@ fn build_lod_stuff(
         cull_bind_group,
         splats_bind_group,
         num_clusters,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalized_depth_key;
+
+    #[test]
+    fn depth_keys_order_splats_outside_the_robust_range() {
+        let depths = [
+            -1000.0, -100.0, -30.0, -20.5, -20.0, -19.5, -15.0, -10.5, -10.0, -9.5, -5.0, -0.01,
+        ];
+        let keys = depths.map(|z| normalized_depth_key(z, -20.0, 0.1, 0));
+        assert!(keys.is_sorted_by(|a, b| a < b), "{keys:x?}");
     }
 }

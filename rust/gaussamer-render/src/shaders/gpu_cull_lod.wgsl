@@ -94,14 +94,20 @@ const OFF_AXIS_SAFETY: f32 = 1.75;
 const LOD_SUMMARY_BIT: u32 = 0x80000000u;
 const MAX_K: u32 = 256u;
 
+// Keep in sync with lib.rs.
+const DEPTH_KEY_TAIL: f32 = 0.125;
+
 // Matches `normalized_depth_key` in lib.rs (and gpu_cull.wgsl): quantizes
 // view-space z to a 16-bit back-to-front sort key over the robust depth range,
 // packed into the high 16 bits with an entry index in the low 16 bits (splat
 // index for members, cluster index for summaries). The index breaks
 // equal-depth ties deterministically across the per-frame slot-allocation race.
 fn normalized_depth_key(view_z: f32, idx: u32) -> u32 {
-    let t = clamp((view_z - camera.depth_key_min) * camera.depth_key_inv_range, 0.0, 1.0);
-    let depth16 = u32(t * 65535.0);
+    let t = (view_z - camera.depth_key_min) * camera.depth_key_inv_range;
+    let farther = DEPTH_KEY_TAIL / (1.0 - min(t, 0.0));
+    let nearer = 1.0 - DEPTH_KEY_TAIL / max(t, 1.0);
+    let within = mix(DEPTH_KEY_TAIL, 1.0 - DEPTH_KEY_TAIL, t);
+    let depth16 = u32(select(select(within, nearer, t > 1.0), farther, t < 0.0) * 65535.0);
     return (depth16 << 16u) | (idx & 0xFFFFu);
 }
 
