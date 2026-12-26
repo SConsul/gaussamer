@@ -32,10 +32,23 @@ let rgba: Vec<u8> = renderer.read_back_texture(width, height, &texture);
 
 To share a device with your own wgpu app, use `Renderer::from_device`.
 
+## CUDA
+
+With the `cuda` feature, `cuda::Renderer` renders on an NVIDIA GPU. Add `default-features = false` to leave out wgpu. It needs only the NVIDIA driver, because the compiled kernels are included. After changing a kernel, rebuild them with `src/cuda/kernels/build_ptx.py`.
+
+To compare speed and output with wgpu on your GPU, run this from the repository:
+
+```sh
+cargo run -r -p gaussamer-render --example compare_cuda --features cuda -- scene.ply output-folder
+```
+
 ## Cargo features
 
 | Feature | Default | Effect |
 |---------|---------|--------|
+| `wgpu` | yes | The wgpu renderer |
+| `cuda` | no | The CUDA renderer, in the `cuda` module |
+| `cuda-cpu` | no | Runs the CUDA kernels on the CPU, for tests |
 | `gpu-cull` | yes | Cull and sort on the GPU |
 | `gpu-sort` | yes | Sort on the GPU |
 | `lod` | no | Hierarchical level of detail |

@@ -44,4 +44,6 @@ cd rust/gaussamer-py
 maturin develop --release
 ```
 
+To render with CUDA instead of wgpu, use `maturin develop --release --no-default-features --features cuda,extension-module`.
+
 See [the examples](https://github.com/SConsul/gaussamer/tree/main/rust/gaussamer-py/python/examples).

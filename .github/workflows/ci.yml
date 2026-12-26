@@ -52,3 +52,10 @@ jobs:
         if: always()
         run: cargo test -r -p gaussamer-render --lib --no-default-features --features cuda-cpu
         working-directory: rust
+      - name: Build the viewer and Python module without wgpu
+        if: always()
+        run: |
+          cargo build -r -p gaussamer --no-default-features --features cuda
+          cargo build -r -p gaussamer-py --no-default-features --features cuda
+          ! cargo tree -p gaussamer -p gaussamer-py --no-default-features --features cuda | grep wgpu
+        working-directory: rust
