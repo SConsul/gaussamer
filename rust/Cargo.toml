@@ -31,7 +31,15 @@ new_without_default = "allow"
 [workspace.dependencies]
 bitflags = "2"
 bytemuck = { version = "1.18", features = ["derive"] }
+cc = "1"
 clap = { version = "4", features = ["derive"] }
+cudarc = { version = "0.19", default-features = false, features = [
+  "cuda-12000",
+  "driver",
+  "dynamic-loading",
+  "nvrtc",
+  "std",
+] }
 egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 egui-wgpu = "0.38"
 egui-winit = { version = "0.38", default-features = false, features = [
@@ -59,6 +67,7 @@ pspz = "0.3.0"
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 rayon = "1.10"
 spz4 = "0.3.0"
+strum = { version = "0.28", features = ["derive"] }
 tokio = { version = "1", default-features = false }
 tiny_http = "0.12"
 vor = "0.3.0"
