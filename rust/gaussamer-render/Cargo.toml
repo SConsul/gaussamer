@@ -19,13 +19,21 @@ workspace = true
 # drops back to the CPU path at compile time.
 [features]
 default = ["gpu-cull"]
+wgpu = [
+  "dep:gaussamer-gpu-sort",
+  "dep:log",
+  "dep:pollster",
+  "dep:vor",
+  "dep:web-time",
+  "dep:wgpu",
+]
 wgsl = []
 
 # Opt-in composed paths, each layered on top of gpu-cull:
 #   --features lod            : hierarchical LOD (only wins on sh3 scenes).
 #   --features tile-raster    : 3DGS-style tile compositor (regression on M3,
 #                                kept for future hardware / experimentation).
-gpu-sort = []
+gpu-sort = ["wgpu"]
 gpu-cull = ["gpu-sort"]
 tile-raster = ["gpu-cull"]
 lod = ["gpu-cull"]
@@ -33,23 +41,23 @@ lod = ["gpu-cull"]
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
-gaussamer-gpu-sort.workspace = true
+gaussamer-gpu-sort = { workspace = true, optional = true }
 gaussamer-types.workspace = true
 half.workspace = true
-log.workspace = true
-pollster.workspace = true
+log = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
 # rayon used both natively and on wasm (single-thread fallback unless
 # wasm-bindgen-rayon's pool is initialized — see gaussamer-web).
 rayon.workspace = true
-vor.workspace = true
-web-time.workspace = true
-wgpu.workspace = true
+vor = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-vor = { workspace = true, features = ["mac"] }
+vor = { workspace = true, features = ["mac"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-vor = { workspace = true, features = ["web"] }
+vor = { workspace = true, features = ["web"], optional = true }
 
 [dev-dependencies]
 gaussamer-io.workspace = true

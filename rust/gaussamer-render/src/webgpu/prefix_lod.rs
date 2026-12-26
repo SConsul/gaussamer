@@ -17,7 +17,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
-use crate::{Bbox, Camera};
+use crate::camera::{Bbox, Camera};
 
 /// Splats-per-pixel budget for the view-adaptive prefix. K targets roughly
 /// this many splats per covered screen pixel. Tuned on sutro_tower at full res
