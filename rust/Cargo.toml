@@ -51,12 +51,12 @@ half = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 memmap2 = "0.9"
-numpy = { version = "0.22", default-features = false }
+numpy = { version = "0.30", default-features = false }
 memory-stats = "1"
 ply-rs = "0.1"
 pollster = "0.4"
 pspz = "0.2.0"
-pyo3 = { version = "0.22", features = ["abi3-py39"] }
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
 rayon = "1.10"
 spz4 = "0.2.0"
 tokio = { version = "1", default-features = false }

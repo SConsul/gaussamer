@@ -1,9 +1,3 @@
-// pyo3 0.22's proc macros generate unsafe calls without explicit unsafe
-// blocks; that trips the 2024-edition `unsafe_op_in_unsafe_fn` lint inside
-// the expanded #[pymethods] code. Suppress crate-wide — upstream fix is in
-// newer pyo3 releases.
-#![allow(unsafe_op_in_unsafe_fn)]
-
 mod viewer;
 
 use std::sync::Mutex;
@@ -220,7 +214,7 @@ impl Scene {
             diag * 0.001,
             diag * 1000.0,
         );
-        let pixels = py.allow_threads(|| {
+        let pixels = py.detach(|| {
             let mut inner = self.inner.lock().unwrap();
             inner.resources.set_foveated_strength(foveated_strength);
             let need_new = match &inner.target {
@@ -249,7 +243,7 @@ impl Scene {
                 .read_back_texture(width, height, &target.texture)
         });
         let arr = Array3::from_shape_vec((height as usize, width as usize, 4), pixels).unwrap();
-        PyArray3::from_owned_array_bound(py, arr)
+        PyArray3::from_owned_array(py, arr)
     }
 }
 
