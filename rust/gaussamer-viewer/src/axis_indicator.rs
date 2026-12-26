@@ -34,7 +34,7 @@ pub fn draw(ui: &mut egui::Ui, view: Mat4, control_frame_label: &str) {
 
     for axis in &axes {
         let tip = center + Vec2::new(axis.screen_dx, axis.screen_dy) * AXIS_LEN;
-        painter.line_segment([center, tip], Stroke::new(2.5, axis.color));
+        painter.line_segment([center, tip], Stroke::new(2.5_f32, axis.color));
         painter.circle_filled(tip, 4.0, axis.color);
         let label_pos =
             center + Vec2::new(axis.screen_dx, axis.screen_dy) * (AXIS_LEN + LABEL_OFFSET);

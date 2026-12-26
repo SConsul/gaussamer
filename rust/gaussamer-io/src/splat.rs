@@ -91,7 +91,7 @@ fn decode_seq(bytes: &[u8]) -> SplatFields {
     let mut opacity = Vec::with_capacity(count);
     let mut scale = Vec::with_capacity(count);
     let mut rotation = Vec::with_capacity(count);
-    for c in bytes.chunks_exact(STRIDE) {
+    for c in bytes.as_chunks::<STRIDE>().0 {
         positions.push(Vec3::new(f32_at(c, 0), f32_at(c, 4), f32_at(c, 8)));
         scale.push(Vec3::new(
             f32_at(c, 12).ln(),
