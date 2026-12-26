@@ -54,7 +54,7 @@ memmap2 = "0.9"
 numpy = { version = "0.30", default-features = false }
 memory-stats = "1"
 ply-rs = "0.1"
-pollster = "0.4"
+pollster = "1"
 pspz = "0.2.0"
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 rayon = "1.10"
