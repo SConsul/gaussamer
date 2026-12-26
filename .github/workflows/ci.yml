@@ -43,7 +43,7 @@ jobs:
           ptxas=$(find "$(python -c 'import site; print(site.getsitepackages()[0])')" -name ptxas -type f)
           chmod +x "$ptxas"
           for arch in sm_60 sm_70 sm_75 sm_80 sm_86 sm_89 sm_120; do
-            "$ptxas" --arch=$arch -o /dev/null rust/gaussamer-render/src/cuda/kernels/kernels.ptx
+            "$ptxas" -arch=$arch -o /dev/null rust/gaussamer-render/src/cuda/kernels/kernels.ptx
             echo "$arch ok"
           done
       - name: Check that the committed PTX is current
