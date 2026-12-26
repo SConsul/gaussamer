@@ -1841,7 +1841,7 @@ fn redraw(state: &mut State) {
     }
 
     let raw_input = state.egui_state.take_egui_input(state.window.as_ref());
-    let full_output = state.egui_ctx.clone().run_ui(raw_input, |ui| {
+    let mut full_output = state.egui_ctx.clone().run_ui(raw_input, |ui| {
         build_ui(ui, state);
     });
     state
@@ -1859,13 +1859,13 @@ fn redraw(state: &mut State) {
         size_in_pixels: [w, h],
         pixels_per_point: state.window.scale_factor() as f32 * state.render_scale,
     };
-    for (id, image_deltas) in &full_output.textures_delta.set {
+    for (id, image_deltas) in full_output.textures_delta.set.drain() {
         for image_delta in image_deltas {
             state.egui_renderer.update_texture(
                 state.renderer.device(),
                 state.renderer.queue(),
-                *id,
-                image_delta,
+                id,
+                &image_delta,
             );
         }
     }
@@ -1928,8 +1928,8 @@ fn redraw(state: &mut State) {
             .egui_renderer
             .render(&mut pass.forget_lifetime(), &primitives, &screen_descriptor);
     }
-    for id in &full_output.textures_delta.free {
-        state.egui_renderer.free_texture(id);
+    for id in full_output.textures_delta.free.drain() {
+        state.egui_renderer.free_texture(&id);
     }
     let submit_start = Instant::now();
     state.renderer.queue().submit([splat_cb, encoder.finish()]);

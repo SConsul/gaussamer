@@ -32,7 +32,7 @@ new_without_default = "allow"
 bitflags = "2"
 bytemuck = { version = "1.18", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
-egui = "0.38"
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 egui-wgpu = "0.38"
 egui-winit = { version = "0.38", default-features = false, features = [
   "links",
