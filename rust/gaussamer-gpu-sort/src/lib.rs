@@ -1,3 +1,7 @@
+#![doc = include_str!("../README.md")]
+//!
+//! # Algorithm
+//!
 //! Up-to-4-pass 8-bit LSD radix sort for `(u32 key, u32 value)` pairs, designed
 //! for gaussian-splat depth sort. The pass count (chosen per `SortBuffers` via
 //! [`GpuRadixSort::create_buffers`]) sets how many low key bytes are ordered: 4
