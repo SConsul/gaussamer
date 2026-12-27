@@ -36,7 +36,7 @@ viewer.close()
 
 ## From source
 
-With Rust 1.101+, from a [source checkout](https://github.com/SConsul/gaussamer#from-source):
+With Rust 1.101+, from a [source checkout](https://github.com/SConsul/gaussamer#building-from-source):
 
 ```sh
 pip install maturin
@@ -44,6 +44,12 @@ cd rust/gaussamer-py
 maturin develop --release
 ```
 
-To render with CUDA instead of wgpu, use `maturin develop --release --no-default-features --features cuda,extension-module`.
+The PyPI package uses wgpu. To render with CUDA instead, on Linux or Windows with an NVIDIA GPU:
+
+```sh
+maturin develop --release --no-default-features --features cuda,extension-module
+```
+
+The Python API is the same.
 
 See [the examples](https://github.com/SConsul/gaussamer/tree/main/rust/gaussamer-py/python/examples).

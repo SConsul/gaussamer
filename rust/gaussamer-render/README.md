@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/gaussamer-render.svg)](https://crates.io/crates/gaussamer-render)
 [![docs.rs](https://img.shields.io/docsrs/gaussamer-render)](https://docs.rs/gaussamer-render)
 
-A gaussian splat renderer built on [wgpu](https://wgpu.rs), for Metal, Vulkan, DX12 and WebGPU.
+A gaussian splat renderer built on [wgpu](https://wgpu.rs), for Metal, Vulkan, DX12 and WebGPU, with an optional [CUDA](#cuda) backend.
 
 - Culls and depth-sorts splats in compute shaders
 - Shades view-dependent colour up to SH degree 3
@@ -34,7 +34,21 @@ To share a device with your own wgpu app, use `Renderer::from_device`.
 
 ## CUDA
 
-With the `cuda` feature, `cuda::Renderer` renders on an NVIDIA GPU. Add `default-features = false` to leave out wgpu. It needs only the NVIDIA driver, because the compiled kernels are included. After changing a kernel, rebuild them with `src/cuda/kernels/build_ptx.py`.
+With the `cuda` feature, `cuda::Renderer` renders on an NVIDIA GPU. To leave out wgpu:
+
+```toml
+gaussamer-render = { version = "0.4", default-features = false, features = ["cuda"] }
+```
+
+```rust,ignore
+use gaussamer_render::cuda::Renderer;
+
+let mut renderer = Renderer::new();
+let splats = renderer.build_splats_resources(&scene);
+let rgba: &[u8] = renderer.render(&splats, &camera, (width, height));
+```
+
+It needs only the NVIDIA driver (525 or newer), because the compiled kernels are included. After changing a kernel, rebuild them with `src/cuda/kernels/build_ptx.py`.
 
 To compare speed and output with wgpu on your GPU, run this from the repository:
 
@@ -43,6 +57,8 @@ cargo run -r -p gaussamer-render --example compare_cuda --features cuda -- scene
 ```
 
 ## Cargo features
+
+At least one of `wgpu` and `cuda` must be enabled.
 
 | Feature | Default | Effect |
 |---------|---------|--------|
