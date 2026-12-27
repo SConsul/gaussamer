@@ -8,12 +8,12 @@ use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
 use gaussamer_render::{Bbox, CullResult, Renderer, SplatsResources};
 use gaussamer_types::Gaussians;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use vor::FrameStats;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{
-    ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -25,8 +25,10 @@ use crate::scene_update::{SceneOp, SceneUpdate};
 
 mod adaptive_lod;
 mod axis_indicator;
+mod touch;
 
 use adaptive_lod::AdaptiveLod;
+use touch::{TouchAction, TouchGesture};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProfilerTab {
@@ -258,9 +260,7 @@ struct State {
     /// the double-click window reset the orbit to `initial_orbit`.
     last_left_press: Option<Instant>,
     last_mouse: Option<(f64, f64)>,
-    /// ID of the first active touch contact used for orbit drag. Cleared on
-    /// lift; subsequent fingers are ignored so two-finger gestures don't jerk.
-    primary_touch: Option<u64>,
+    touch_gesture: TouchGesture,
     /// Live keyboard modifier state (for Ctrl+click to set the orbit pivot).
     modifiers: ModifiersState,
     /// Window fully hidden (minimized / other space / covered). While
@@ -837,7 +837,7 @@ async fn build_state(
         last_motion_at: None,
         last_left_press: None,
         last_mouse: None,
-        primary_touch: None,
+        touch_gesture: TouchGesture::new(),
         modifiers: ModifiersState::empty(),
         occluded: false,
         orbit,
@@ -976,6 +976,9 @@ impl ApplicationHandler for App {
                     state.auto_spin = !state.auto_spin;
                     state.last_anim_at = Instant::now();
                 }
+                KeyCode::Home if !state.expanded && !is_repeat => {
+                    state.orbit = state.initial_orbit;
+                }
                 _other => {
                     handled = !state.expanded && state.orbit.press_key(*code, state.control_frame);
                 }
@@ -992,7 +995,14 @@ impl ApplicationHandler for App {
         if egui_response.repaint {
             state.window.request_redraw();
         }
-        if egui_response.consumed {
+        // A lifted finger must always reach `touch_gesture`: egui consumes the
+        // lift when it lands on a panel, which would leave the contact down.
+        let touch_lifted = matches!(
+            &event,
+            WindowEvent::Touch(touch)
+                if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled)
+        );
+        if egui_response.consumed && !touch_lifted {
             return;
         }
 
@@ -1105,39 +1115,27 @@ impl ApplicationHandler for App {
                 state.orbit.radius *= (-(delta as f32)).exp();
                 state.window.request_redraw();
             }
-            // Single-finger touch: orbit (same sensitivity as mouse drag).
-            // Multi-finger contacts are ignored so a second finger starting
-            // doesn't jerk the camera; the primary finger keeps control until
-            // it lifts. Pinch-to-zoom on mobile is not yet handled.
-            WindowEvent::Touch(Touch {
-                id,
-                phase,
-                location,
-                ..
-            }) => match phase {
-                TouchPhase::Started => {
-                    if state.primary_touch.is_none() {
-                        state.primary_touch = Some(id);
-                        state.last_mouse = Some((location.x, location.y));
+            WindowEvent::Touch(touch) => {
+                let scale_factor = state.window.scale_factor() as f32;
+                let Some(action) =
+                    state
+                        .touch_gesture
+                        .on_touch(&touch, Instant::now(), scale_factor)
+                else {
+                    return;
+                };
+                match action {
+                    TouchAction::DoubleTap => state.orbit = state.initial_orbit,
+                    TouchAction::Orbit { delta } => state.orbit.drag(delta.x, delta.y),
+                    TouchAction::PinchPan { pan, zoom } => {
+                        let size = state.window.inner_size();
+                        let viewport = Vec2::new(size.width as f32, size.height as f32);
+                        state.orbit.radius /= zoom;
+                        state.orbit.pan_with_finger(pan, viewport);
                     }
                 }
-                TouchPhase::Moved => {
-                    if state.primary_touch == Some(id) {
-                        let (x, y) = (location.x, location.y);
-                        if let Some((px, py)) = state.last_mouse {
-                            state.orbit.drag((x - px) as f32, (y - py) as f32);
-                            state.window.request_redraw();
-                        }
-                        state.last_mouse = Some((x, y));
-                    }
-                }
-                TouchPhase::Ended | TouchPhase::Cancelled => {
-                    if state.primary_touch == Some(id) {
-                        state.primary_touch = None;
-                        state.last_mouse = None;
-                    }
-                }
-            },
+                state.window.request_redraw();
+            }
             // Park the continuous redraw loop while the window is fully
             // hidden; resume it the moment it's shown again. Under the
             // default `ControlFlow::Wait` not re-arming a redraw lets the
@@ -1780,6 +1778,53 @@ fn log_on_glass(state: &mut State) {
 #[cfg(not(target_arch = "wasm32"))]
 const fn log_on_glass(_state: &mut State) {}
 
+/// Narrowest window, in points, that fits the whole stats row.
+const HUD_STATS_MIN_WIDTH: f32 = 560.0;
+
+fn hud_stats(ui: &mut egui::Ui, state: &State, frame_ms: f64) {
+    ui.label(format!("frame {frame_ms:5.2} ms"));
+    ui.label(format!(
+        "splats ({:.2}M/{:.2}M)",
+        state.last_visible as f64 / 1e6,
+        state.resources.count() as f64 / 1e6,
+    ));
+    ui.label(format!("sh{}", state.gaussians.sh_degree.get()));
+    // Adaptive-LOD readout: shown only once the controller has stepped
+    // below full quality, so a strong device's HUD is unchanged.
+    if let Some(frac) = state
+        .adaptive_lod
+        .as_ref()
+        .map(AdaptiveLod::quality_frac)
+        .filter(|f| *f < 1.0)
+    {
+        ui.label(format!("lod {:.0}%", frac * 100.0));
+    }
+    ui.label(format!(
+        "yaw {:+.1}° pitch {:+.1}° r {:.2}",
+        state.orbit.yaw.to_degrees(),
+        state.orbit.pitch.to_degrees(),
+        state.orbit.radius,
+    ));
+}
+
+/// Keyboard and mouse help, left out when it would overlap the stats.
+fn hud_key_hints(ui: &mut egui::Ui) {
+    let hints = egui::WidgetText::from(
+        "TAB · WASD/QE move · IJKLUO rotate · R spin · ⌃⇧C frame · right-drag pan · 2×click reset",
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    if hints.size().x <= ui.available_width() {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(hints);
+        });
+    }
+}
+
 fn build_ui(ui: &mut egui::Ui, state: &mut State) {
     let fps = if state.frame_stats.count() > 0 {
         1e9 / state.frame_stats.mean_ns().max(1.0)
@@ -1791,34 +1836,12 @@ fn build_ui(ui: &mut egui::Ui, state: &mut State) {
     egui::Panel::bottom("hud").show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("{fps:5.1} FPS")).strong());
-            ui.label(format!("frame {frame_ms:5.2} ms"));
-            ui.label(format!(
-                "splats ({:.2}M/{:.2}M)",
-                state.last_visible as f64 / 1e6,
-                state.resources.count() as f64 / 1e6,
-            ));
-            ui.label(format!("sh{}", state.gaussians.sh_degree.get()));
-            // Adaptive-LOD readout: shown only once the controller has stepped
-            // below full quality, so a strong device's HUD is unchanged.
-            if let Some(frac) = state
-                .adaptive_lod
-                .as_ref()
-                .map(AdaptiveLod::quality_frac)
-                .filter(|f| *f < 1.0)
-            {
-                ui.label(format!("lod {:.0}%", frac * 100.0));
+            if ui.ctx().content_rect().width() >= HUD_STATS_MIN_WIDTH {
+                hud_stats(ui, state, frame_ms);
             }
-            ui.label(format!(
-                "yaw {:+.1}° pitch {:+.1}° r {:.2}",
-                state.orbit.yaw.to_degrees(),
-                state.orbit.pitch.to_degrees(),
-                state.orbit.radius,
-            ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    "TAB · WASD/QE move · IJKLUO rotate · R spin · ⌃⇧C frame · right-drag pan · 2×click reset",
-                );
-            });
+            if !ui.input(egui::InputState::has_touch_screen) {
+                hud_key_hints(ui);
+            }
         });
     });
 
