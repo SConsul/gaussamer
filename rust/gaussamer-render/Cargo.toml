@@ -1,6 +1,6 @@
 [package]
 authors.workspace = true
-description = "Gaussian splat renderer built on wgpu, with GPU culling and sorting"
+description = "Gaussian splat renderer built on wgpu, with GPU culling and sorting and an optional CUDA backend"
 edition.workspace = true
 license.workspace = true
 name = "gaussamer-render"
