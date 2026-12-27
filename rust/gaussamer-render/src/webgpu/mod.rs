@@ -11,7 +11,7 @@ pub use self::prefix_lod::PrefixLodParams;
 use crate::camera::{Bbox, Camera};
 use crate::packing::{
     GaussianGpu, SH_REST_PAIRS_PER_SPLAT, SplatsCameraUbo, build_per_splat_arrays, depth_key_range,
-    flatten_positions, pack_sh_rest_f16,
+    pack_sh_rest_f16,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4267,4 +4267,10 @@ mod tests {
         let keys = depths.map(|z| normalized_depth_key(z, -20.0, 0.1, 0));
         assert!(keys.is_sorted_by(|a, b| a < b), "{keys:x?}");
     }
+}
+
+/// Flatten world positions to the split positions buffer layout: 3 contiguous
+/// f32 per splat (12 B/splat), read in WGSL as `array<f32>` via `pos_at`.
+fn flatten_positions(positions: &[Vec3]) -> Vec<[f32; 3]> {
+    positions.iter().map(|p| p.to_array()).collect()
 }
