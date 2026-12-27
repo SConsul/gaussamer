@@ -21,6 +21,7 @@ pub(super) struct Params {
     pub(super) histogram: u64,
     pub(super) scan: u64,
     pub(super) scan_sums: u64,
+    pub(super) visible_sums: u64,
     pub(super) pair_offsets: u64,
     pub(super) tile_ranges: u64,
     pub(super) pixels: u64,
@@ -43,6 +44,6 @@ pub(super) struct Counters {
 }
 
 /// A projected splat, written and read only by the kernels.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct Splat([u32; 13]);
+pub(super) struct Splat([u32; 12]);

@@ -4,7 +4,7 @@ use bytemuck::Pod;
 use cudarc::driver::result::memset_d8_async;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr,
-    LaunchConfig, PushKernelArg,
+    LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use cudarc::nvrtc::Ptx;
 use strum::IntoEnumIterator;
@@ -47,6 +47,13 @@ pub(super) enum Buffer<T> {
     #[cfg(feature = "cuda-cpu")]
     Cpu(cpu::Memory<T>),
     Cuda(CudaSlice<T>),
+}
+
+/// CPU memory that the GPU can copy to directly.
+pub(super) enum HostBuffer {
+    #[cfg(feature = "cuda-cpu")]
+    Cpu(Vec<u32>),
+    Cuda(PinnedHostSlice<u32>),
 }
 
 // SAFETY: plain `repr(C)` data.
@@ -128,6 +135,52 @@ impl Device {
             }
             #[cfg(feature = "cuda-cpu")]
             (Self::Cpu, Buffer::Cuda(_)) | (Self::Cuda(_), Buffer::Cpu(_)) => {
+                unreachable!()
+            }
+        }
+    }
+
+    pub(super) fn alloc_host(&self, len: usize) -> HostBuffer {
+        match self {
+            #[cfg(feature = "cuda-cpu")]
+            Self::Cpu => HostBuffer::Cpu(vec![0; len]),
+            Self::Cuda(CudaDevice { kernels: _, stream }) => {
+                // No flags, because the CPU reads write-combined memory very slowly.
+                // SAFETY: any bits are a valid `u32`, and `read_to_host` fills it first.
+                HostBuffer::Cuda(
+                    unsafe { stream.context().alloc_pinned_with_flags(len, 0) }.unwrap(),
+                )
+            }
+        }
+    }
+
+    /// Waits for the kernels launched so far and copies out the whole buffer.
+    pub(super) fn read_to_host<'a>(
+        &self,
+        buffer: &Buffer<u32>,
+        host: &'a mut HostBuffer,
+    ) -> &'a [u32] {
+        match (self, buffer, host) {
+            #[cfg(feature = "cuda-cpu")]
+            (Self::Cpu, Buffer::Cpu(memory), HostBuffer::Cpu(host)) => {
+                *host = memory.read(host.len());
+                host
+            }
+            (
+                Self::Cuda(CudaDevice { kernels: _, stream }),
+                Buffer::Cuda(slice),
+                HostBuffer::Cuda(host),
+            ) => {
+                stream.memcpy_dtoh(slice, host).unwrap();
+                stream.synchronize().unwrap();
+                host.as_slice().unwrap()
+            }
+            #[cfg(feature = "cuda-cpu")]
+            (
+                Self::Cpu | Self::Cuda(_),
+                Buffer::Cpu(_) | Buffer::Cuda(_),
+                HostBuffer::Cpu(_) | HostBuffer::Cuda(_),
+            ) => {
                 unreachable!()
             }
         }

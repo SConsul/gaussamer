@@ -29,14 +29,14 @@ struct Gaussian {
     u32 sh_dc_b;
 };
 
-// A visible splat, projected to the screen.
-struct Splat {
+// A visible splat, projected to the screen. Aligned so that it loads four words at a time.
+struct alignas(16) Splat {
     float center[2];
     float conic[3];
-    float color[3];
-    float opacity;
     float alpha_floor;
+    // Opacity over `1 - alpha_floor`.
     float alpha_scale;
+    float color[3];
     // Inclusive range of tiles the splat touches, x in the low half and y in the high.
     u32 tile_min;
     u32 tile_max;
@@ -66,6 +66,8 @@ struct Params {
     u32* scan;
     u32* scan_sums;
 
+    // Running totals of visible splats, one per `project` block.
+    u32* visible_sums;
     u32* pair_offsets;
     u32* tile_ranges;
     u32* pixels;

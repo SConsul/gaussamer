@@ -10,7 +10,8 @@ use gaussamer_render::{Bbox, Camera, HEADLESS_FORMAT, Renderer, cuda};
 use glam::Vec3;
 use image::RgbaImage;
 
-const SIZE: (u32, u32) = (1280, 720);
+const FRAMES: usize = 60;
+const SIZE: (u32, u32) = (1920, 1080);
 const VIEWS: u32 = 6;
 
 fn psnr(a: &[u8], b: &[u8]) -> f64 {
@@ -25,12 +26,27 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
     20.0 * 255_f64.log10() - 10.0 * mean.log10()
 }
 
+/// Renders with `frame` until warm, then returns its median time in milliseconds.
+fn median_ms(frames: usize, mut frame: impl FnMut()) -> f64 {
+    let mut times: Vec<f64> = (0..2 * frames)
+        .map(|_| {
+            let start = Instant::now();
+            frame();
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .skip(frames)
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times[times.len() / 2]
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (scene, transform) = read_scene_with_transform(Path::new(&args[0]));
     let output = Path::new(&args[1]);
     let bbox = Bbox::from_positions_robust(&scene.positions);
 
+    let frames = if args.len() > 2 { 1 } else { FRAMES };
     let mut cuda = match args.get(2).map(String::as_str) {
         #[cfg(feature = "cuda-cpu")]
         Some("--cpu") => cuda::Renderer::on_cpu(),
@@ -61,18 +77,15 @@ fn main() {
             bbox.diag() * 0.01,
             bbox.diag() * 100.0,
         );
-        // The first frame of a view may grow buffers.
-        cuda.render(&cuda_scene, &camera, SIZE);
-        let start = Instant::now();
-        let cuda_pixels = cuda.render(&cuda_scene, &camera, SIZE);
-        let cuda_ms = start.elapsed().as_secs_f64() * 1e3;
-
-        wgpu.render_splats_to_view(&view, &wgpu_scene, &camera, SIZE);
-        wgpu.read_back_texture(SIZE.0, SIZE.1, &texture);
-        let start = Instant::now();
-        wgpu.render_splats_to_view(&view, &wgpu_scene, &camera, SIZE);
-        let wgpu_pixels = wgpu.read_back_texture(SIZE.0, SIZE.1, &texture);
-        let wgpu_ms = start.elapsed().as_secs_f64() * 1e3;
+        let mut cuda_pixels = vec![];
+        let cuda_ms = median_ms(frames, || {
+            cuda_pixels = cuda.render(&cuda_scene, &camera, SIZE).to_vec();
+        });
+        let mut wgpu_pixels = vec![];
+        let wgpu_ms = median_ms(frames, || {
+            wgpu.render_splats_to_view(&view, &wgpu_scene, &camera, SIZE);
+            wgpu_pixels = wgpu.read_back_texture(SIZE.0, SIZE.1, &texture);
+        });
 
         println!(
             "view {index}: cuda {cuda_ms:.2} ms, wgpu {wgpu_ms:.2} ms, PSNR {:.1} dB",

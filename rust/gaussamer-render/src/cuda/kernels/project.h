@@ -23,7 +23,8 @@ FN float high(u32 pair) { return half_to_float(pair >> 16); }
 
 FN float sh(const u32* rest, u32 k) { return (k & 1u) ? high(rest[k >> 1]) : low(rest[k >> 1]); }
 
-FN u32 depth_key(const CameraParams& camera, float view_z, u32 index) {
+// Larger is nearer.
+FN u32 depth_key(const CameraParams& camera, float view_z) {
     float t = (view_z - camera.depth_key_min) * camera.depth_key_inv_range;
     float depth;
     if (t < 0.0f) {
@@ -33,7 +34,7 @@ FN u32 depth_key(const CameraParams& camera, float view_z, u32 index) {
     } else {
         depth = DEPTH_KEY_TAIL + t * (1.0f - 2.0f * DEPTH_KEY_TAIL);
     }
-    return ((u32)(depth * 65535.0f) << 16) | (index & 0xffffu);
+    return (u32)(depth * 65535.0f);
 }
 
 FN u32 lod_sh_degree(u32 degree, float radius, float distance) {
@@ -160,13 +161,12 @@ FN bool project_splat(const Params& p, u32 index, Splat* out, u32* key) {
     // Pixel y points down, view y up.
     out->conic[1] = b / det;
     out->conic[2] = a / det;
-    out->opacity = opacity;
     out->alpha_floor = expf(-0.5f * sigmas * sigmas);
-    out->alpha_scale = 1.0f / fmaxf(1.0f - out->alpha_floor, 1e-6f);
+    out->alpha_scale = opacity / fmaxf(1.0f - out->alpha_floor, 1e-6f);
     out->tile_min = tile_of(center_x - ext_x, p.tiles_x) | (tile_of(center_y - ext_y, p.tiles_y) << 16);
     out->tile_max = tile_of(center_x + ext_x, p.tiles_x) | (tile_of(center_y + ext_y, p.tiles_y) << 16);
     // Inverted, so that ascending order is front to back.
-    *key = ~depth_key(camera, -clip_w, index);
+    *key = 0xffffu - depth_key(camera, -clip_w);
     return true;
 }
 
