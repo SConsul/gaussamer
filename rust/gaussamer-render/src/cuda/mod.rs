@@ -6,7 +6,7 @@
 use gaussamer_types::Gaussians;
 use glam::Mat4;
 
-use self::device::{BLOCK_THREADS, Buffer, Device, Kernel};
+use self::device::{BLOCK_THREADS, Buffer, Device, HostBuffer, Kernel};
 use self::params::{Counters, Params, Splat};
 use self::sort::{ScanSums, SortBuffers, Sorted};
 use crate::camera::{Bbox, Camera};
@@ -24,7 +24,7 @@ mod sort;
 mod tests;
 
 const TILE_SIZE: u32 = 16;
-const DEPTH_KEY_BITS: u32 = 32;
+const DEPTH_KEY_BITS: u32 = 16;
 
 pub struct Renderer {
     device: Device,
@@ -52,10 +52,12 @@ struct Visible {
     pair_offsets: Buffer<u32>,
     pair_sums: ScanSums,
     splats: Buffer<Splat>,
+    visible_sums: Buffer<u32>,
 }
 
 struct Image {
     height: u32,
+    host_pixels: HostBuffer,
     pixels: Buffer<u32>,
     tile_ranges: Buffer<[u32; 2]>,
     width: u32,
@@ -118,13 +120,13 @@ impl Renderer {
         }
     }
 
-    /// Renders to row-major RGBA8 pixels.
+    /// Renders to row-major RGBA8 pixels, which the next frame overwrites.
     pub fn render(
         &mut self,
         resources: &SplatsResources,
         camera: &Camera,
         (width, height): (u32, u32),
-    ) -> Vec<u8> {
+    ) -> &[u8] {
         self.reserve(resources.count, width, height);
         let Self {
             device,
@@ -138,9 +140,11 @@ impl Renderer {
             pair_offsets,
             pair_sums,
             splats,
+            visible_sums,
         } = visible.as_mut().unwrap();
         let Image {
             height: _,
+            host_pixels,
             pixels,
             tile_ranges,
             width: _,
@@ -149,6 +153,7 @@ impl Renderer {
 
         device.zero(counters);
         device.zero(tile_ranges);
+        device.zero(visible_sums);
         let depth_input = order.input(device);
         let frame = Params {
             count: resources.count,
@@ -161,6 +166,7 @@ impl Renderer {
             tile_ranges: device.address(tile_ranges),
             tiles_x: tiles[0],
             tiles_y: tiles[1],
+            visible_sums: device.address(visible_sums),
             width,
             height,
             ..resources.params(device, camera, [width as f32, height as f32])
@@ -225,7 +231,7 @@ impl Renderer {
                 ..frame
             },
         );
-        bytemuck::cast_slice(&device.read(pixels, (width * height) as usize)).to_vec()
+        bytemuck::cast_slice(device.read_to_host(pixels, host_pixels))
     }
 
     fn reserve(&mut self, count: u32, width: u32, height: u32) {
@@ -243,6 +249,7 @@ impl Renderer {
                 pair_offsets: device.alloc(count as usize),
                 pair_sums: ScanSums::new(device, count),
                 splats: device.alloc(count as usize),
+                visible_sums: device.alloc(count.div_ceil(BLOCK_THREADS) as usize),
             });
         }
         if image
@@ -252,6 +259,7 @@ impl Renderer {
             let tiles = width.div_ceil(TILE_SIZE) * height.div_ceil(TILE_SIZE);
             *image = Some(Image {
                 height,
+                host_pixels: device.alloc_host((width * height) as usize),
                 pixels: device.alloc((width * height) as usize),
                 tile_ranges: device.alloc(tiles as usize),
                 width,

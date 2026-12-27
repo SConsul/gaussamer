@@ -111,18 +111,18 @@ impl App {
                 self.bbox_diag,
             ));
         let camera = self.orbit.camera(size.width as f32 / size.height as f32);
+        let device = self.renderer.device_name();
         let start = Instant::now();
         let pixels = self
             .renderer
             .render(&self.resources, &camera, (size.width, size.height));
-        self.window().set_title(&format!(
-            "gaussamer - {} - {:.1} ms - {} controls",
-            self.renderer.device_name(),
-            start.elapsed().as_secs_f64() * 1e3,
-            self.control_frame.label()
-        ));
+        let render_ms = start.elapsed().as_secs_f64() * 1e3;
 
         let surface = self.surface.as_mut().unwrap();
+        surface.window().set_title(&format!(
+            "gaussamer - {device} - {render_ms:.1} ms - {} controls",
+            self.control_frame.label()
+        ));
         surface.resize(width, height).unwrap();
         let mut frame = surface.buffer_mut().unwrap();
         for (out, rgba) in frame.iter_mut().zip(pixels.as_chunks::<4>().0) {

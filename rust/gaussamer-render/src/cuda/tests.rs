@@ -35,7 +35,7 @@ const fn write_cpu(address: u64, data: &[u32]) {
 
 #[test]
 fn params_match_the_kernel_layout() {
-    assert_eq!(size_of::<Params>(), 256 + 15 * 8 + 8 * 4);
+    assert_eq!(size_of::<Params>(), 256 + 16 * 8 + 8 * 4);
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn nearer_splats_cover_farther_ones() {
         let scene = balls(&[(Vec3::new(0.0, 0.0, -1.0), far), (Vec3::Z, near)]);
         let resources = renderer.build_splats_resources(&scene);
         let center = pixel(
-            &renderer.render(&resources, &camera(), (101, 101)),
+            renderer.render(&resources, &camera(), (101, 101)),
             101,
             50,
             50,
@@ -146,7 +146,7 @@ fn up_is_up() {
     let resources = renderer.build_splats_resources(&balls(&[(Vec3::Y, Vec3::ONE)]));
     let pixels = renderer.render(&resources, &camera(), (100, 100));
     let row = (0..100)
-        .max_by_key(|&y| pixel(&pixels, 100, 50, y)[0])
+        .max_by_key(|&y| pixel(pixels, 100, 50, y)[0])
         .unwrap();
     assert!((20..35).contains(&row), "{row}");
 }

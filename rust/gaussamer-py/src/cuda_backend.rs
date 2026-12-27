@@ -31,6 +31,6 @@ impl Backend {
         foveated_strength: f32,
     ) -> Vec<u8> {
         self.resources.set_foveated_strength(foveated_strength);
-        self.renderer.render(&self.resources, camera, size)
+        self.renderer.render(&self.resources, camera, size).to_vec()
     }
 }
