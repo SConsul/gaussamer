@@ -45,6 +45,7 @@ type Block = unsafe extern "C" fn(&Params, u32);
 
 unsafe extern "C" {
     fn count_pairs(params: &Params, block: u32);
+    fn cull(params: &Params, block: u32);
     fn emit_pairs(params: &Params, block: u32);
     fn find_tile_ranges(params: &Params, block: u32);
     fn project(params: &Params, block: u32);
@@ -58,6 +59,7 @@ unsafe extern "C" {
 pub(super) fn launch(kernel: Kernel, blocks: u32, params: &Params) {
     let run: Block = match kernel {
         Kernel::CountPairs => count_pairs,
+        Kernel::Cull => cull,
         Kernel::EmitPairs => emit_pairs,
         Kernel::FindTileRanges => find_tile_ranges,
         Kernel::Project => project,

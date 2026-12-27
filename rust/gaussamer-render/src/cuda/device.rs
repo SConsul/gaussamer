@@ -22,6 +22,7 @@ const PTX: &str = include_str!("kernels/kernels.ptx");
 #[strum(serialize_all = "snake_case")]
 pub(super) enum Kernel {
     CountPairs,
+    Cull,
     EmitPairs,
     FindTileRanges,
     Project,

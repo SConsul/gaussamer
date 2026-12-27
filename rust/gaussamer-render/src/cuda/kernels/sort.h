@@ -8,9 +8,9 @@
 #define BLOCK_ITEMS (BLOCK_THREADS * ITEMS_PER_THREAD)
 #define RADIX_DIGITS 256u
 
-// Turns per-thread counts into an exclusive prefix sum and leaves the total in `total`.
+// Turns per-thread counts into an exclusive prefix sum and leaves the total in `scratch[0]`.
 // `sums` and `scratch` are SHARED arrays of BLOCK_THREADS; the result is in `sums`.
-#define BLOCK_SCAN(sums, scratch, total)                                              \
+#define BLOCK_SCAN(sums, scratch)                                                     \
     do {                                                                              \
         u32* from_ = sums;                                                            \
         u32* to_ = scratch;                                                           \
@@ -22,12 +22,9 @@
             to_ = swap_;                                                              \
         }                                                                             \
         /* Eight steps: the inclusive sums are back in `sums`. */                     \
-        EACH_THREAD(t) {                                                              \
-            scratch[t] = t == 0u ? 0u : sums[t - 1u];                                 \
-            if (t == BLOCK_THREADS - 1u) total[0] = sums[t];                          \
-        }                                                                             \
+        EACH_THREAD(t) { scratch[t] = sums[t == 0u ? BLOCK_THREADS - 1u : t - 1u]; }  \
         BARRIER();                                                                    \
-        EACH_THREAD(t) { sums[t] = scratch[t]; }                                      \
+        EACH_THREAD(t) { sums[t] = t == 0u ? 0u : scratch[t]; }                       \
         BARRIER();                                                                    \
     } while (0)
 
@@ -53,7 +50,6 @@ KERNEL(scan_reduce) {
 KERNEL(scan_apply) {
     SHARED u32 sums[BLOCK_THREADS];
     SHARED u32 scratch[BLOCK_THREADS];
-    SHARED u32 total[1];
     const u32 block = BLOCK_INDEX;
     const u32 base = p.scan_sums ? p.scan_sums[block] : 0u;
     EACH_THREAD(t) {
@@ -64,7 +60,7 @@ KERNEL(scan_apply) {
         }
     }
     BARRIER();
-    BLOCK_SCAN(sums, scratch, total);
+    BLOCK_SCAN(sums, scratch);
     EACH_THREAD(t) {
         u32 running = base + sums[t];
         for (u32 i = 0u; i < ITEMS_PER_THREAD; ++i) {
@@ -92,77 +88,91 @@ KERNEL(radix_count) {
     EACH_THREAD(t) { p.histogram[t * p.radix_blocks + block] = digits[t]; }
 }
 
-// Sorts the block by digit one bit at a time, then moves each digit's run to its
+#define COUNTER_LANES 8u
+
+// Sorts the block by digit, four bits at a time, then moves each digit's run to its
 // place. `histogram` holds the scanned counts.
 KERNEL(radix_scatter) {
-    SHARED u32 keys_a[BLOCK_ITEMS];
-    SHARED u32 keys_b[BLOCK_ITEMS];
-    SHARED u32 values_a[BLOCK_ITEMS];
-    SHARED u32 values_b[BLOCK_ITEMS];
-    SHARED u32 zeros[BLOCK_THREADS];
+    // Digit in the low byte and position in the block above it.
+    SHARED u32 items_a[BLOCK_ITEMS];
+    SHARED u32 items_b[BLOCK_ITEMS];
+    // Counts per thread for 16 values: value v is in lane v % 8, in the high half if v >= 8.
+    SHARED u32 counters[COUNTER_LANES * BLOCK_THREADS];
+    SHARED u32 sums[BLOCK_THREADS];
     SHARED u32 scratch[BLOCK_THREADS];
     SHARED u32 digit_start[RADIX_DIGITS];
-    SHARED u32 total[1];
     const u32 block = BLOCK_INDEX;
     const u32 begin = block * BLOCK_ITEMS;
     const u32 valid = umin(p.count - begin, BLOCK_ITEMS);
 
     EACH_THREAD(t) {
         for (u32 i = t * ITEMS_PER_THREAD; i < (t + 1u) * ITEMS_PER_THREAD; ++i) {
-            // Padding has the largest key and comes last, so it stays last.
-            keys_a[i] = i < valid ? p.src_keys[begin + i] : 0xffffffffu;
-            values_a[i] = i < valid ? p.src_values[begin + i] : 0u;
+            // Padding has the largest digit and comes last, so it stays last.
+            const u32 digit = i < valid ? (p.src_keys[begin + i] >> p.radix_shift) & 0xffu : 0xffu;
+            items_a[i] = digit | (i << 8);
         }
     }
     BARRIER();
 
-    u32* keys = keys_a;
-    u32* values = values_a;
-    u32* next_keys = keys_b;
-    u32* next_values = values_b;
-    for (u32 bit = p.radix_shift; bit < p.radix_shift + 8u; ++bit) {
+    u32* items = items_a;
+    u32* next = items_b;
+    for (u32 shift = 0u; shift < 8u; shift += 4u) {
         EACH_THREAD(t) {
-            u32 count = 0u;
+            for (u32 lane = 0u; lane < COUNTER_LANES; ++lane) counters[lane * BLOCK_THREADS + t] = 0u;
             for (u32 i = t * ITEMS_PER_THREAD; i < (t + 1u) * ITEMS_PER_THREAD; ++i) {
-                count += 1u - ((keys[i] >> bit) & 1u);
-            }
-            zeros[t] = count;
-        }
-        BARRIER();
-        BLOCK_SCAN(zeros, scratch, total);
-        EACH_THREAD(t) {
-            u32 zeros_before = zeros[t];
-            for (u32 i = t * ITEMS_PER_THREAD; i < (t + 1u) * ITEMS_PER_THREAD; ++i) {
-                const bool one = (keys[i] >> bit) & 1u;
-                const u32 to = one ? total[0] + i - zeros_before : zeros_before;
-                next_keys[to] = keys[i];
-                next_values[to] = values[i];
-                if (!one) ++zeros_before;
+                const u32 value = (items[i] >> shift) & 15u;
+                counters[value % COUNTER_LANES * BLOCK_THREADS + t] += value < COUNTER_LANES ? 1u : 1u << 16;
             }
         }
         BARRIER();
-        u32* swap_keys = keys;
-        u32* swap_values = values;
-        keys = next_keys;
-        values = next_values;
-        next_keys = swap_keys;
-        next_values = swap_values;
+        // A prefix sum over all lanes: each thread first adds up eight neighbours.
+        EACH_THREAD(t) {
+            u32 sum = 0u;
+            for (u32 i = 0u; i < COUNTER_LANES; ++i) sum += counters[t * COUNTER_LANES + i];
+            sums[t] = sum;
+        }
+        BARRIER();
+        BLOCK_SCAN(sums, scratch);
+        EACH_THREAD(t) {
+            // The high halves come after all the low ones.
+            u32 running = sums[t] + (scratch[0] << 16);
+            for (u32 i = 0u; i < COUNTER_LANES; ++i) {
+                const u32 count = counters[t * COUNTER_LANES + i];
+                counters[t * COUNTER_LANES + i] = running;
+                running += count;
+            }
+        }
+        BARRIER();
+        EACH_THREAD(t) {
+            for (u32 i = t * ITEMS_PER_THREAD; i < (t + 1u) * ITEMS_PER_THREAD; ++i) {
+                const u32 value = (items[i] >> shift) & 15u;
+                const u32 half = value < COUNTER_LANES ? 0u : 16u;
+                u32* counter = &counters[value % COUNTER_LANES * BLOCK_THREADS + t];
+                next[(*counter >> half) & 0xffffu] = items[i];
+                *counter += 1u << half;
+            }
+        }
+        BARRIER();
+        u32* swap = items;
+        items = next;
+        next = swap;
     }
 
     EACH_THREAD(t) {
         for (u32 i = t * ITEMS_PER_THREAD; i < (t + 1u) * ITEMS_PER_THREAD; ++i) {
-            const u32 digit = (keys[i] >> p.radix_shift) & 0xffu;
-            if (i == 0u || ((keys[i - 1u] >> p.radix_shift) & 0xffu) != digit) digit_start[digit] = i;
+            const u32 digit = items[i] & 0xffu;
+            if (i == 0u || (items[i - 1u] & 0xffu) != digit) digit_start[digit] = i;
         }
     }
     BARRIER();
     EACH_THREAD(t) {
         for (u32 i = t * ITEMS_PER_THREAD; i < (t + 1u) * ITEMS_PER_THREAD; ++i) {
             if (i >= valid) break;
-            const u32 digit = (keys[i] >> p.radix_shift) & 0xffu;
+            const u32 digit = items[i] & 0xffu;
+            const u32 from = begin + (items[i] >> 8);
             const u32 to = p.histogram[digit * p.radix_blocks + block] + i - digit_start[digit];
-            p.dst_keys[to] = keys[i];
-            p.dst_values[to] = values[i];
+            p.dst_keys[to] = p.src_keys[from];
+            p.dst_values[to] = p.src_values[from];
         }
     }
 }

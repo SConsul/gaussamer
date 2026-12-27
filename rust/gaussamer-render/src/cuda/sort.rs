@@ -4,7 +4,7 @@ use super::device::{Buffer, Device, Kernel};
 use super::params::Params;
 
 /// Matches `BLOCK_ITEMS` in `kernels/sort.h`.
-const BLOCK_ITEMS: u32 = 2048;
+pub(super) const BLOCK_ITEMS: u32 = 2048;
 const RADIX_DIGITS: u32 = 256;
 const DIGIT_BITS: u32 = 8;
 
