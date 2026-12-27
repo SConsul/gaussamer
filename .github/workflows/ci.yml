@@ -7,7 +7,32 @@ on:
 permissions:
   contents: read
 
+# `lint` and `check` are required to merge into main: renaming them blocks every PR.
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Build against the released codecs instead of the local sibling clones.
+      - run: perl -ni -e "print unless /^(pspz|spz4) = . path/" rust/Cargo.toml
+      # rustfmt.toml uses nightly-only options.
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: rustup component add clippy
+        working-directory: rust
+      - run: cargo +nightly fmt --all --check
+        working-directory: rust
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        working-directory: rust
+
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Build against the released codecs instead of the local sibling clones.
+      - run: perl -ni -e "print unless /^(pspz|spz4) = . path/" rust/Cargo.toml
+      - run: cargo check --workspace --all-targets --all-features
+        working-directory: rust
+
   viewer:
     strategy:
       fail-fast: false
