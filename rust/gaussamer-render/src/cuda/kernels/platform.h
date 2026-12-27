@@ -2,7 +2,8 @@
 //
 // Kernels are written as phases: EACH_THREAD runs its body once per thread of a
 // block, and BARRIER separates phases. Values that outlive a phase go in SHARED
-// arrays. `continue` ends a thread's part in the phase.
+// arrays, or in PRIVATE variables read with OWN when each thread has its own.
+// `continue` ends a thread's part in the phase.
 #pragma once
 
 typedef unsigned int u32;
@@ -14,6 +15,8 @@ typedef unsigned long long u64;
 
 #define FN static __device__ __forceinline__
 #define SHARED __shared__
+#define PRIVATE(type, name) type name
+#define OWN(name) name
 #define KERNEL(name) extern "C" __global__ void name(const Params p)
 #define BLOCK_INDEX (blockIdx.x)
 #define EACH_THREAD(t) for (u32 t = threadIdx.x, once_ = 1u; once_; once_ = 0u)
@@ -32,6 +35,8 @@ FN void store_shared_word(u32* at, u32 value) { *(volatile u32*)at = value; }
 
 #define FN static inline
 #define SHARED
+#define PRIVATE(type, name) type name[BLOCK_THREADS]
+#define OWN(name) name[t]
 #define KERNEL(name) extern "C" void name(const Params& p, u32 block_)
 #define BLOCK_INDEX (block_)
 #define EACH_THREAD(t) for (u32 t = 0u; t < BLOCK_THREADS; ++t)

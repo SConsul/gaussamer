@@ -83,14 +83,14 @@ FN u32 tile_of(float pixel, u32 tiles) {
 // Returns whether the splat is visible.
 FN bool project_splat(const Params& p, u32 index, Splat* out, u32* key) {
     const CameraParams& camera = p.camera;
-    const Gaussian g = p.gaussians[index];
-    const float* pos = p.positions + 3u * index;
+    const CullRow row = p.cull_rows[index];
+    const float* pos = row.position;
     const float* vp = camera.view_proj;
     const float clip_x = vp[0] * pos[0] + vp[4] * pos[1] + vp[8] * pos[2] + vp[12];
     const float clip_y = vp[1] * pos[0] + vp[5] * pos[1] + vp[9] * pos[2] + vp[13];
     const float clip_z = vp[2] * pos[0] + vp[6] * pos[1] + vp[10] * pos[2] + vp[14];
     const float clip_w = vp[3] * pos[0] + vp[7] * pos[1] + vp[11] * pos[2] + vp[15];
-    const float opacity = high(g.scale_z_op);
+    const float opacity = high(row.scale_opacity);
     if (clip_w <= 0.01f || clip_z < 0.0f || clip_z > clip_w || opacity < 0.01f
         || fabsf(clip_x) > 1.5f * clip_w || fabsf(clip_y) > 1.5f * clip_w) {
         return false;
@@ -100,6 +100,16 @@ FN bool project_splat(const Params& p, u32 index, Splat* out, u32* key) {
     const float view_x = clip_x * camera.screen_to_view[0];
     const float view_y = clip_y * camera.screen_to_view[1];
     const float inv_z = -1.0f / clip_w;
+    const float ndc_x = clip_x / clip_w, ndc_y = clip_y / clip_w;
+    const float importance = 2.0f * (camera.viewport[1] / 720.0f)
+        * (1.0f + camera.foveated_strength * (ndc_x * ndc_x + ndc_y * ndc_y));
+    // No orientation can make the splat larger than this, so most can skip the full projection.
+    const float max_sigma = low(row.scale_opacity) * fmaxf(camera.focal[0], camera.focal[1]) * inv_z;
+    const float off_axis = 1.0f + (view_x * view_x + view_y * view_y) * inv_z * inv_z;
+    const float max_radius = 3.0f * sqrtf(0.3f + max_sigma * max_sigma * off_axis);
+    if (1.001f * max_radius * opacity < importance) return false;
+
+    const Gaussian g = p.gaussians[index];
     const float* v = camera.view;
     const float jx = camera.focal[0] * inv_z, jxz = -jx * view_x * inv_z;
     const float jy = camera.focal[1] * inv_z, jyz = -jy * view_y * inv_z;
@@ -128,9 +138,6 @@ FN bool project_splat(const Params& p, u32 index, Splat* out, u32* key) {
     const float disc = sqrtf(fmaxf(mid * mid - det, 0.0f));
     const float sigmas = fminf(3.0f, sqrtf(fmaxf(2.0f * logf(255.0f * opacity), 0.0f)));
     const float radius = sigmas * sqrtf(mid + disc);
-    const float ndc_x = clip_x / clip_w, ndc_y = clip_y / clip_w;
-    const float importance = 2.0f * (camera.viewport[1] / 720.0f)
-        * (1.0f + camera.foveated_strength * (ndc_x * ndc_x + ndc_y * ndc_y));
     if (radius * opacity < importance) return false;
 
     // Half-size of the ellipse's bounding box.

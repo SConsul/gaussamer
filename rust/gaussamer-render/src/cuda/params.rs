@@ -9,7 +9,7 @@ use crate::packing::SplatsCameraUbo;
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Params {
     pub(super) camera: SplatsCameraUbo,
-    pub(super) positions: u64,
+    pub(super) cull_rows: u64,
     pub(super) gaussians: u64,
     pub(super) sh_rest: u64,
     pub(super) counters: u64,
@@ -33,6 +33,15 @@ pub(super) struct Params {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) _pad: u32,
+}
+
+/// What culling reads of every splat.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct CullRow {
+    pub(super) position: [f32; 3],
+    /// f16 pair: the largest scale and the opacity.
+    pub(super) scale_opacity: u32,
 }
 
 #[repr(C)]

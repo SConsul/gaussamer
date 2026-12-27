@@ -125,33 +125,62 @@ KERNEL(find_tile_ranges) {
 
 FN u32 to_unorm8(float value) { return (u32)(clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f); }
 
+struct Pixel {
+    float red, green, blue, transmittance;
+};
+
 // One block per tile, one thread per pixel, blending front to back.
+//
+// The threads first fetch a splat each into shared memory. Reading them one by one from
+// global memory would make the time of the fullest tile that of the whole frame.
 KERNEL(raster) {
+    SHARED Splat batch[BLOCK_THREADS];
+    // Whether any pixel is still transparent; batches alternate between the two.
+    SHARED u32 open[2];
+    PRIVATE(Pixel, pixel);
     const u32 tile = BLOCK_INDEX;
     const u32 begin = p.tile_ranges[2u * tile];
     const u32 end = p.tile_ranges[2u * tile + 1u];
-    EACH_THREAD(t) {
-        const u32 px = (tile % p.tiles_x) * TILE_SIZE + t % TILE_SIZE;
-        const u32 py = (tile / p.tiles_x) * TILE_SIZE + t / TILE_SIZE;
-        if (px >= p.width || py >= p.height) continue;
-        const float x = (float)px + 0.5f, y = (float)py + 0.5f;
-        float red = 0.0f, green = 0.0f, blue = 0.0f, transmittance = 1.0f;
-        for (u32 pair = begin; pair < end && transmittance > MIN_TRANSMITTANCE; ++pair) {
-            const Splat s = p.splats[p.src_values[pair]];
-            const float dx = x - s.center[0], dy = y - s.center[1];
-            const float power = -0.5f * (s.conic[0] * dx * dx + s.conic[2] * dy * dy) - s.conic[1] * dx * dy;
-            const float falloff = (expf(power) - s.alpha_floor) * s.alpha_scale;
-            if (falloff <= 0.0f) continue;
-            const float weight = transmittance * falloff;
-            red += weight * s.color[0];
-            green += weight * s.color[1];
-            blue += weight * s.color[2];
-            transmittance -= weight;
+    const u32 left = (tile % p.tiles_x) * TILE_SIZE;
+    const u32 top = (tile / p.tiles_x) * TILE_SIZE;
+    EACH_THREAD(t) { OWN(pixel) = {0.0f, 0.0f, 0.0f, 1.0f}; }
+    for (u32 first = begin, side = 0u; first < end; first += BLOCK_THREADS, side ^= 1u) {
+        const u32 count = umin(end - first, BLOCK_THREADS);
+        EACH_THREAD(t) {
+            if (t < count) batch[t] = p.splats[p.src_values[first + t]];
+            if (t == 0u) open[side] = 0u;
         }
+        BARRIER();
+        EACH_THREAD(t) {
+            Pixel own = OWN(pixel);
+            const float x = (float)(left + t % TILE_SIZE) + 0.5f;
+            const float y = (float)(top + t / TILE_SIZE) + 0.5f;
+            for (u32 i = 0u; i < count && own.transmittance > MIN_TRANSMITTANCE; ++i) {
+                const Splat& s = batch[i];
+                const float dx = x - s.center[0], dy = y - s.center[1];
+                const float power = -0.5f * (s.conic[0] * dx * dx + s.conic[2] * dy * dy) - s.conic[1] * dx * dy;
+                const float falloff = (expf(power) - s.alpha_floor) * s.alpha_scale;
+                if (falloff <= 0.0f) continue;
+                const float weight = own.transmittance * falloff;
+                own.red += weight * s.color[0];
+                own.green += weight * s.color[1];
+                own.blue += weight * s.color[2];
+                own.transmittance -= weight;
+            }
+            if (own.transmittance > MIN_TRANSMITTANCE) store_shared_word(&open[side], 1u);
+            OWN(pixel) = own;
+        }
+        BARRIER();
+        if (!open[side]) break;
+    }
+    EACH_THREAD(t) {
+        const u32 px = left + t % TILE_SIZE, py = top + t / TILE_SIZE;
+        if (px >= p.width || py >= p.height) continue;
         // The background of the wgpu renderer.
-        red += transmittance * 0.02f;
-        green += transmittance * 0.02f;
-        blue += transmittance * 0.04f;
+        const Pixel own = OWN(pixel);
+        const float red = own.red + own.transmittance * 0.02f;
+        const float green = own.green + own.transmittance * 0.02f;
+        const float blue = own.blue + own.transmittance * 0.04f;
         p.pixels[py * p.width + px] =
             to_unorm8(red) | (to_unorm8(green) << 8) | (to_unorm8(blue) << 16) | 0xff000000u;
     }
