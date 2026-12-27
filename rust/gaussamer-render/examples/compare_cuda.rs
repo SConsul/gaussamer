@@ -77,10 +77,11 @@ fn main() {
             bbox.diag() * 0.01,
             bbox.diag() * 100.0,
         );
-        let mut cuda_pixels = vec![];
+        // Both leave the frame in CPU memory.
         let cuda_ms = median_ms(frames, || {
-            cuda_pixels = cuda.render(&cuda_scene, &camera, SIZE).to_vec();
+            cuda.render(&cuda_scene, &camera, SIZE);
         });
+        let cuda_pixels = cuda.render(&cuda_scene, &camera, SIZE).to_vec();
         let mut wgpu_pixels = vec![];
         let wgpu_ms = median_ms(frames, || {
             wgpu.render_splats_to_view(&view, &wgpu_scene, &camera, SIZE);
