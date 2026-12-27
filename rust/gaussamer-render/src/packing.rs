@@ -88,12 +88,6 @@ impl SplatsCameraUbo {
     }
 }
 
-/// Flatten world positions to the split positions buffer layout: 3 contiguous
-/// f32 per splat (12 B/splat), read in WGSL as `array<f32>` via `pos_at`.
-pub(crate) fn flatten_positions(positions: &[Vec3]) -> Vec<[f32; 3]> {
-    positions.iter().map(|p| p.to_array()).collect()
-}
-
 pub(crate) fn build_per_splat_arrays(gaussians: &Gaussians) -> (Vec<GaussianGpu>, Vec<[f32; 2]>) {
     let count = gaussians.count();
     use rayon::prelude::*;

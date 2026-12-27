@@ -52,6 +52,10 @@ jobs:
         if: always()
         run: cargo test -r -p gaussamer-render --lib --no-default-features --features cuda-cpu
         working-directory: rust
+      - name: Lint without wgpu
+        if: always()
+        run: cargo clippy -p gaussamer-render -p gaussamer -p gaussamer-py --no-default-features --features cuda -- -D warnings
+        working-directory: rust
       - name: Build the viewer and Python module without wgpu
         if: always()
         run: |
