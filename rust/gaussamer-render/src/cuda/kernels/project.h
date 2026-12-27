@@ -80,8 +80,18 @@ FN u32 tile_of(float pixel, u32 tiles) {
     return (u32)clamp(floorf(pixel / (float)TILE_SIZE), 0.0f, (float)(tiles - 1u));
 }
 
+// A splat's ellipse on the screen, in pixels.
+struct Shape {
+    float a, b, c, det;
+    float center_x, center_y;
+    // Half-size of the bounding box.
+    float ext_x, ext_y;
+    float radius, sigmas;
+    float distance, opacity;
+};
+
 // Returns whether the splat is visible.
-FN bool project_splat(const Params& p, u32 index, Splat* out, u32* key) {
+FN bool find_shape(const Params& p, u32 index, Shape* out) {
     const CameraParams& camera = p.camera;
     const CullRow row = p.cull_rows[index];
     const float* pos = row.position;
@@ -140,7 +150,6 @@ FN bool project_splat(const Params& p, u32 index, Splat* out, u32* key) {
     const float radius = sigmas * sqrtf(mid + disc);
     if (radius * opacity < importance) return false;
 
-    // Half-size of the ellipse's bounding box.
     const float ext_x = sigmas * sqrtf(a), ext_y = sigmas * sqrtf(c);
     const float center_x = (0.5f + 0.5f * ndc_x) * camera.viewport[0];
     const float center_y = (0.5f - 0.5f * ndc_y) * camera.viewport[1];
@@ -148,9 +157,31 @@ FN bool project_splat(const Params& p, u32 index, Splat* out, u32* key) {
         || center_y + ext_y < 0.0f || center_y - ext_y > camera.viewport[1]) {
         return false;
     }
+    *out = {a, b, c, det, center_x, center_y, ext_x, ext_y, radius, sigmas, clip_w, opacity};
+    return true;
+}
 
+// Inclusive range of tiles the splat touches, x in the low half and y in the high.
+FN u32 tile_min(const Params& p, const Shape& s) {
+    return tile_of(s.center_x - s.ext_x, p.tiles_x) | (tile_of(s.center_y - s.ext_y, p.tiles_y) << 16);
+}
+FN u32 tile_max(const Params& p, const Shape& s) {
+    return tile_of(s.center_x + s.ext_x, p.tiles_x) | (tile_of(s.center_y + s.ext_y, p.tiles_y) << 16);
+}
+FN u32 columns(u32 min, u32 max) { return (max & 0xffffu) - (min & 0xffffu) + 1u; }
+FN u32 rows(u32 min, u32 max) { return (max >> 16) - (min >> 16) + 1u; }
+
+// Ascending order is front to back.
+FN u32 sort_key(const CameraParams& camera, const Shape& s) { return 0xffffu - depth_key(camera, -s.distance); }
+
+FN Splat shade(const Params& p, u32 index, const Shape& s) {
+    const CameraParams& camera = p.camera;
+    const Gaussian g = p.gaussians[index];
+    const CullRow row = p.cull_rows[index];
+    const float* pos = row.position;
+    Splat out;
     const u32* rest = p.sh_rest + SH_REST_WORDS * index;
-    const u32 degree = lod_sh_degree(camera.sh_degree, radius, clip_w);
+    const u32 degree = lod_sh_degree(camera.sh_degree, s.radius, s.distance);
     Vec3 dir = {pos[0] - camera.eye[0], pos[1] - camera.eye[1], pos[2] - camera.eye[2]};
     const float inv_length = 1.0f / sqrtf(dot3(dir, dir));
     const float* m = camera.sh_rot_inv;
@@ -160,22 +191,20 @@ FN bool project_splat(const Params& p, u32 index, Splat* out, u32* key) {
         (m[2] * dir.x + m[6] * dir.y + m[10] * dir.z) * inv_length,
     };
     const float dc[3] = {low(g.sh_dc_rg), high(g.sh_dc_rg), low(g.sh_dc_b)};
-    eval_sh(rest, degree, sh_dir, dc, out->color);
+    eval_sh(rest, degree, sh_dir, dc, out.color);
 
-    out->center[0] = center_x;
-    out->center[1] = center_y;
-    out->conic[0] = c / det;
+    out.center[0] = s.center_x;
+    out.center[1] = s.center_y;
+    out.conic[0] = s.c / s.det;
     // Pixel y points down, view y up.
-    out->conic[1] = b / det;
-    out->conic[2] = a / det;
-    out->alpha_floor = expf(-0.5f * sigmas * sigmas);
-    out->alpha_scale = opacity / fmaxf(1.0f - out->alpha_floor, 1e-6f);
-    out->tile_min = tile_of(center_x - ext_x, p.tiles_x) | (tile_of(center_y - ext_y, p.tiles_y) << 16);
-    out->tile_max = tile_of(center_x + ext_x, p.tiles_x) | (tile_of(center_y + ext_y, p.tiles_y) << 16);
-    // Inverted, so that ascending order is front to back.
-    *key = 0xffffu - depth_key(camera, -clip_w);
-    return true;
+    out.conic[1] = s.b / s.det;
+    out.conic[2] = s.a / s.det;
+    out.alpha_floor = expf(-0.5f * s.sigmas * s.sigmas);
+    out.alpha_scale = s.opacity / fmaxf(1.0f - out.alpha_floor, 1e-6f);
+    out.tile_min = tile_min(p, s);
+    out.tile_max = tile_max(p, s);
+    return out;
 }
 
-FN u32 tile_columns(const Splat& s) { return (s.tile_max & 0xffffu) - (s.tile_min & 0xffffu) + 1u; }
-FN u32 tile_rows(const Splat& s) { return (s.tile_max >> 16) - (s.tile_min >> 16) + 1u; }
+FN u32 tile_columns(const Splat& s) { return columns(s.tile_min, s.tile_max); }
+FN u32 tile_rows(const Splat& s) { return rows(s.tile_min, s.tile_max); }

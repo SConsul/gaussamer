@@ -30,48 +30,63 @@ FN u32 sum_before(u32* sums, u32 block, u32 count) {
     return before;
 }
 
-// Keeps the visible splats, last one first: a stable sort then needs no tie-breaker.
-KERNEL(project) {
-    SHARED Splat splats[BLOCK_THREADS];
-    SHARED u32 keys[BLOCK_THREADS];
+// Lists the visible splats, last one first: a stable sort then needs no tie-breaker.
+KERNEL(cull) {
+    SHARED u32 keys[BLOCK_ITEMS];
     SHARED u32 slots[BLOCK_THREADS];
     SHARED u32 scratch[BLOCK_THREADS];
-    SHARED u32 total[1];
     SHARED u32 tile_pairs[1];
     SHARED u32 first_slot[1];
-    const u32 block = BLOCK_INDEX;
+    const u32 begin = BLOCK_INDEX * BLOCK_ITEMS;
     EACH_THREAD(t) { if (t == 0u) tile_pairs[0] = 0u; }
     BARRIER();
     EACH_THREAD(t) {
-        const u32 nth = block * BLOCK_THREADS + t;
-        slots[t] = 0u;
-        keys[t] = HIDDEN;
-        if (nth >= p.count) continue;
-        Splat splat;
-        u32 key;
-        if (!project_splat(p, p.count - 1u - nth, &splat, &key)) continue;
-        splats[t] = splat;
-        keys[t] = key;
-        slots[t] = 1u;
-        atomic_add(&tile_pairs[0], tile_columns(splat) * tile_rows(splat));
+        u32 visible = 0u, pairs = 0u;
+        for (u32 i = t * ITEMS_PER_THREAD; i < (t + 1u) * ITEMS_PER_THREAD; ++i) {
+            keys[i] = HIDDEN;
+            Shape shape;
+            if (begin + i >= p.count || !find_shape(p, p.count - 1u - begin - i, &shape)) continue;
+            keys[i] = sort_key(p.camera, shape);
+            const u32 min = tile_min(p, shape), max = tile_max(p, shape);
+            pairs += columns(min, max) * rows(min, max);
+            ++visible;
+        }
+        slots[t] = visible;
+        atomic_add(&tile_pairs[0], pairs);
     }
     BARRIER();
-    BLOCK_SCAN(slots, scratch, total);
+    BLOCK_SCAN(slots, scratch);
     EACH_THREAD(t) {
         if (t != 0u) continue;
-        first_slot[0] = sum_before(p.visible_sums, block, total[0]);
-        if (total[0] > 0u) {
+        const u32 visible = scratch[0];
+        first_slot[0] = sum_before(p.visible_sums, BLOCK_INDEX, visible);
+        if (visible > 0u) {
             atomic_add(&p.counters->tile_pairs, (u64)tile_pairs[0]);
-            atomic_add(&p.counters->visible, total[0]);
+            atomic_add(&p.counters->visible, visible);
         }
     }
     BARRIER();
     EACH_THREAD(t) {
-        if (keys[t] == HIDDEN) continue;
-        const u32 slot = first_slot[0] + slots[t];
-        p.splats[slot] = splats[t];
-        p.dst_keys[slot] = keys[t];
-        p.dst_values[slot] = slot;
+        u32 slot = first_slot[0] + slots[t];
+        for (u32 i = t * ITEMS_PER_THREAD; i < (t + 1u) * ITEMS_PER_THREAD; ++i) {
+            if (keys[i] == HIDDEN) continue;
+            p.visible[slot] = p.count - 1u - begin - i;
+            p.dst_keys[slot] = keys[i];
+            p.dst_values[slot] = slot;
+            ++slot;
+        }
+    }
+}
+
+KERNEL(project) {
+    const u32 block = BLOCK_INDEX;
+    EACH_THREAD(t) {
+        const u32 slot = block * BLOCK_THREADS + t;
+        if (slot >= p.count) continue;
+        const u32 index = p.visible[slot];
+        Shape shape;
+        find_shape(p, index, &shape);
+        p.splats[slot] = shade(p, index, shape);
     }
 }
 
@@ -143,7 +158,10 @@ KERNEL(raster) {
     const u32 end = p.tile_ranges[2u * tile + 1u];
     const u32 left = (tile % p.tiles_x) * TILE_SIZE;
     const u32 top = (tile / p.tiles_x) * TILE_SIZE;
-    EACH_THREAD(t) { OWN(pixel) = {0.0f, 0.0f, 0.0f, 1.0f}; }
+    EACH_THREAD(t) {
+        (void)t;
+        OWN(pixel) = {0.0f, 0.0f, 0.0f, 1.0f};
+    }
     for (u32 first = begin, side = 0u; first < end; first += BLOCK_THREADS, side ^= 1u) {
         const u32 count = umin(end - first, BLOCK_THREADS);
         EACH_THREAD(t) {

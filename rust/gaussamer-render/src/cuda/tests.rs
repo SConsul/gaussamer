@@ -35,7 +35,7 @@ const fn write_cpu(address: u64, data: &[u32]) {
 
 #[test]
 fn params_match_the_kernel_layout() {
-    assert_eq!(size_of::<Params>(), 256 + 16 * 8 + 8 * 4);
+    assert_eq!(size_of::<Params>(), 256 + 17 * 8 + 8 * 4);
 }
 
 #[test]

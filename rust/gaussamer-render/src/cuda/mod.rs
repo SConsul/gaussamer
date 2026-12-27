@@ -8,7 +8,7 @@ use glam::Mat4;
 
 use self::device::{BLOCK_THREADS, Buffer, Device, HostBuffer, Kernel};
 use self::params::{Counters, CullRow, Params, Splat};
-use self::sort::{ScanSums, SortBuffers, Sorted};
+use self::sort::{BLOCK_ITEMS, ScanSums, SortBuffers, Sorted};
 use crate::camera::{Bbox, Camera};
 use crate::packing::{
     GaussianGpu, SplatsCameraUbo, build_per_splat_arrays, depth_key_range, f16x2, pack_sh_rest_f16,
@@ -51,6 +51,7 @@ struct Visible {
     pair_offsets: Buffer<u32>,
     pair_sums: ScanSums,
     splats: Buffer<Splat>,
+    visible: Buffer<u32>,
     visible_sums: Buffer<u32>,
 }
 
@@ -148,6 +149,7 @@ impl Renderer {
             pair_offsets,
             pair_sums,
             splats,
+            visible: visible_indices,
             visible_sums,
         } = visible.as_mut().unwrap();
         let Image {
@@ -174,16 +176,13 @@ impl Renderer {
             tile_ranges: device.address(tile_ranges),
             tiles_x: tiles[0],
             tiles_y: tiles[1],
+            visible: device.address(visible_indices),
             visible_sums: device.address(visible_sums),
             width,
             height,
             ..resources.params(device, camera, [width as f32, height as f32])
         };
-        device.launch(
-            Kernel::Project,
-            resources.count.div_ceil(BLOCK_THREADS),
-            &frame,
-        );
+        device.launch(Kernel::Cull, resources.count.div_ceil(BLOCK_ITEMS), &frame);
         let Counters {
             tile_pairs,
             visible,
@@ -193,6 +192,14 @@ impl Renderer {
 
         let mut tile_values = 0;
         if visible > 0 {
+            device.launch(
+                Kernel::Project,
+                visible.div_ceil(BLOCK_THREADS),
+                &Params {
+                    count: visible,
+                    ..frame
+                },
+            );
             let by_depth = order.sort(device, visible, DEPTH_KEY_BITS);
             let ranked = Params {
                 count: visible,
@@ -257,7 +264,8 @@ impl Renderer {
                 pair_offsets: device.alloc(count as usize),
                 pair_sums: ScanSums::new(device, count),
                 splats: device.alloc(count as usize),
-                visible_sums: device.alloc(count.div_ceil(BLOCK_THREADS) as usize),
+                visible: device.alloc(count as usize),
+                visible_sums: device.alloc(count.div_ceil(BLOCK_ITEMS) as usize),
             });
         }
         if image

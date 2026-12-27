@@ -73,7 +73,8 @@ struct Params {
     u32* scan;
     u32* scan_sums;
 
-    // Running totals of visible splats, one per `project` block.
+    // Indices of the visible splats, and their running total per `cull` block.
+    u32* visible;
     u32* visible_sums;
     u32* pair_offsets;
     u32* tile_ranges;
