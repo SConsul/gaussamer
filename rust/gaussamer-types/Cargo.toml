@@ -6,7 +6,8 @@ license.workspace = true
 name = "gaussamer-types"
 repository.workspace = true
 rust-version.workspace = true
-version.workspace = true
+# The published codecs need 0.3, so moving to 0.4 means releasing them too.
+version = "0.3.1"
 
 [lints]
 workspace = true

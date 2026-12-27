@@ -22,7 +22,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SConsul/gaussamer"
 rust-version = "1.101"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.lints.clippy]
 missing_const_for_fn = "warn"
@@ -50,11 +50,11 @@ futures-channel = { version = "0.3", default-features = false, features = [
   "std",
 ] }
 glam = { version = "0.34", features = ["bytemuck"] }
-gaussamer = { path = "gaussamer-viewer", version = "0.3.0" }
-gaussamer-gpu-sort = { path = "gaussamer-gpu-sort", version = "0.3.0" }
-gaussamer-io = { path = "gaussamer-io", version = "0.3.0" }
-gaussamer-render = { path = "gaussamer-render", version = "0.3.0", default-features = false }
-gaussamer-types = { path = "gaussamer-types", version = "0.3.0" }
+gaussamer = { path = "gaussamer-viewer", version = "0.4.0" }
+gaussamer-gpu-sort = { path = "gaussamer-gpu-sort", version = "0.4.0" }
+gaussamer-io = { path = "gaussamer-io", version = "0.4.0" }
+gaussamer-render = { path = "gaussamer-render", version = "0.4.0", default-features = false }
+gaussamer-types = { path = "gaussamer-types", version = "0.3.1" }
 half = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
@@ -85,9 +85,8 @@ winit = "0.30"
 codegen-units = 1
 lto = "thin"
 
-# Unreleased 0.3.0 dependencies. Before publishing, release them and restore the
-# path overrides for the sibling clones in rust/spz4 and rust/pspz.
-# gaussamer-types is patched too so the codecs share this workspace's copy.
+# Uses the sibling clones in rust/spz4 and rust/pspz, and makes them share this
+# workspace's gaussamer-types.
 [patch.crates-io]
 gaussamer-types = { path = "gaussamer-types" }
 pspz = { path = "pspz" }
