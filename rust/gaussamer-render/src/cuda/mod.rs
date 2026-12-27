@@ -7,12 +7,11 @@ use gaussamer_types::Gaussians;
 use glam::Mat4;
 
 use self::device::{BLOCK_THREADS, Buffer, Device, HostBuffer, Kernel};
-use self::params::{Counters, Params, Splat};
+use self::params::{Counters, CullRow, Params, Splat};
 use self::sort::{ScanSums, SortBuffers, Sorted};
 use crate::camera::{Bbox, Camera};
 use crate::packing::{
-    GaussianGpu, SplatsCameraUbo, build_per_splat_arrays, depth_key_range, flatten_positions,
-    pack_sh_rest_f16,
+    GaussianGpu, SplatsCameraUbo, build_per_splat_arrays, depth_key_range, f16x2, pack_sh_rest_f16,
 };
 
 #[cfg(feature = "cuda-cpu")]
@@ -36,9 +35,9 @@ pub struct Renderer {
 /// A scene on the device.
 pub struct SplatsResources {
     count: u32,
+    cull_rows: Buffer<CullRow>,
     foveated_strength: f32,
     gaussians: Buffer<GaussianGpu>,
-    positions: Buffer<[f32; 3]>,
     robust_bbox: Bbox,
     sh_degree: u8,
     sh_rest: Buffer<u32>,
@@ -103,12 +102,21 @@ impl Renderer {
 
     pub fn build_splats_resources(&self, gaussians: &Gaussians) -> SplatsResources {
         let count = gaussians.count();
-        let (rows, _cull_proxy) = build_per_splat_arrays(gaussians);
+        let (rows, cull_proxies) = build_per_splat_arrays(gaussians);
+        let cull_rows: Vec<CullRow> = gaussians
+            .positions
+            .iter()
+            .zip(cull_proxies)
+            .map(|(position, [three_sigma, opacity])| CullRow {
+                position: position.to_array(),
+                scale_opacity: f16x2(three_sigma / 3.0, opacity),
+            })
+            .collect();
         SplatsResources {
             count: count.try_into().unwrap(),
+            cull_rows: self.device.upload(&cull_rows),
             foveated_strength: 0.0,
             gaussians: self.device.upload(&rows),
-            positions: self.device.upload(&flatten_positions(&gaussians.positions)),
             robust_bbox: Bbox::from_positions_robust(&gaussians.positions),
             sh_degree: gaussians.sh_degree.get(),
             sh_rest: self.device.upload(&pack_sh_rest_f16(
@@ -283,7 +291,7 @@ impl SplatsResources {
                 depth_key_inv_range,
             ),
             gaussians: device.address(&self.gaussians),
-            positions: device.address(&self.positions),
+            cull_rows: device.address(&self.cull_rows),
             sh_rest: device.address(&self.sh_rest),
             ..bytemuck::Zeroable::zeroed()
         }

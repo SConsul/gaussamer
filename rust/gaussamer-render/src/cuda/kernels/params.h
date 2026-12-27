@@ -19,6 +19,13 @@ struct CameraParams {
     float pad[2];
 };
 
+// What culling reads of every splat.
+struct alignas(16) CullRow {
+    float position[3];
+    // f16 pair: the largest scale and the opacity.
+    u32 scale_opacity;
+};
+
 // f16 pairs; the layout of `GaussianGpu`.
 struct Gaussian {
     u32 rot_wx;
@@ -51,7 +58,7 @@ struct Counters {
 struct Params {
     CameraParams camera;
 
-    const float* positions;
+    const CullRow* cull_rows;
     const Gaussian* gaussians;
     const u32* sh_rest;
     Counters* counters;

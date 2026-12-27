@@ -11,7 +11,7 @@ use strum::IntoEnumIterator;
 
 #[cfg(feature = "cuda-cpu")]
 use super::cpu;
-use super::params::{Counters, Params, Splat};
+use super::params::{Counters, CullRow, Params, Splat};
 use crate::packing::GaussianGpu;
 
 pub(super) const BLOCK_THREADS: u32 = 256;
@@ -58,6 +58,8 @@ pub(super) enum HostBuffer {
 
 // SAFETY: plain `repr(C)` data.
 unsafe impl DeviceRepr for Counters {}
+// SAFETY: as above.
+unsafe impl DeviceRepr for CullRow {}
 // SAFETY: as above.
 unsafe impl DeviceRepr for GaussianGpu {}
 // SAFETY: as above.
