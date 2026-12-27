@@ -1,4 +1,6 @@
 use gaussamer_render::{Bbox, Camera};
+#[cfg(feature = "wgpu")]
+use glam::Vec2;
 use glam::Vec3;
 use winit::keyboard::KeyCode;
 
@@ -134,12 +136,14 @@ impl Orbit {
     pub(crate) fn camera(&self, aspect: f32) -> Camera {
         let (forward, _right, up) = self.local_basis();
         let eye = self.target - forward * self.radius;
-        let fov_y = if aspect < 1.0 {
-            2.0 * ((self.fov_y * 0.5).tan() / aspect).atan()
-        } else {
-            self.fov_y
-        };
+        let fov_y = 2.0 * self.half_fov_y_tan(aspect).atan();
         Camera::look_at(eye, self.target, up, fov_y, aspect, self.near, self.far)
+    }
+
+    /// Portrait viewports widen the vertical field of view to keep the
+    /// horizontal one.
+    fn half_fov_y_tan(&self, aspect: f32) -> f32 {
+        (self.fov_y * 0.5).tan() / aspect.min(1.0)
     }
 
     /// Camera-local orthonormal basis (Z-up standard frame).
@@ -186,6 +190,16 @@ impl Orbit {
         let (_, r, u) = self.local_basis();
         let scale = self.radius * 0.002;
         self.target += (r * right_px + u * up_px) * scale;
+    }
+
+    /// Pans so that the target plane follows a finger that moved by `delta`
+    /// pixels, with y pointing down.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn pan_with_finger(&mut self, delta: Vec2, viewport: Vec2) {
+        let (_, r, u) = self.local_basis();
+        let half_height = self.radius * self.half_fov_y_tan(viewport.x / viewport.y);
+        let world_per_px = 2.0 * half_height / viewport.y;
+        self.target += (u * delta.y - r * delta.x) * world_per_px;
     }
 }
 
