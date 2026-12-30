@@ -2,10 +2,11 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>gaussamer</title>
   <style>
     html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; color: #ddd; font: 13px/1.4 system-ui, -apple-system, sans-serif; }
-    canvas#gaussamer-canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+    canvas#gaussamer-canvas { display: block; width: 100vw; height: 100dvh; outline: none; touch-action: none; }
     #status {
       position: fixed; top: 12px; left: 12px;
       background: rgba(0,0,0,0.55); padding: 8px 12px; border-radius: 4px;
@@ -27,20 +28,6 @@
     const params = new URLSearchParams(window.location.search);
     const scene = params.get('scene') || 'scene.ply';
     status.textContent = `loading ${scene}…`;
-
-    // Backing-buffer sizing. winit-web observes canvas size via ResizeObserver
-    // and fires WindowEvent::Resized; we just need to keep canvas.width/height
-    // in sync with the visible CSS size, accounting for devicePixelRatio.
-    function sizeCanvas() {
-      const dpr = window.devicePixelRatio || 1;
-      const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
-      const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
-      if (canvas.width !== w) canvas.width = w;
-      if (canvas.height !== h) canvas.height = h;
-    }
-    sizeCanvas();
-    new ResizeObserver(sizeCanvas).observe(canvas);
-    window.addEventListener('resize', sizeCanvas);
 
     if (!('gpu' in navigator)) {
       status.classList.add('error');
