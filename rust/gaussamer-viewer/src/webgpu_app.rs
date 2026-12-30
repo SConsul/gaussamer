@@ -1127,11 +1127,10 @@ impl ApplicationHandler for App {
                 match action {
                     TouchAction::DoubleTap => state.orbit = state.initial_orbit,
                     TouchAction::Orbit { delta } => state.orbit.drag(delta.x, delta.y),
-                    TouchAction::PinchPan { pan, zoom } => {
+                    TouchAction::Pinch { from, to, zoom } => {
                         let size = state.window.inner_size();
                         let viewport = Vec2::new(size.width as f32, size.height as f32);
-                        state.orbit.radius /= zoom;
-                        state.orbit.pan_with_finger(pan, viewport);
+                        state.orbit.pinch(from, to, zoom, viewport);
                     }
                 }
                 state.window.request_redraw();

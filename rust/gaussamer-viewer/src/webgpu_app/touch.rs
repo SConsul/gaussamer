@@ -9,12 +9,19 @@ const TAP_DURATION: Duration = Duration::from_millis(250);
 /// How far a finger may drift during a tap, in logical pixels.
 const TAP_SLOP: f32 = 10.0;
 
-/// Camera motion asked for by a touch event. Distances are in physical pixels.
+/// Camera motion asked for by a touch event, in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum TouchAction {
     DoubleTap,
-    Orbit { delta: Vec2 },
-    PinchPan { pan: Vec2, zoom: f32 },
+    Orbit {
+        delta: Vec2,
+    },
+    /// The midpoint of two fingers moved, and their distance grew by `zoom`.
+    Pinch {
+        from: Vec2,
+        to: Vec2,
+        zoom: f32,
+    },
 }
 
 struct Contact {
@@ -90,8 +97,9 @@ impl TouchGesture {
             (0, None, None) => Some(TouchAction::Orbit {
                 delta: position - previous,
             }),
-            (0 | 1, Some(before), Some(after)) => Some(TouchAction::PinchPan {
-                pan: after.center - before.center,
+            (0 | 1, Some(before), Some(after)) => Some(TouchAction::Pinch {
+                from: before.center,
+                to: after.center,
                 zoom: after.spread / before.spread,
             }),
             (_third_finger, _before, _after) => None,
@@ -194,8 +202,9 @@ mod tests {
         fingers.send(5, 1, TouchPhase::Started, [200.0, 0.0]);
         assert_eq!(
             fingers.send(10, 1, TouchPhase::Moved, [300.0, 0.0]),
-            Some(TouchAction::PinchPan {
-                pan: Vec2::new(50.0, 0.0),
+            Some(TouchAction::Pinch {
+                from: Vec2::new(150.0, 0.0),
+                to: Vec2::new(200.0, 0.0),
                 zoom: 2.0
             })
         );
