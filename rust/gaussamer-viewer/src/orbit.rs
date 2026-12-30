@@ -192,16 +192,22 @@ impl Orbit {
         self.target += (r * right_px + u * up_px) * scale;
     }
 
-    /// Pans so that the target plane follows a finger that moved by `delta`
-    /// pixels, with y pointing down.
+    /// Zooms and pans so that the point of the target plane at pixel `from`
+    /// ends up at pixel `to`, with y pointing down.
     #[cfg(feature = "wgpu")]
-    pub(crate) fn pan_with_finger(&mut self, delta: Vec2, viewport: Vec2) {
+    pub(crate) fn pinch(&mut self, from: Vec2, to: Vec2, zoom: f32, viewport: Vec2) {
         let (_, r, u) = self.local_basis();
+        let center = viewport * 0.5;
         let half_height = self.radius * self.half_fov_y_tan(viewport.x / viewport.y);
         let world_per_px = 2.0 * half_height / viewport.y;
-        self.target += (u * delta.y - r * delta.x) * world_per_px;
+        let shift = ((from - center) - (to - center) / zoom) * world_per_px;
+        self.radius /= zoom;
+        self.target += r * shift.x - u * shift.y;
     }
 }
+
+#[cfg(all(test, feature = "wgpu"))]
+mod tests;
 
 /// Map "how zoomed in is the user" → foveated-cull strength.
 ///
