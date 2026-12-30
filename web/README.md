@@ -71,6 +71,8 @@ cargo run -p gaussamer-serve -r -- ../data/luigi.ply --port 9000
 
 - LMB drag — orbit yaw/pitch
 - Scroll — zoom
+- Touch — one finger orbits, two fingers pinch to zoom and pan, double-tap resets the view
+- Double-click or Home — reset the view
 - WASD + QE — fly the orbit target around (camera-relative)
 - I/K, J/L, U/O — pitch / yaw / roll the camera by `ROT_STEP_RAD`
 - C — dump the current camera as a `CameraPose` sidecar block to the
