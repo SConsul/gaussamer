@@ -11,6 +11,7 @@ use gaussamer_types::Gaussians;
 use glam::{Mat4, Vec2, Vec3};
 use vor::FrameStats;
 use winit::application::ApplicationHandler;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::dpi::LogicalSize;
 use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
@@ -865,9 +866,10 @@ impl ApplicationHandler for App {
         if self.state.is_some() || self.gaussians.is_none() {
             return;
         }
-        let attrs = WindowAttributes::default()
-            .with_title("gaussamer")
-            .with_inner_size(LogicalSize::new(1280, 720));
+        let attrs = WindowAttributes::default().with_title("gaussamer");
+        // On the web an inner size would override the page's canvas styling.
+        #[cfg(not(target_arch = "wasm32"))]
+        let attrs = attrs.with_inner_size(LogicalSize::new(1280, 720));
         #[cfg(target_arch = "wasm32")]
         let attrs = {
             use wasm_bindgen::JsCast;
