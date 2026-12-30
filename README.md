@@ -40,7 +40,9 @@ Requires Rust 1.101+.
 | `I` `J` `K` `L`, `U` `O` | Rotate and roll |
 | Ctrl+click | Orbit around the splat under the cursor |
 | `R` | Auto-orbit |
+| Double-click or `Home` | Reset the view |
 | `Tab` | Profiler |
+| Touch: one finger / two fingers / double-tap | Orbit / pinch to zoom and pan / reset the view |
 
 ### Python
 
@@ -109,7 +111,7 @@ From version 0.4.0, on Linux and Windows with an NVIDIA GPU, you can build with 
 cargo install gaussamer --no-default-features --features cuda
 ```
 
-It needs the NVIDIA driver (525 or newer), but not the CUDA toolkit. This viewer has the same camera controls, without the profiler or Ctrl+click. With both features enabled, CUDA is used.
+It needs the NVIDIA driver (525 or newer), but not the CUDA toolkit. This viewer has the same camera controls, without the profiler, Ctrl+click, `Home` or touch. With both features enabled, CUDA is used.
 
 Time to render a 1920×1080 frame into CPU memory on an RTX 4090, over six views per scene:
 
