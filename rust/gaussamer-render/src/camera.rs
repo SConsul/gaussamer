@@ -17,16 +17,21 @@ impl Bbox {
         Self { max, min }
     }
 
+    /// Distance between the positions that [`Self::from_positions_robust`] looks at.
+    pub(crate) const fn robust_sample_step(count: usize) -> usize {
+        const SAMPLE: usize = 16384;
+        count.div_ceil(SAMPLE)
+    }
+
     /// Robust bbox using the 2nd / 98th percentile per axis on a stratified
     /// sample of positions. Skips far-outlier splats (e.g. background-sky points
     /// in drone captures) that otherwise inflate the diagonal and push the
     /// orbit camera way past the interesting geometry.
     pub fn from_positions_robust(positions: &[Vec3]) -> Self {
         assert!(!positions.is_empty());
-        const SAMPLE: usize = 16384;
         const LOW_Q: f32 = 0.02;
         const HIGH_Q: f32 = 0.98;
-        let step = positions.len().div_ceil(SAMPLE).max(1);
+        let step = Self::robust_sample_step(positions.len());
         let mut xs: Vec<f32> = positions.iter().step_by(step).map(|p| p.x).collect();
         let mut ys: Vec<f32> = positions.iter().step_by(step).map(|p| p.y).collect();
         let mut zs: Vec<f32> = positions.iter().step_by(step).map(|p| p.z).collect();
