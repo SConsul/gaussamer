@@ -67,6 +67,11 @@ impl SceneUpdate {
         self.inner.lock().unwrap().push_back(op);
     }
 
+    /// Number of ops the viewer has not applied yet.
+    pub fn pending(&self) -> usize {
+        self.inner.lock().unwrap().len()
+    }
+
     pub fn take(&self) -> Option<SceneOp> {
         self.inner.lock().unwrap().pop_front()
     }

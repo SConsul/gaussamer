@@ -8,6 +8,7 @@ use wgpu::util::DeviceExt;
 pub use wgpu::Color;
 
 pub use self::prefix_lod::PrefixLodParams;
+use self::upload::write_in_pieces;
 use crate::camera::{Bbox, Camera};
 use crate::packing::{
     GaussianGpu, SH_REST_PAIRS_PER_SPLAT, SplatsCameraUbo, build_per_splat_arrays, depth_key_range,
@@ -21,6 +22,7 @@ mod lod;
 #[cfg(not(target_arch = "wasm32"))]
 mod occlusion;
 mod prefix_lod;
+mod upload;
 // GPU radix sort: `gaussamer_gpu_sort`, written in-tree, used on every target.
 // It stays out of the inter-workgroup decoupled-lookback trap that hangs
 // upstream `wgpu_sort` on Apple Metal (dispatch boundaries are the only
@@ -1125,8 +1127,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue
-            .write_buffer(&gbuf, 0, bytemuck::cast_slice(&gpu_data));
+        write_in_pieces(&self.queue, &gbuf, 0, bytemuck::cast_slice(&gpu_data));
 
         let pos_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splats.positions.capacity"),
@@ -1134,7 +1135,8 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(
+        write_in_pieces(
+            &self.queue,
             &pos_buf,
             0,
             bytemuck::cast_slice(&flatten_positions(&first.positions)),
@@ -1147,8 +1149,12 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let sh_rest_packed = pack_sh_rest_f16(&first.sh_rest, n0, first.sh_degree);
-        self.queue
-            .write_buffer(&sh_rest_buf, 0, bytemuck::cast_slice(&sh_rest_packed));
+        write_in_pieces(
+            &self.queue,
+            &sh_rest_buf,
+            0,
+            bytemuck::cast_slice(&sh_rest_packed),
+        );
 
         let ubo = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splats.ubo"),
@@ -1256,20 +1262,23 @@ impl Renderer {
     pub fn append_tier(&self, resources: &mut SplatsResources, tier: &Gaussians) {
         let offset = resources.count as usize;
         let (gpu_data, cull_proxy) = build_per_splat_arrays(tier);
-        self.queue.write_buffer(
+        write_in_pieces(
+            &self.queue,
             &resources.gbuf,
-            (offset * std::mem::size_of::<GaussianGpu>()) as u64,
+            offset * std::mem::size_of::<GaussianGpu>(),
             bytemuck::cast_slice(&gpu_data),
         );
-        self.queue.write_buffer(
+        write_in_pieces(
+            &self.queue,
             &resources.pos_buf,
-            (offset * std::mem::size_of::<[f32; 3]>()) as u64,
+            offset * std::mem::size_of::<[f32; 3]>(),
             bytemuck::cast_slice(&flatten_positions(&tier.positions)),
         );
         let packed = pack_sh_rest_f16(&tier.sh_rest, tier.count(), tier.sh_degree);
-        self.queue.write_buffer(
+        write_in_pieces(
+            &self.queue,
             &resources.sh_rest_buf,
-            (offset * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
+            offset * SH_REST_PAIRS_PER_SPLAT * 4,
             bytemuck::cast_slice(&packed),
         );
         // The GPU cull reads the appended tier straight from `cull_proxy_buf`
@@ -1277,9 +1286,10 @@ impl Renderer {
         // bump the count in the uniform. Without this the cull would ignore the
         // newly appended splats.
         if let Some(cull_stuff) = resources.gpu_cull_stuff.as_ref() {
-            self.queue.write_buffer(
+            write_in_pieces(
+                &self.queue,
                 &cull_stuff.cull_proxy_buf,
-                (offset * std::mem::size_of::<[f32; 2]>()) as u64,
+                offset * std::mem::size_of::<[f32; 2]>(),
                 bytemuck::cast_slice(&cull_proxy),
             );
             let params = GpuCullParams {
