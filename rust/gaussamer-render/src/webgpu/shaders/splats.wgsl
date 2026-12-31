@@ -64,20 +64,17 @@ fn shc(base: u32, k: u32) -> f32 {
     return select(pair.x, pair.y, (k & 1u) == 1u);
 }
 
+// Tile-based GPUs keep every vertex output of the frame in memory before
+// shading, so this struct's size times the splat count is a real cost.
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) screen_offset: vec2<f32>,
-    @location(1) conic: vec3<f32>,
-    @location(2) color: vec3<f32>,
-    @location(3) opacity: f32,
-    // (alpha_floor, inv_norm) for the FS smooth-to-zero taper:
-    //   alpha_floor = exp(-k²/2) — the Gaussian's value at the quad's edge.
-    //   inv_norm    = 1 / (1 - alpha_floor) — keeps centre alpha = opacity.
-    // FS computes alpha = opacity · max(exp(power) − alpha_floor, 0) · inv_norm,
-    // which tapers to *exactly* zero at the quad edge instead of stepping from
-    // ~exp(−4.5) ≈ 0.011 down to 0 the way the old `alpha < 1/255 discard`
-    // did. That step is what made the sutro_tower antenna lattice jaggy.
-    @location(4) alpha_norm: vec2<f32>,
+    // Position in the quad in standard deviations along the ellipse axes.
+    @location(0) sigmas: vec2<f32>,
+    // (color.rg, (color.b, opacity)) as f16 pairs, then alpha_floor as f32 bits:
+    // the Gaussian's value at the quad's edge, exp(-k²/2). The FS subtracts it
+    // so alpha tapers to *exactly* zero there. A step at the edge is what made
+    // the sutro_tower antenna lattice jaggy.
+    @location(1) @interpolate(flat) shading: vec3<u32>,
 };
 
 // Joint size·opacity importance-cull floor at a 720p reference height, scaled
@@ -102,13 +99,11 @@ const SH_C3_4: f32 = -0.4570458;
 const SH_C3_5: f32 =  1.4453057;
 const SH_C3_6: f32 = -0.5900436;
 
-const QUAD_VERTS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
+const QUAD_VERTS: array<vec2<f32>, 4> = array<vec2<f32>, 4>(
     vec2<f32>(-1.0, -1.0),
     vec2<f32>( 1.0, -1.0),
-    vec2<f32>( 1.0,  1.0),
-    vec2<f32>(-1.0, -1.0),
-    vec2<f32>( 1.0,  1.0),
     vec2<f32>(-1.0,  1.0),
+    vec2<f32>( 1.0,  1.0),
 );
 
 fn quat_to_mat3(q: vec4<f32>) -> mat3x3<f32> {
@@ -183,11 +178,8 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32, degree: u32) -> vec3<f32> {
 fn degenerate() -> VsOut {
     var out: VsOut;
     out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    out.screen_offset = vec2<f32>(0.0);
-    out.conic = vec3<f32>(0.0);
-    out.color = vec3<f32>(0.0);
-    out.opacity = 0.0;
-    out.alpha_norm = vec2<f32>(0.0, 1.0);
+    out.sigmas = vec2<f32>(0.0);
+    out.shading = vec3<u32>(0u);
     return out;
 }
 
@@ -252,8 +244,6 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     if det <= 0.0 {
         return degenerate();
     }
-    let inv_det = 1.0 / det;
-    let conic = vec3<f32>(c * inv_det, -b * inv_det, a * inv_det);
 
     let mid = 0.5 * (a + c);
     let disc = sqrt(max(mid * mid - det, 0.0));
@@ -263,8 +253,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     // axis wastes fragment area ∝ sqrt(λ1/λ2) on elongated splats — most of the
     // quad sits outside the ellipse and gets discarded. Sizing a rectangle to
     // the cov2d eigenvectors (r1 along the major axis, r2 along the minor)
-    // tightly bounds the ellipse. The FS evaluates the true conic in pixel
-    // space, so quad shape only affects coverage, not shading.
+    // tightly bounds the ellipse, and lets the FS evaluate the Gaussian from
+    // the position along those axes alone.
     //
     // The Gaussian falls off as alpha(d) = opacity * exp(-d² / (2 σ²)) and the
     // FS discards alpha < 1/255, so the tightest pixel-perfect half-extent is
@@ -341,24 +331,25 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         clip_center.z,
         clip_center.w,
     );
-    out.screen_offset = off_px;
-    out.conic = conic;
-    out.color = eval_sh(view_dir, g_sh_dc(g), sh_base, sh_degree_lod);
-    out.opacity = opacity;
-    let alpha_floor = exp(-0.5 * k * k);
-    out.alpha_norm = vec2<f32>(alpha_floor, 1.0 / max(1.0 - alpha_floor, 1e-6));
+    out.sigmas = qv * k;
+    let color = eval_sh(view_dir, g_sh_dc(g), sh_base, sh_degree_lod);
+    out.shading = vec3<u32>(
+        pack2x16float(color.rg),
+        pack2x16float(vec2<f32>(color.b, opacity)),
+        bitcast<u32>(exp(-0.5 * k * k)),
+    );
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let x = in.screen_offset;
-    let power = -0.5 * (in.conic.x * x.x * x.x + in.conic.z * x.y * x.y)
-                - in.conic.y * x.x * x.y;
-    let alpha_unscaled = max(exp(power) - in.alpha_norm.x, 0.0) * in.alpha_norm.y;
+    let alpha_floor = bitcast<f32>(in.shading.z);
+    let gaussian = exp(-0.5 * dot(in.sigmas, in.sigmas));
+    let alpha_unscaled = max(gaussian - alpha_floor, 0.0) / max(1.0 - alpha_floor, 1e-6);
     if alpha_unscaled <= 0.0 {
         discard;
     }
-    let alpha = in.opacity * alpha_unscaled;
-    return vec4<f32>(in.color * alpha, alpha);
+    let blue_opacity = unpack2x16float(in.shading.y);
+    let alpha = blue_opacity.y * alpha_unscaled;
+    return vec4<f32>(vec3<f32>(unpack2x16float(in.shading.x), blue_opacity.x) * alpha, alpha);
 }

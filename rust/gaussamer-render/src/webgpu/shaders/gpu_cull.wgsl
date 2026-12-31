@@ -108,7 +108,7 @@ fn init(@builtin(global_invocation_id) gid: vec3<u32>) {
     // same dispatch (instead of `queue.write_buffer`) keeps everything on
     // the GPU timeline — no host→device hop per frame.
     if i == 0u {
-        atomicStore(&indirect_args.vertex_count, 6u);
+        atomicStore(&indirect_args.vertex_count, 4u);
         atomicStore(&indirect_args.instance_count, 0u);
         atomicStore(&indirect_args.first_vertex, 0u);
         atomicStore(&indirect_args.first_instance, 0u);
