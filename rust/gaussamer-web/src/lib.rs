@@ -1,5 +1,6 @@
 #![cfg(target_arch = "wasm32")]
 
+mod background;
 mod progressive;
 
 use gaussamer_viewer::IoTimings;
@@ -203,7 +204,7 @@ pub async fn start() -> Result<(), JsValue> {
     }
 
     if progressive {
-        progressive::launch(resp, transform, camera_pose, bench, fetch_start, start).await?;
+        progressive::launch(resp, transform, camera_pose, bench, fetch_start).await?;
     } else if streaming {
         launch_streaming(resp, transform, camera_pose, bench, fetch_start, start).await?;
     } else {

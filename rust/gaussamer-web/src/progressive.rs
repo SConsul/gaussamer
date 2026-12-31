@@ -1,20 +1,41 @@
 //! Loading of progressive `.pspz` scenes.
 
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures_channel::oneshot;
+use gaussamer_types::Gaussians;
 use gaussamer_viewer::{BenchSpec, IoTimings, SceneOp, SceneUpdate, run_app_with_options};
-use pspz::{CompactEvent, StreamingDecoder};
+use pspz::{DecompressedTier, TierPiece, TierSplitter};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{ReadableStreamDefaultReader, Response};
 use web_time::{Duration, Instant};
 
+use super::background::{TierJob, run};
 use super::{log, read_chunk};
 
 /// WebAssembly memory never shrinks, so the largest batch ever decoded sets the page's footprint.
 const BATCH_SPLATS: usize = 1 << 17;
-const MAX_PENDING: usize = 2;
+/// Batches decoded ahead of the viewer.
+const MAX_AHEAD: usize = 3;
+/// Compressed bytes read ahead of the workers.
+const MAX_BACKLOG: usize = 16 << 20;
+const MAX_PENDING: usize = 4;
 /// The viewer stops drawing while its canvas is hidden, and loading must carry on without it.
 const MAX_WAIT: Duration = Duration::from_millis(200);
 const POLL_MS: i32 = 1;
+
+async fn sleep(ms: i32) {
+    let timeout = js_sys::Promise::new(&mut |resolve, _reject| {
+        web_sys::window()
+            .unwrap()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
+            .unwrap();
+    });
+    JsFuture::from(timeout).await.unwrap();
+}
 
 /// Lets the viewer upload queued batches, so that decoded splats do not pile up.
 ///
@@ -25,15 +46,88 @@ async fn viewer_caught_up(scene_update: &SceneUpdate, max_wait: Duration) -> boo
         if start.elapsed() >= max_wait {
             return false;
         }
-        let timeout = js_sys::Promise::new(&mut |resolve, _reject| {
-            web_sys::window()
-                .unwrap()
-                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, POLL_MS)
-                .unwrap();
-        });
-        JsFuture::from(timeout).await.unwrap();
+        sleep(POLL_MS).await;
     }
     true
+}
+
+fn ms_since(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1e3
+}
+
+/// Hands decoded batches to the viewer in file order.
+struct Feeder {
+    fetch_start: Instant,
+    has_started: bool,
+    num_points: usize,
+    scene_update: SceneUpdate,
+    transform: glam::Mat4,
+    viewer_paused: bool,
+}
+
+impl Feeder {
+    async fn feed_tiers(mut self, tiers: Vec<oneshot::Receiver<DecompressedTier>>) {
+        for (index, tier) in tiers.into_iter().enumerate() {
+            let tier = Arc::new(tier.await.unwrap());
+            let count = tier.count();
+            let mut starts = (0..count).step_by(BATCH_SPLATS);
+            let mut batches = VecDeque::new();
+            loop {
+                while batches.len() < MAX_AHEAD
+                    && let Some(start) = starts.next()
+                {
+                    batches.push_back(self.decode(Arc::clone(&tier), start));
+                }
+                let Some(batch) = batches.pop_front() else {
+                    break;
+                };
+                self.push(batch.await.unwrap()).await;
+            }
+            log(&format!(
+                "gaussamer-web: progressive.tier{index}_ms={:.1} tier_splats={count}",
+                ms_since(self.fetch_start),
+            ));
+        }
+        log(&format!(
+            "gaussamer-web: progressive.done_ms={:.1}",
+            ms_since(self.fetch_start)
+        ));
+    }
+
+    fn decode(&self, tier: Arc<DecompressedTier>, start: usize) -> oneshot::Receiver<Gaussians> {
+        let transform = self.transform;
+        run(move || {
+            let end = (start + BATCH_SPLATS).min(tier.count());
+            let mut gaussians = tier.decode_range(start, end);
+            if transform != glam::Mat4::IDENTITY {
+                gaussamer_io::apply_transform(&mut gaussians, &transform);
+            }
+            gaussians
+        })
+    }
+
+    async fn push(&mut self, gaussians: Gaussians) {
+        let max_wait = if self.viewer_paused {
+            Duration::ZERO
+        } else {
+            MAX_WAIT
+        };
+        self.viewer_paused = !viewer_caught_up(&self.scene_update, max_wait).await;
+        let op = if self.has_started {
+            SceneOp::AppendTier(gaussians)
+        } else {
+            log(&format!(
+                "gaussamer-web: io.first_renderable_ms={:.1}",
+                ms_since(self.fetch_start),
+            ));
+            SceneOp::ReplaceWithCapacity {
+                gaussians,
+                capacity: self.num_points,
+            }
+        };
+        self.has_started = true;
+        self.scene_update.push(op);
+    }
 }
 
 /// Stream an importance-ordered progressive `NGPR` (`.pspz`) scene.
@@ -49,15 +143,13 @@ async fn viewer_caught_up(scene_update: &SceneUpdate, max_wait: Duration) -> boo
 ///   * every later tier as [`SceneOp::AppendTier`] — cheap tail-appends
 ///     into the pre-sized buffers.
 /// The progressive-JPEG analog: coarse whole scene fast, sharpening as
-/// bytes arrive. [`pspz::StreamingDecoder`] overlaps each tier's ZSTD
-/// decompression with its network arrival.
+/// bytes arrive. Workers decompress each tier while it arrives.
 pub(super) async fn launch(
     resp: Response,
     transform: glam::Mat4,
     camera_pose: Option<gaussamer_io::CameraPose>,
     bench: Option<BenchSpec>,
     fetch_start: Instant,
-    start: Instant,
 ) -> Result<(), JsValue> {
     let body = resp
         .body()
@@ -96,13 +188,15 @@ pub(super) async fn launch(
     let pending_for_task = pending.clone();
 
     wasm_bindgen_futures::spawn_local(async move {
-        let mut scratch: Vec<u8> = Vec::with_capacity(1 << 16);
-        let mut decoder = StreamingDecoder::new();
-        let mut bytes_received: u64 = 0;
-        let mut num_points: usize = 0;
-        let mut first_renderable_logged = false;
-        let mut viewer_paused = false;
-        while !decoder.is_done() {
+        let mut scratch = Vec::with_capacity(1 << 16);
+        let mut splitter = TierSplitter::new();
+        let mut jobs = Vec::new();
+        let backlog = Arc::new(AtomicUsize::new(0));
+        let mut bytes_received = 0;
+        while !splitter.is_done() {
+            while backlog.load(Ordering::SeqCst) > MAX_BACKLOG {
+                sleep(POLL_MS).await;
+            }
             let chunk = match read_chunk(&reader, &mut scratch).await {
                 Ok(Some(c)) => c,
                 Ok(None) => {
@@ -115,53 +209,40 @@ pub(super) async fn launch(
                 }
             };
             bytes_received += chunk.len() as u64;
-            for ev in decoder.extend_compact(chunk) {
-                match ev {
-                    CompactEvent::Header(h) => {
-                        num_points = h.num_points;
+            for piece in splitter.extend(chunk) {
+                match piece {
+                    TierPiece::Header(header) => {
+                        let num_points = header.num_points;
                         log(&format!(
                             "gaussamer-web: progressive.header_ms={:.1} num_points={num_points}",
-                            fetch_start.elapsed().as_secs_f64() * 1e3,
+                            ms_since(fetch_start),
                         ));
+                        let header = Arc::new(header);
+                        let (tier_jobs, tiers) = (0..header.tiers.len())
+                            .map(|index| {
+                                TierJob::new(Arc::clone(&header), index, Arc::clone(&backlog))
+                            })
+                            .unzip();
+                        jobs = tier_jobs;
+                        let feeder = Feeder {
+                            fetch_start,
+                            has_started: false,
+                            num_points,
+                            scene_update: pending_for_task.clone(),
+                            transform,
+                            viewer_paused: false,
+                        };
+                        wasm_bindgen_futures::spawn_local(feeder.feed_tiers(tiers));
                     }
-                    CompactEvent::TierReady { index, tier } => {
-                        let n = tier.count();
-                        for mut gaussians in tier.batches(BATCH_SPLATS) {
-                            if transform != glam::Mat4::IDENTITY {
-                                gaussamer_io::apply_transform(&mut gaussians, &transform);
-                            }
-                            let max_wait = if viewer_paused {
-                                Duration::ZERO
-                            } else {
-                                MAX_WAIT
-                            };
-                            viewer_paused = !viewer_caught_up(&pending_for_task, max_wait).await;
-                            if first_renderable_logged {
-                                pending_for_task.push(SceneOp::AppendTier(gaussians));
-                                continue;
-                            }
-                            first_renderable_logged = true;
-                            log(&format!(
-                                "gaussamer-web: io.first_renderable_ms={:.1} progressive.tier0_splats={n} of {num_points} pre_viewer_ms={:.1}",
-                                fetch_start.elapsed().as_secs_f64() * 1e3,
-                                start.elapsed().as_secs_f64() * 1e3,
-                            ));
-                            pending_for_task.push(SceneOp::ReplaceWithCapacity {
-                                gaussians,
-                                capacity: num_points,
-                            });
-                        }
-                        log(&format!(
-                            "gaussamer-web: progressive.tier{index}_ms={:.1} tier_splats={n}",
-                            fetch_start.elapsed().as_secs_f64() * 1e3,
-                        ));
-                    }
+                    TierPiece::Bytes {
+                        index,
+                        bytes,
+                        is_last,
+                    } => jobs[index].push(bytes, is_last),
                 }
             }
         }
-        let done_ms = fetch_start.elapsed().as_secs_f64() * 1e3;
         vor::record_io(fetch_start.elapsed().as_nanos() as u64, bytes_received);
-        log(&format!("gaussamer-web: progressive.done_ms={done_ms:.1}"));
     });
 
     let io = IoTimings::new();

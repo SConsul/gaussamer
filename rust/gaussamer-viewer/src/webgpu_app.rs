@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
-use web_time::Instant;
+use web_time::{Duration, Instant};
 
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiState;
@@ -1246,6 +1246,9 @@ fn replace_scene(state: &mut State, new_gaussians: Gaussians, start: Instant) {
     ));
 }
 
+/// Time per frame for applying queued scene updates. The last one may overrun it.
+const SCENE_UPDATE_BUDGET: Duration = Duration::from_millis(4);
+
 fn redraw(state: &mut State) {
     let frame_start = Instant::now();
 
@@ -1264,8 +1267,9 @@ fn redraw(state: &mut State) {
     // its present interval carries GPU-upload cost, so the adaptive controller
     // must exclude it and restart its warmup window.
     let mut resources_changed = false;
-    if let Some(channel) = state.pending_scene.as_ref()
-        && let Some(op) = channel.take()
+    let updates_start = Instant::now();
+    while updates_start.elapsed() < SCENE_UPDATE_BUDGET
+        && let Some(op) = state.pending_scene.as_ref().and_then(SceneUpdate::take)
     {
         resources_changed = true;
         let t = Instant::now();
