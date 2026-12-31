@@ -40,8 +40,12 @@ cudarc = { version = "0.19", default-features = false, features = [
   "nvrtc",
   "std",
 ] }
-egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
-egui-wgpu = "0.38"
+egui = { version = "0.38", features = ["default_fonts"] }
+# The default features without `wgpu/webgl`, a whole second backend in the web build.
+egui-wgpu = { version = "0.38", default-features = false, features = [
+  "fragile-send-sync-non-atomic-wasm",
+  "macos-window-resize-jitter-fix",
+] }
 egui-winit = { version = "0.38", default-features = false, features = [
   "links",
 ] }

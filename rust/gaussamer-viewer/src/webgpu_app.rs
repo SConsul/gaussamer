@@ -26,6 +26,7 @@ use crate::scene_update::{SceneOp, SceneUpdate};
 
 mod adaptive_lod;
 mod axis_indicator;
+mod fonts;
 mod touch;
 
 use adaptive_lod::AdaptiveLod;
@@ -786,6 +787,7 @@ async fn build_state(
     }
 
     let egui_ctx = egui::Context::default();
+    egui_ctx.set_fonts(fonts::with_symbols());
     let egui_state = EguiState::new(
         egui_ctx.clone(),
         egui::ViewportId::ROOT,
@@ -1837,7 +1839,7 @@ fn hud_stats(ui: &mut egui::Ui, state: &State, frame_ms: f64) {
 /// Keyboard and mouse help, left out when it would overlap the stats.
 fn hud_key_hints(ui: &mut egui::Ui) {
     let hints = egui::WidgetText::from(
-        "TAB · WASD/QE move · IJKLUO rotate · R spin · ⌃⇧C frame · right-drag pan · 2×click reset",
+        "TAB · WASD/QE move · IJKLUO rotate · R spin · Ctrl+⇧C frame · right-drag pan · 2×click reset",
     )
     .into_galley(
         ui,
