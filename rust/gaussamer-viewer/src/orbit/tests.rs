@@ -1,4 +1,5 @@
 use super::Orbit;
+use gaussamer_render::Bbox;
 use glam::{Vec2, Vec3};
 
 const LANDSCAPE: Vec2 = Vec2::new(1920.0, 1080.0);
@@ -51,4 +52,17 @@ fn pinched_point_stays_between_the_fingers() {
             assert_pinched_point_follows(from, Vec2::new(300.0, 800.0), zoom, viewport);
         }
     }
+}
+
+#[test]
+fn splats_close_to_a_camera_inside_the_scene_are_visible() {
+    let bbox = Bbox {
+        max: Vec3::splat(50.0),
+        min: Vec3::splat(-50.0),
+    };
+    let orbit = Orbit::from_bbox(&bbox, None);
+    let camera = orbit.camera(1.0);
+    let forward = (orbit.target - camera.eye).normalize();
+    let splat = camera.eye + forward * bbox.diag() * 0.002;
+    assert!(camera.view_proj().project_point3(splat).z > 0.0);
 }
