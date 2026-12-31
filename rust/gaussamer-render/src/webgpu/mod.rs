@@ -7,17 +7,21 @@ use wgpu::util::DeviceExt;
 
 pub use wgpu::Color;
 
+pub use self::compact::{
+    CODEBOOK_WORDS, CompactBatch, CompactScene, CompactSplat, CompactTier, SH_ROW_WORDS,
+};
 pub use self::prefix_lod::PrefixLodParams;
 #[cfg(target_arch = "wasm32")]
 use self::upload::write_in_pieces;
 use crate::camera::{Bbox, Camera};
 #[cfg(target_arch = "wasm32")]
-use crate::packing::{GaussianGpu, SH_REST_U8_WORDS_PER_SPLAT, pack_sh_rest_u8};
+use crate::packing::GaussianGpu;
 use crate::packing::{
     SH_REST_PAIRS_PER_SPLAT, SplatsCameraUbo, build_per_splat_arrays, depth_key_range,
     pack_sh_rest_f16,
 };
 
+mod compact;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_timing;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,7 +29,6 @@ mod lod;
 #[cfg(not(target_arch = "wasm32"))]
 mod occlusion;
 mod prefix_lod;
-#[cfg(target_arch = "wasm32")]
 mod upload;
 // GPU radix sort: `gaussamer_gpu_sort`, written in-tree, used on every target.
 // It stays out of the inter-workgroup decoupled-lookback trap that hangs
@@ -96,6 +99,8 @@ pub struct Renderer {
     queue: wgpu::Queue,
     splats_layout: wgpu::BindGroupLayout,
     splats_pipeline: wgpu::RenderPipeline,
+    /// Compiled on first use, so that other scenes do not wait for it.
+    compact_pipelines: std::cell::OnceCell<compact::CompactPipelines>,
 }
 
 /// Whether a GPU-path toggle is enabled — true unless the var is set to `"0"`.
@@ -181,7 +186,51 @@ pub struct ProfileCounters {
     pub drawn_far: u32,
 }
 
+/// How the splats of a scene are packed.
+#[derive(Clone, Copy)]
+enum SplatLayout {
+    /// `layout_compact.wgsl`
+    Compact,
+    /// `layout_full.wgsl`
+    Full,
+}
+
+impl SplatLayout {
+    const fn cull_shader(self) -> &'static str {
+        match self {
+            Self::Compact => concat!(
+                include_str!("shaders/layout_compact.wgsl"),
+                include_str!("shaders/cull_proxy_compact.wgsl"),
+                include_str!("shaders/projection.wgsl"),
+                include_str!("shaders/gpu_cull.wgsl"),
+            ),
+            Self::Full => concat!(
+                include_str!("shaders/layout_full.wgsl"),
+                include_str!("shaders/cull_proxy_full.wgsl"),
+                include_str!("shaders/projection.wgsl"),
+                include_str!("shaders/gpu_cull.wgsl"),
+            ),
+        }
+    }
+
+    const fn splats_shader(self) -> &'static str {
+        match self {
+            Self::Compact => concat!(
+                include_str!("shaders/layout_compact.wgsl"),
+                include_str!("shaders/sh_compact.wgsl"),
+                include_str!("shaders/splats.wgsl"),
+            ),
+            Self::Full => concat!(
+                include_str!("shaders/layout_full.wgsl"),
+                include_str!("shaders/sh_full.wgsl"),
+                include_str!("shaders/splats.wgsl"),
+            ),
+        }
+    }
+}
+
 pub struct SplatsResources {
+    layout: SplatLayout,
     bind_group: wgpu::BindGroup,
     count: u32,
     /// Per-splat `(world_radius_max, sigmoid_opacity)`. Arc-wrapped so the
@@ -197,15 +246,12 @@ pub struct SplatsResources {
     /// rayon workers.
     positions: Arc<Vec<Vec3>>,
     /// The few positions that `robust_bbox` depends on, so that the CPU need not keep them all.
-    #[cfg(target_arch = "wasm32")]
     bbox_sample: Vec<Vec3>,
     /// Robust (2nd/98th-percentile) scene bbox, kept for per-frame depth-key
     /// normalization. Trimming outliers concentrates the 16-bit depth-key
     /// resolution on the geometry the camera actually orbits.
     robust_bbox: Bbox,
     sh_degree: u8,
-    /// `sh_rest_buf` is in the layout of `pack_sh_rest_u8`, not `pack_sh_rest_f16`.
-    sh_rest_8bit: bool,
     sh_rest_buf: wgpu::Buffer,
     /// Inverse of the scene rotation that was baked into positions+rotations
     /// at load time. The VS multiplies `view_dir` by this before SH evaluation
@@ -271,7 +317,9 @@ struct GpuCullStuff {
     /// Per-splat `(world_radius_max, sigmoid_opacity)` on the GPU, COPY_DST so
     /// the progressive [`Renderer::append_tier`] can write appended tiers into
     /// the tail.
-    cull_proxy_buf: wgpu::Buffer,
+    ///
+    /// `None` for [`SplatLayout::Compact`], whose cull reads the splats.
+    cull_proxy_buf: Option<wgpu::Buffer>,
     indirect_args_buf: wgpu::Buffer,
     /// 3×u32 `(workgroups_x, 1, 1)` written by `finalize` and consumed by
     /// the radix sort's histogram + scatter passes via
@@ -355,8 +403,15 @@ impl SplatsResources {
         self.count
     }
 
+    /// Accounts for `positions`, which start at splat `first` of a scene of `capacity`, in the
+    /// range of the depth keys.
+    fn extend_bbox(&mut self, positions: &[Vec3], first: usize, capacity: usize) {
+        self.bbox_sample
+            .extend(sample_for_bbox(positions, first, capacity));
+        self.robust_bbox = Bbox::from_positions_robust(&self.bbox_sample);
+    }
+
     /// Number of splats the GPU buffers have room for.
-    #[cfg(target_arch = "wasm32")]
     fn capacity(&self) -> usize {
         self.pos_buf.size() as usize / std::mem::size_of::<[f32; 3]>()
     }
@@ -429,6 +484,35 @@ impl Renderer {
     pub fn new() -> Self {
         let (device, queue) = create_default_device(None);
         Self::from_device(device, queue, HEADLESS_FORMAT)
+    }
+
+    fn compact_pipelines(&self) -> &compact::CompactPipelines {
+        self.compact_pipelines.get_or_init(|| {
+            compact::CompactPipelines::new(&self.device, &self.splats_layout, self.output_format)
+        })
+    }
+
+    fn splats_pipeline(&self, layout: SplatLayout) -> &wgpu::RenderPipeline {
+        match layout {
+            SplatLayout::Compact => &self.compact_pipelines().splats,
+            SplatLayout::Full => &self.splats_pipeline,
+        }
+    }
+
+    /// `buffers` are in binding order.
+    fn splats_bind_group(&self, buffers: [&wgpu::Buffer; 5]) -> wgpu::BindGroup {
+        let entries = (0..)
+            .zip(buffers)
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect::<Vec<_>>();
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("splats.bind_group"),
+            layout: &self.splats_layout,
+            entries: &entries,
+        })
     }
 
     pub const fn device(&self) -> &wgpu::Device {
@@ -525,7 +609,6 @@ impl Renderer {
             multiview_mask: None,
         });
 
-        let splats_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/splats.wgsl"));
         let splats_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("splats.bind_group_layout"),
             entries: &[
@@ -581,56 +664,12 @@ impl Renderer {
                 },
             ],
         });
-        let splats_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("splats.pipeline_layout"),
-                bind_group_layouts: &[Some(&splats_layout)],
-                immediate_size: 0,
-            });
-        let splats_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("splats"),
-            layout: Some(&splats_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &splats_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &splats_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: output_format_for_pipeline,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            cache: None,
-            multiview_mask: None,
-        });
+        let splats_pipeline = build_splats_pipeline(
+            &device,
+            &splats_layout,
+            output_format_for_pipeline,
+            SplatLayout::Full,
+        );
 
         let profile = device
             .features()
@@ -668,7 +707,8 @@ impl Renderer {
         let exact_reject = occlusion.is_none();
         #[cfg(target_arch = "wasm32")]
         let exact_reject = true;
-        let gpu_cull = gpu_cull_on.then(|| build_gpu_cull(&device, exact_reject));
+        let gpu_cull =
+            gpu_cull_on.then(|| build_gpu_cull(&device, exact_reject, SplatLayout::Full));
 
         // Tile-raster path. Composes on top of gpu-cull by consuming its
         // depth-sorted visible-splat list into a per-tile binning +
@@ -743,6 +783,7 @@ impl Renderer {
             queue,
             splats_layout,
             splats_pipeline,
+            compact_pipelines: std::cell::OnceCell::new(),
         }
     }
 
@@ -840,7 +881,6 @@ impl Renderer {
             ));
         }
         resources.sh_degree = sh_degree.get();
-        resources.sh_rest_8bit = false;
     }
 
     /// Build GPU buffers + the CPU-side state needed for per-frame sort/cull.
@@ -897,7 +937,7 @@ impl Renderer {
                 &ubo,
                 &gbuf,
                 &pos_buf,
-                &cpu_cull_proxy,
+                Some(&cpu_cull_proxy),
                 count as u32,
                 sort_stuff,
             )),
@@ -982,7 +1022,7 @@ impl Renderer {
                 [
                     &ubo,
                     &pos_buf,
-                    &cull_stuff.cull_proxy_buf,
+                    cull_stuff.cull_proxy_buf.as_ref().unwrap(),
                     &candidates.keys,
                     &candidates.values,
                     &candidates.args,
@@ -1037,6 +1077,7 @@ impl Renderer {
             .map(|sb| self.build_wasm_prepass(&ubo, &gbuf, &pos_buf, sb, &sh_rest_buf, count));
 
         SplatsResources {
+            layout: SplatLayout::Full,
             bind_group,
             count: count as u32,
             cpu_cull_proxy: Arc::new(cpu_cull_proxy),
@@ -1053,13 +1094,11 @@ impl Renderer {
             pos_buf,
             positions: Arc::new(gaussians.positions.clone()),
             prefix_lod: prefix_lod::PrefixLodParams::platform_default(),
-            #[cfg(target_arch = "wasm32")]
             bbox_sample: Vec::new(),
             robust_bbox: Bbox::from_positions_robust(&gaussians.positions),
             #[cfg(target_arch = "wasm32")]
             wasm_prepass,
             sh_degree: gaussians.sh_degree.get(),
-            sh_rest_8bit: false,
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
             sort_buf,
@@ -1163,11 +1202,11 @@ impl Renderer {
 
         let sh_rest_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splats.sh_rest.capacity"),
-            size: (capacity * SH_REST_U8_WORDS_PER_SPLAT * 4) as u64,
+            size: (capacity * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let sh_rest_packed = pack_sh_rest_u8(&first.sh_rest, first.sh_degree);
+        let sh_rest_packed = pack_sh_rest_f16(&first.sh_rest, n0, first.sh_degree);
         write_in_pieces(
             &self.queue,
             &sh_rest_buf,
@@ -1184,8 +1223,7 @@ impl Renderer {
 
         // Buffers are pre-sized to the full capacity, so the limits check uses
         // `capacity` (not `n0`): a later tier can't grow past it.
-        let gpu_ok =
-            gpu_cull_fits_limits(&self.device, capacity as u32, SH_REST_U8_WORDS_PER_SPLAT);
+        let gpu_ok = gpu_cull_fits_limits(&self.device, capacity as u32, SH_REST_PAIRS_PER_SPLAT);
         let gpu_sort_stuff = self
             .gpu_sorter
             .as_ref()
@@ -1199,7 +1237,7 @@ impl Renderer {
                 &ubo,
                 &gbuf,
                 &pos_buf,
-                &cpu_cull_proxy,
+                Some(&cpu_cull_proxy),
                 n0 as u32,
                 sort_stuff,
             )),
@@ -1258,6 +1296,7 @@ impl Renderer {
             (first.positions.clone(), cpu_cull_proxy)
         };
         SplatsResources {
+            layout: SplatLayout::Full,
             bbox_sample,
             bind_group,
             count: n0 as u32,
@@ -1272,7 +1311,6 @@ impl Renderer {
             robust_bbox,
             wasm_prepass,
             sh_degree: first.sh_degree.get(),
-            sh_rest_8bit: true,
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
             sort_buf,
@@ -1302,11 +1340,11 @@ impl Renderer {
             offset * std::mem::size_of::<[f32; 3]>(),
             bytemuck::cast_slice(&flatten_positions(&tier.positions)),
         );
-        let packed = pack_sh_rest_u8(&tier.sh_rest, tier.sh_degree);
+        let packed = pack_sh_rest_f16(&tier.sh_rest, tier.count(), tier.sh_degree);
         write_in_pieces(
             &self.queue,
             &resources.sh_rest_buf,
-            offset * SH_REST_U8_WORDS_PER_SPLAT * 4,
+            offset * SH_REST_PAIRS_PER_SPLAT * 4,
             bytemuck::cast_slice(&packed),
         );
         // The GPU cull reads the appended tier straight from `cull_proxy_buf`
@@ -1316,7 +1354,7 @@ impl Renderer {
         if let Some(cull_stuff) = resources.gpu_cull_stuff.as_ref() {
             write_in_pieces(
                 &self.queue,
-                &cull_stuff.cull_proxy_buf,
+                cull_stuff.cull_proxy_buf.as_ref().unwrap(),
                 offset * std::mem::size_of::<[f32; 2]>(),
                 bytemuck::cast_slice(&cull_proxy),
             );
@@ -1336,12 +1374,8 @@ impl Renderer {
         resources.count += tier.count() as u32;
         // Widen the depth-key range to cover the newly appended tier so its
         // splats don't all clamp to one 16-bit bucket.
-        resources.bbox_sample.extend(sample_for_bbox(
-            &tier.positions,
-            offset,
-            resources.capacity(),
-        ));
-        resources.robust_bbox = Bbox::from_positions_robust(&resources.bbox_sample);
+        let capacity = resources.capacity();
+        resources.extend_bbox(&tier.positions, offset, capacity);
     }
 
     /// Progressive incremental upload is a web path; see
@@ -1542,8 +1576,7 @@ impl Renderer {
             resources.foveated_strength,
             depth_min,
             depth_inv_range,
-        )
-        .with_sh_rest_8bit(resources.sh_rest_8bit);
+        );
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
         if let Some((keys, values)) = gpu_keys_values.as_ref() {
@@ -1649,7 +1682,10 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let run_gpu_cull = use_gpu_cull;
         if run_gpu_cull {
-            let cull = self.gpu_cull.as_ref().unwrap();
+            let cull = match resources.layout {
+                SplatLayout::Compact => &self.compact_pipelines().cull,
+                SplatLayout::Full => self.gpu_cull.as_ref().unwrap(),
+            };
             let stuff = resources.gpu_cull_stuff.as_ref().unwrap();
             let sort_stuff = resources.gpu_sort_stuff.as_ref().unwrap();
             let sorter = self.gpu_sorter.as_ref().unwrap();
@@ -1879,7 +1915,7 @@ impl Renderer {
                 pass.set_bind_group(0, &lod_stuff.splats_bind_group, &[]);
                 pass.draw_indirect(&lod_stuff.indirect_args_buf, 0);
             } else {
-                pass.set_pipeline(&self.splats_pipeline);
+                pass.set_pipeline(self.splats_pipeline(resources.layout));
                 pass.set_bind_group(0, &resources.bind_group, &[]);
                 if use_gpu_cull {
                     let stuff = resources.gpu_cull_stuff.as_ref().unwrap();
@@ -1918,7 +1954,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.splats_pipeline);
+            pass.set_pipeline(self.splats_pipeline(resources.layout));
             pass.set_bind_group(0, &resources.bind_group, &[]);
             let stuff = resources.gpu_cull_stuff.as_ref().unwrap();
             pass.draw_indirect(&stuff.indirect_args_buf, 0);
@@ -2086,8 +2122,7 @@ impl Renderer {
             resources.foveated_strength,
             depth_min,
             depth_inv_range,
-        )
-        .with_sh_rest_8bit(resources.sh_rest_8bit);
+        );
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
         // The GPU-cull path has no `sort_buf`; this diagnostic frame does its
@@ -2885,17 +2920,71 @@ fn build_profile_pipeline(
     ProfilePipeline { layout, pipeline }
 }
 
-fn build_gpu_cull(device: &wgpu::Device, exact_reject: bool) -> GpuCull {
+fn build_splats_pipeline(
+    device: &wgpu::Device,
+    splats_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    layout: SplatLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("splats"),
+        source: wgpu::ShaderSource::Wgsl(layout.splats_shader().into()),
+    });
+    let splats_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("splats.pipeline_layout"),
+        bind_group_layouts: &[Some(splats_layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("splats"),
+        layout: Some(&splats_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        cache: None,
+        multiview_mask: None,
+    })
+}
+
+fn build_gpu_cull(device: &wgpu::Device, exact_reject: bool, splat_layout: SplatLayout) -> GpuCull {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("gpu_cull"),
-        source: wgpu::ShaderSource::Wgsl(
-            concat!(
-                include_str!("shaders/projection.wgsl"),
-                "\n",
-                include_str!("shaders/gpu_cull.wgsl"),
-            )
-            .into(),
-        ),
+        source: wgpu::ShaderSource::Wgsl(splat_layout.cull_shader().into()),
     });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("gpu_cull.bind_group_layout"),
@@ -3049,20 +3138,23 @@ fn build_gpu_cull_stuff(
     ubo: &wgpu::Buffer,
     gbuf: &wgpu::Buffer,
     pos_buf: &wgpu::Buffer,
-    cpu_cull_proxy: &[[f32; 2]],
+    cpu_cull_proxy: Option<&[[f32; 2]]>,
     num_splats: u32,
     sort_stuff: &gaussamer_gpu_sort::SortBuffers,
 ) -> GpuCullStuff {
     let capacity = sort_stuff.capacity();
     // Sized to the sort capacity (≥ the full scene count) and COPY_DST so the
     // progressive `append_tier` can write appended tiers' proxies into the tail.
-    let cull_proxy_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("gpu_cull.cull_proxy"),
-        size: (capacity as u64) * std::mem::size_of::<[f32; 2]>() as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+    let cull_proxy_buf = cpu_cull_proxy.map(|cull_proxy| {
+        let buffer = create_buffer(
+            device,
+            "gpu_cull.cull_proxy",
+            capacity as usize * std::mem::size_of::<[f32; 2]>(),
+            wgpu::BufferUsages::STORAGE,
+        );
+        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(cull_proxy));
+        buffer
     });
-    queue.write_buffer(&cull_proxy_buf, 0, bytemuck::cast_slice(cpu_cull_proxy));
     // 4 × u32: vertex_count, instance_count, first_vertex, first_instance.
     // INDIRECT for `draw_indirect`, STORAGE for the cull shader's atomic
     // writes, COPY_DST not needed (init dispatch writes the whole struct).
@@ -3099,7 +3191,8 @@ fn build_gpu_cull_stuff(
         [
             ubo,
             pos_buf,
-            &cull_proxy_buf,
+            // The compact cull shader leaves this binding unused.
+            cull_proxy_buf.as_ref().unwrap_or(pos_buf),
             &sort_stuff.keys_a,
             &sort_stuff.values_a,
             &indirect_args_buf,
@@ -4313,7 +4406,6 @@ fn build_lod_stuff(
 /// f32 per splat (12 B/splat), read in WGSL as `array<f32>` via `pos_at`.
 /// The positions that [`Bbox::from_positions_robust`] would look at in the complete scene of
 /// `capacity` splats, out of a part of it that starts at splat `offset`.
-#[cfg(target_arch = "wasm32")]
 fn sample_for_bbox(
     positions: &[Vec3],
     offset: usize,
@@ -4322,6 +4414,20 @@ fn sample_for_bbox(
     let step = Bbox::robust_sample_step(capacity);
     let first = offset.next_multiple_of(step) - offset;
     positions.iter().skip(first).step_by(step).copied()
+}
+
+fn create_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: usize,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size as u64,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn flatten_positions(positions: &[Vec3]) -> Vec<[f32; 3]> {

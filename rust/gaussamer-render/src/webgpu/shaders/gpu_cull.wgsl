@@ -48,7 +48,6 @@ struct SortUniforms {
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> positions: array<f32>;
-@group(0) @binding(2) var<storage, read> cull_proxy: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(4) var<storage, read_write> values: array<u32>;
 @group(0) @binding(5) var<storage, read_write> indirect_args: IndirectArgs;
@@ -137,7 +136,7 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let proxy = cull_proxy[idx];
+    let proxy = cull_proxy_at(idx);
     let world_radius_max = proxy.x;
     let opacity = proxy.y;
 

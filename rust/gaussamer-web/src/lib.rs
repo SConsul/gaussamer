@@ -1,6 +1,7 @@
 #![cfg(target_arch = "wasm32")]
 
 mod background;
+mod compact;
 mod progressive;
 
 use gaussamer_viewer::IoTimings;

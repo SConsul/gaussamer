@@ -149,12 +149,13 @@ fn bind(
 impl Occlusion {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let module = |source: &str| {
+            let layout = include_str!("shaders/layout_full.wgsl");
             let projection = include_str!("shaders/projection.wgsl");
             let common = include_str!("shaders/occlusion_common.wgsl");
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("occlusion"),
                 source: wgpu::ShaderSource::Wgsl(
-                    format!("{projection}\n{common}\n{source}").into(),
+                    format!("{layout}\n{projection}\n{common}\n{source}").into(),
                 ),
             })
         };
