@@ -17,9 +17,14 @@ const MAX_WAIT: Duration = Duration::from_millis(200);
 const POLL_MS: i32 = 1;
 
 /// Lets the viewer upload queued batches, so that decoded splats do not pile up.
-async fn wait_for_viewer(scene_update: &SceneUpdate) {
+///
+/// Returns whether it caught up within `max_wait`.
+async fn viewer_caught_up(scene_update: &SceneUpdate, max_wait: Duration) -> bool {
     let start = Instant::now();
-    while scene_update.pending() >= MAX_PENDING && start.elapsed() < MAX_WAIT {
+    while scene_update.pending() >= MAX_PENDING {
+        if start.elapsed() >= max_wait {
+            return false;
+        }
         let timeout = js_sys::Promise::new(&mut |resolve, _reject| {
             web_sys::window()
                 .unwrap()
@@ -28,6 +33,7 @@ async fn wait_for_viewer(scene_update: &SceneUpdate) {
         });
         JsFuture::from(timeout).await.unwrap();
     }
+    true
 }
 
 /// Stream an importance-ordered progressive `NGPR` (`.pspz`) scene.
@@ -95,6 +101,7 @@ pub(super) async fn launch(
         let mut bytes_received: u64 = 0;
         let mut num_points: usize = 0;
         let mut first_renderable_logged = false;
+        let mut viewer_paused = false;
         while !decoder.is_done() {
             let chunk = match read_chunk(&reader, &mut scratch).await {
                 Ok(Some(c)) => c,
@@ -123,7 +130,12 @@ pub(super) async fn launch(
                             if transform != glam::Mat4::IDENTITY {
                                 gaussamer_io::apply_transform(&mut gaussians, &transform);
                             }
-                            wait_for_viewer(&pending_for_task).await;
+                            let max_wait = if viewer_paused {
+                                Duration::ZERO
+                            } else {
+                                MAX_WAIT
+                            };
+                            viewer_paused = !viewer_caught_up(&pending_for_task, max_wait).await;
                             if first_renderable_logged {
                                 pending_for_task.push(SceneOp::AppendTier(gaussians));
                                 continue;
