@@ -582,7 +582,7 @@ impl Renderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
                 cull_mode: None,
@@ -1842,7 +1842,7 @@ impl Renderer {
                     let stuff = resources.gpu_cull_stuff.as_ref().unwrap();
                     pass.draw_indirect(&stuff.indirect_args_buf, 0);
                 } else {
-                    pass.draw(0..6, 0..visible as u32);
+                    pass.draw(0..4, 0..visible as u32);
                 }
             }
         }
