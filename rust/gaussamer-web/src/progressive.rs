@@ -1,6 +1,8 @@
 //! Loading of progressive `.pspz` scenes.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -25,6 +27,8 @@ const MAX_AHEAD: usize = 3;
 /// Compressed bytes read ahead of the workers.
 const MAX_BACKLOG: usize = 16 << 20;
 const MAX_PENDING: usize = 4;
+/// Decompressed bytes held for the viewer, unless a single tier is larger.
+const MAX_DECOMPRESSED: usize = 64 << 20;
 /// The viewer stops drawing while its canvas is hidden, and loading must carry on without it.
 const MAX_WAIT: Duration = Duration::from_millis(200);
 const POLL_MS: i32 = 1;
@@ -59,6 +63,7 @@ fn ms_since(start: Instant) -> f64 {
 
 /// Hands decoded batches to the viewer in file order.
 struct Feeder {
+    decompressed: Rc<Cell<usize>>,
     fetch_start: Instant,
     has_started: bool,
     header: Arc<ProgHeader>,
@@ -125,6 +130,8 @@ impl Feeder {
                 }
                 self.push(op).await;
             }
+            let size = self.header.tiers[index].uncompressed_size;
+            self.decompressed.set(self.decompressed.get() - size);
             log(&format!(
                 "gaussamer-web: progressive.tier{index}_ms={:.1} tier_splats={count}",
                 ms_since(self.fetch_start),
@@ -253,6 +260,9 @@ pub(super) async fn launch(
         let mut scratch = Vec::with_capacity(1 << 16);
         let mut splitter = TierSplitter::new();
         let mut jobs = Vec::new();
+        let decompressed = Rc::new(Cell::new(0));
+        let mut sizes = Vec::new();
+        let mut started_tiers = 0;
         let backlog = Arc::new(AtomicUsize::new(0));
         let mut bytes_received = 0;
         while !splitter.is_done() {
@@ -280,6 +290,7 @@ pub(super) async fn launch(
                             ms_since(fetch_start),
                         ));
                         let header = Arc::new(header);
+                        sizes = header.tiers.iter().map(|t| t.uncompressed_size).collect();
                         let (tier_jobs, tiers) = (0..header.tiers.len())
                             .map(|index| {
                                 TierJob::new(Arc::clone(&header), index, Arc::clone(&backlog))
@@ -287,6 +298,7 @@ pub(super) async fn launch(
                             .unzip();
                         jobs = tier_jobs;
                         let feeder = Feeder {
+                            decompressed: Rc::clone(&decompressed),
                             fetch_start,
                             has_started: false,
                             header,
@@ -300,7 +312,19 @@ pub(super) async fn launch(
                         index,
                         bytes,
                         is_last,
-                    } => jobs[index].push(bytes, is_last),
+                    } => {
+                        if index == started_tiers {
+                            let size: usize = sizes[index];
+                            while decompressed.get() > 0
+                                && decompressed.get() + size > MAX_DECOMPRESSED
+                            {
+                                sleep(POLL_MS).await;
+                            }
+                            decompressed.set(decompressed.get() + size);
+                            started_tiers += 1;
+                        }
+                        jobs[index].push(bytes, is_last);
+                    }
                 }
             }
         }
