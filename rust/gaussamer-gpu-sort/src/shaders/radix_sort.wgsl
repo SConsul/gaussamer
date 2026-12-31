@@ -12,7 +12,7 @@
 //      (block_scan and bin_scan are both correctness-first / serial-per-bin; the
 //       parallel-scan optimization is a future PR.)
 //   4. `scatter`         — each block reads its keys+values into shared memory,
-//                          does an 8-iteration 1-bit-radix stable local sort,
+//                          does a 4-iteration 2-bit-radix stable local sort,
 //                          then writes each key to its globally-correct position:
 //                            global_pos = bin_offsets[digit]
 //                                       + block_hist[block][digit]
@@ -182,11 +182,8 @@ fn bin_scan(@builtin(local_invocation_id) lid: vec3<u32>) {
 // ---------------------------------------------------------------- scatter
 // Each workgroup processes BLOCK_KEYS keys. Pulls keys+values into shared
 // memory (padding with 0xFFFFFFFF for out-of-range positions so they sort to
-// the high end), computes the per-block 256-bin histogram + its exclusive
-// scan locally (digit_starts), then performs a stable in-block sort by the
-// active 8-bit digit via 8 iterations of 1-bit radix split. Each iteration
-// is a parallel exclusive scan of the bit-array followed by a scatter that
-// writes 0-bit keys to the front and 1-bit keys to the back.
+// the high end), then performs a stable in-block sort by the
+// active 8-bit digit via 4 iterations of a 2-bit radix split.
 //
 // After the local sort, sort_keys[local_pos] is in stable digit order. The
 // final write computes each key's global position as:
@@ -195,11 +192,21 @@ fn bin_scan(@builtin(local_invocation_id) lid: vec3<u32>) {
 
 var<workgroup> sort_keys: array<u32, BLOCK_KEYS>;
 var<workgroup> sort_values: array<u32, BLOCK_KEYS>;
-var<workgroup> bit_scan: array<u32, BLOCK_KEYS>;
-var<workgroup> thread_sums: array<u32, BLOCK_SIZE>;
-var<workgroup> local_hist: array<atomic<u32>, RADIX_BINS>;
+var<workgroup> thread_counts: array<vec2<u32>, BLOCK_SIZE>;
+var<workgroup> row_counts: array<vec2<u32>, 16>;
 var<workgroup> digit_starts: array<u32, RADIX_BINS>;
-var<workgroup> total_ones: u32;
+
+const ROW: u32 = 16u;
+
+// Four 16-bit counters, one per value of a crumb (2 bits).
+fn one_hot(crumb: u32) -> vec2<u32> {
+    let count = 1u << (16u * (crumb & 1u));
+    return select(vec2<u32>(count, 0u), vec2<u32>(0u, count), crumb >= 2u);
+}
+
+fn count_of(counts: vec2<u32>, crumb: u32) -> u32 {
+    return (counts[crumb >> 1u] >> (16u * (crumb & 1u))) & 0xFFFFu;
+}
 
 @compute @workgroup_size(BLOCK_SIZE)
 fn scatter(
@@ -228,126 +235,66 @@ fn scatter(
     }
     workgroupBarrier();
 
-    // 2. Local histogram of digits, all in shared memory.
-    atomicStore(&local_hist[tid], 0u);
-    workgroupBarrier();
+    // 2. Stable local sort by the digit, two bits at a time.
+    for (var shift = SHIFT; shift < SHIFT + 8u; shift = shift + 2u) {
+        // Ranks among the owned keys of the same crumb, as counts packed by `one_hot`.
+        var keys: array<u32, KEYS_PER_THREAD>;
+        var values: array<u32, KEYS_PER_THREAD>;
+        var ranks: array<vec2<u32>, KEYS_PER_THREAD>;
+        var counts = vec2<u32>(0u);
+        for (var i = 0u; i < KEYS_PER_THREAD; i = i + 1u) {
+            let pos = tid * KEYS_PER_THREAD + i;
+            keys[i] = sort_keys[pos];
+            values[i] = sort_values[pos];
+            ranks[i] = counts;
+            counts += one_hot((keys[i] >> shift) & 3u);
+        }
+        thread_counts[tid] = counts;
+        workgroupBarrier();
 
+        // Exclusive scan over the threads: within rows of 16, then over the rows.
+        let row = tid / ROW;
+        var before = vec2<u32>(0u);
+        for (var t = row * ROW; t < tid; t = t + 1u) {
+            before += thread_counts[t];
+        }
+        if (tid % ROW == ROW - 1u) {
+            row_counts[row] = before + counts;
+        }
+        workgroupBarrier();
+        var totals = vec2<u32>(0u);
+        for (var r = 0u; r < BLOCK_SIZE / ROW; r = r + 1u) {
+            if (r == row) {
+                before += totals;
+            }
+            totals += row_counts[r];
+        }
+
+        // Where each crumb starts: keys of smaller crumbs come first.
+        let zeros = totals.x & 0xFFFFu;
+        let ones = totals.x >> 16u;
+        let twos = totals.y & 0xFFFFu;
+        let starts = vec4<u32>(0u, zeros, zeros + ones, zeros + ones + twos);
+        for (var i = 0u; i < KEYS_PER_THREAD; i = i + 1u) {
+            let crumb = (keys[i] >> shift) & 3u;
+            let pos = starts[crumb] + count_of(before + ranks[i], crumb);
+            sort_keys[pos] = keys[i];
+            sort_values[pos] = values[i];
+        }
+        workgroupBarrier();
+    }
+
+    // 3. Digits are contiguous now, so each one starts where its predecessor differs.
     for (var i = 0u; i < KEYS_PER_THREAD; i = i + 1u) {
         let pos = tid * KEYS_PER_THREAD + i;
         let digit = (sort_keys[pos] >> SHIFT) & 0xFFu;
-        atomicAdd(&local_hist[digit], 1u);
+        if (pos == 0u || ((sort_keys[max(pos, 1u) - 1u] >> SHIFT) & 0xFFu) != digit) {
+            digit_starts[digit] = pos;
+        }
     }
     workgroupBarrier();
 
-    // 3. Exclusive scan local_hist → digit_starts[256] (Hillis-Steele).
-    digit_starts[tid] = atomicLoad(&local_hist[tid]);
-    workgroupBarrier();
-
-    var hs_offset: u32 = 1u;
-    while (hs_offset < RADIX_BINS) {
-        let v_self = digit_starts[tid];
-        var v_left: u32 = 0u;
-        if (tid >= hs_offset) {
-            v_left = digit_starts[tid - hs_offset];
-        }
-        workgroupBarrier();
-        digit_starts[tid] = v_self + v_left;
-        workgroupBarrier();
-        hs_offset = hs_offset * 2u;
-    }
-    var dstart_excl: u32 = 0u;
-    if (tid > 0u) {
-        dstart_excl = digit_starts[tid - 1u];
-    }
-    workgroupBarrier();
-    digit_starts[tid] = dstart_excl;
-    workgroupBarrier();
-
-    // 4. 8-iteration 1-bit local sort. Stable: each 1-bit split is a stable
-    //    partition (0-keys preserve relative order, 1-keys preserve relative
-    //    order), and composing 8 of them gives a stable 8-bit-digit sort.
-    for (var bit_idx = 0u; bit_idx < 8u; bit_idx = bit_idx + 1u) {
-        // 4a. Stamp bit-value for each owned position.
-        for (var i = 0u; i < KEYS_PER_THREAD; i = i + 1u) {
-            let pos = tid * KEYS_PER_THREAD + i;
-            let bit_val = (sort_keys[pos] >> (SHIFT + bit_idx)) & 1u;
-            bit_scan[pos] = bit_val;
-        }
-        workgroupBarrier();
-
-        // 4b. Block-wide exclusive scan of bit_scan[0..BLOCK_KEYS).
-        //     Phase 1: per-thread serial scan over its KEYS_PER_THREAD stripe.
-        var per_thread_sum: u32 = 0u;
-        for (var i = 0u; i < KEYS_PER_THREAD; i = i + 1u) {
-            let pos = tid * KEYS_PER_THREAD + i;
-            let v = bit_scan[pos];
-            bit_scan[pos] = per_thread_sum;
-            per_thread_sum = per_thread_sum + v;
-        }
-        workgroupBarrier();
-
-        // Phase 2: cross-thread Hillis-Steele over per-thread sums.
-        thread_sums[tid] = per_thread_sum;
-        workgroupBarrier();
-
-        var ts_offset: u32 = 1u;
-        while (ts_offset < BLOCK_SIZE) {
-            let v_self = thread_sums[tid];
-            var v_left: u32 = 0u;
-            if (tid >= ts_offset) {
-                v_left = thread_sums[tid - ts_offset];
-            }
-            workgroupBarrier();
-            thread_sums[tid] = v_self + v_left;
-            workgroupBarrier();
-            ts_offset = ts_offset * 2u;
-        }
-        // thread_sums[tid] is now the inclusive prefix sum at thread tid.
-        if (tid == BLOCK_SIZE - 1u) {
-            total_ones = thread_sums[BLOCK_SIZE - 1u];
-        }
-
-        var prev_thread_sum: u32 = 0u;
-        if (tid > 0u) {
-            prev_thread_sum = thread_sums[tid - 1u];
-        }
-        workgroupBarrier();
-
-        // Phase 3: add per-thread prefix back into the owned stripe.
-        for (var i = 0u; i < KEYS_PER_THREAD; i = i + 1u) {
-            let pos = tid * KEYS_PER_THREAD + i;
-            bit_scan[pos] = bit_scan[pos] + prev_thread_sum;
-        }
-        workgroupBarrier();
-
-        // 4c. Compute new positions and stage keys+values in registers.
-        let total_zeros = BLOCK_KEYS - total_ones;
-        var my_keys: array<u32, KEYS_PER_THREAD>;
-        var my_values: array<u32, KEYS_PER_THREAD>;
-        var my_new_pos: array<u32, KEYS_PER_THREAD>;
-        for (var i = 0u; i < KEYS_PER_THREAD; i = i + 1u) {
-            let pos = tid * KEYS_PER_THREAD + i;
-            my_keys[i] = sort_keys[pos];
-            my_values[i] = sort_values[pos];
-            let bit_val = (my_keys[i] >> (SHIFT + bit_idx)) & 1u;
-            let ones_before = bit_scan[pos];
-            if (bit_val == 0u) {
-                my_new_pos[i] = pos - ones_before;
-            } else {
-                my_new_pos[i] = total_zeros + ones_before;
-            }
-        }
-        workgroupBarrier();
-
-        // 4d. Write to new positions.
-        for (var i = 0u; i < KEYS_PER_THREAD; i = i + 1u) {
-            sort_keys[my_new_pos[i]] = my_keys[i];
-            sort_values[my_new_pos[i]] = my_values[i];
-        }
-        workgroupBarrier();
-    }
-
-    // 5. Write to global, using the stable in-block order produced by step 4.
+    // 4. Write to global, using the stable in-block order produced by step 2.
     for (var i = 0u; i < KEYS_PER_THREAD; i = i + 1u) {
         let pos = tid * KEYS_PER_THREAD + i;
         let key = sort_keys[pos];
