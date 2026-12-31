@@ -12,10 +12,6 @@ struct Camera {
     screen_to_view: vec2<f32>,
     sh_degree: u32,
     foveated_strength: f32,
-    depth_key_min: f32,
-    depth_key_inv_range: f32,
-    // 1 when `sh_rest` holds 12 words of 8-bit coefficients per splat, else 23 words of f16 pairs.
-    sh_rest_8bit: u32,
 };
 
 // 24 B/splat: f16 pairs. Positions split into their own 12 B/splat
@@ -79,8 +75,8 @@ fn g_sh_dc(g: GaussianGpu) -> vec3<f32> {
     return vec3<f32>(rg.x, rg.y, unpack2x16float(g.sh_dc_b).x);
 }
 
-fn shc(splat: u32, k: u32) -> f32 {
-    let pair = unpack2x16float(sh_rest[splat * 23u + (k >> 1u)]);
+fn shc(base: u32, k: u32) -> f32 {
+    let pair = unpack2x16float(sh_rest[base + (k >> 1u)]);
     return select(pair.x, pair.y, (k & 1u) == 1u);
 }
 
@@ -111,70 +107,16 @@ const SH_C3_4: f32 = -0.4570458;
 const SH_C3_5: f32 =  1.4453057;
 const SH_C3_6: f32 = -0.5900436;
 
-// Sum of `weights[i]` times the RGB coefficient `i` of four consecutive ones, stored as 12 bytes.
-fn sh_rest_group(first_word: u32, weights: vec4<f32>) -> vec3<f32> {
-    let a = unpack4x8unorm(sh_rest[first_word]) * 255.0 - 128.0;
-    let b = unpack4x8unorm(sh_rest[first_word + 1u]) * 255.0 - 128.0;
-    let c = unpack4x8unorm(sh_rest[first_word + 2u]) * 255.0 - 128.0;
-    let sum = weights.x * a.xyz
-        + weights.y * vec3<f32>(a.w, b.xy)
-        + weights.z * vec3<f32>(b.zw, c.x)
-        + weights.w * c.yzw;
-    return sum / 128.0;
-}
-
-// `eval_sh` for 8-bit coefficients. Degree 1 needs one group of words, degree 2 two, degree 3 four.
-fn eval_sh_8bit(dir: vec3<f32>, dc: vec3<f32>, splat: u32, degree: u32) -> vec3<f32> {
-    let x = dir.x;
-    let y = dir.y;
-    let z = dir.z;
-    let xx = x * x;
-    let yy = y * y;
-    let zz = z * z;
-    let base = splat * 12u;
-    var color = SH_C0 * dc;
-    if degree >= 1u {
-        let weight3 = select(0.0, SH_C2_0 * x * y, degree >= 2u);
-        color += sh_rest_group(base, vec4<f32>(vec3<f32>(-y, z, -x) * SH_C1, weight3));
-    }
-    if degree >= 2u {
-        color += sh_rest_group(base + 3u, vec4<f32>(
-            SH_C2_1 * y * z,
-            SH_C2_2 * (2.0 * zz - xx - yy),
-            SH_C2_3 * x * z,
-            SH_C2_4 * (xx - yy),
-        ));
-    }
-    if degree >= 3u {
-        color += sh_rest_group(base + 6u, vec4<f32>(
-            SH_C3_0 * y * (3.0 * xx - yy),
-            SH_C3_1 * x * y * z,
-            SH_C3_2 * y * (4.0 * zz - xx - yy),
-            SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy),
-        ));
-        color += sh_rest_group(base + 9u, vec4<f32>(
-            SH_C3_4 * x * (4.0 * zz - xx - yy),
-            SH_C3_5 * z * (xx - yy),
-            SH_C3_6 * x * (xx - 3.0 * yy),
-            0.0,
-        ));
-    }
-    return max(color + vec3<f32>(0.5), vec3<f32>(0.0));
-}
-
-fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, splat: u32, degree: u32) -> vec3<f32> {
-    if camera.sh_rest_8bit != 0u {
-        return eval_sh_8bit(dir, dc, splat, degree);
-    }
+fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, base: u32, degree: u32) -> vec3<f32> {
     let x = dir.x;
     let y = dir.y;
     let z = dir.z;
     var color = SH_C0 * dc;
 
     if degree >= 1u {
-        let r1 = vec3<f32>(shc(splat, 0u), shc(splat, 1u), shc(splat, 2u));
-        let g1 = vec3<f32>(shc(splat, 15u), shc(splat, 16u), shc(splat, 17u));
-        let b1 = vec3<f32>(shc(splat, 30u), shc(splat, 31u), shc(splat, 32u));
+        let r1 = vec3<f32>(shc(base, 0u), shc(base, 1u), shc(base, 2u));
+        let g1 = vec3<f32>(shc(base, 15u), shc(base, 16u), shc(base, 17u));
+        let b1 = vec3<f32>(shc(base, 30u), shc(base, 31u), shc(base, 32u));
         let basis = vec3<f32>(-y, z, -x) * SH_C1;
         color.r += dot(basis, r1);
         color.g += dot(basis, g1);
@@ -195,9 +137,9 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, splat: u32, degree: u32) -> vec3<f32> 
             SH_C2_4 * (xx - yy),
         );
         for (var i = 0u; i < 5u; i = i + 1u) {
-            color.r += basis2[i] * shc(splat, 3u + i);
-            color.g += basis2[i] * shc(splat, 18u + i);
-            color.b += basis2[i] * shc(splat, 33u + i);
+            color.r += basis2[i] * shc(base, 3u + i);
+            color.g += basis2[i] * shc(base, 18u + i);
+            color.b += basis2[i] * shc(base, 33u + i);
         }
     }
     if degree >= 3u {
@@ -214,9 +156,9 @@ fn eval_sh(dir: vec3<f32>, dc: vec3<f32>, splat: u32, degree: u32) -> vec3<f32> 
             SH_C3_6 * x * (xx - 3.0 * yy),
         );
         for (var i = 0u; i < 7u; i = i + 1u) {
-            color.r += basis3[i] * shc(splat, 8u + i);
-            color.g += basis3[i] * shc(splat, 23u + i);
-            color.b += basis3[i] * shc(splat, 38u + i);
+            color.r += basis3[i] * shc(base, 8u + i);
+            color.g += basis3[i] * shc(base, 23u + i);
+            color.b += basis3[i] * shc(base, 38u + i);
         }
     }
     return max(color + vec3<f32>(0.5), vec3<f32>(0.0));
@@ -322,6 +264,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    let sh_base = g_idx * 23u;
     let far = clip_center.w > 30.0;
     let sh_cap_med = select(camera.sh_degree, min(camera.sh_degree, 2u), radius_px < 12.0);
     let sh_cap_small = select(sh_cap_med, min(sh_cap_med, 1u), radius_px < 6.0 || far);
@@ -337,7 +280,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     out.clip_center = clip_center;
     out.conic = conic;
     out.opacity = opacity;
-    out.color = eval_sh(view_dir, g_sh_dc(g), g_idx, sh_degree_lod);
+    out.color = eval_sh(view_dir, g_sh_dc(g), sh_base, sh_degree_lod);
     out.radius_px = radius_px;
     out.radius_ndc = radius_ndc;
     out.alpha_norm = vec2<f32>(alpha_floor, 1.0 / max(1.0 - alpha_floor, 1e-6));

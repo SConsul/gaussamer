@@ -51,9 +51,8 @@ pub(crate) struct SplatsCameraUbo {
     /// [`normalized_depth_key`] on the CPU.
     depth_key_min: f32,
     depth_key_inv_range: f32,
-    sh_rest_8bit: u32,
     // Pad the uniform to a 16-byte multiple (256 B).
-    _pad: f32,
+    _pad: [f32; 2],
 }
 
 impl SplatsCameraUbo {
@@ -84,16 +83,8 @@ impl SplatsCameraUbo {
             foveated_strength,
             depth_key_min,
             depth_key_inv_range,
-            sh_rest_8bit: 0,
-            _pad: 0.0,
+            _pad: [0.0; 2],
         }
-    }
-
-    /// Selects between the layouts of [`pack_sh_rest_u8`] and [`pack_sh_rest_f16`].
-    #[cfg(feature = "wgpu")]
-    pub(crate) const fn with_sh_rest_8bit(mut self, sh_rest_8bit: bool) -> Self {
-        self.sh_rest_8bit = sh_rest_8bit as u32;
-        self
     }
 }
 
@@ -164,42 +155,6 @@ pub(crate) fn depth_key_range(view: Mat4, bbox: &Bbox) -> (f32, f32) {
     (min_view_z, 1.0 / (max_view_z - min_view_z))
 }
 
-/// Number of `u32` words of one splat in [`pack_sh_rest_u8`]: 45 coefficients, then 3 spare bytes.
-#[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) const SH_REST_U8_WORDS_PER_SPLAT: usize = 12;
-
-/// Pack the SH-rest coefficients in 8 bits, the exact precision they have in `.pspz` files.
-///
-/// The three channels of a coefficient are adjacent, so that the shader reads only the leading
-/// words of a splat for a lower degree.
-#[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) fn pack_sh_rest_u8(sh_rest: &[f32], degree: gaussamer_types::ShDegree) -> Vec<u32> {
-    const PER_CHANNEL: usize = 15;
-    use rayon::prelude::*;
-    let rest_per = degree.rest_floats_per_gaussian();
-    if rest_per == 0 {
-        return vec![0u32];
-    }
-    assert_eq!(rest_per, 45, "only SH-0 and SH-3 corpora are supported");
-    sh_rest
-        .par_chunks_exact(rest_per)
-        .flat_map_iter(|coeffs| {
-            (0..SH_REST_U8_WORDS_PER_SPLAT).map(move |word| {
-                (0..4).rev().fold(0, |bits, byte| {
-                    let slot = 4 * word + byte;
-                    let (i, channel) = (slot / 3, slot % 3);
-                    let quantized = if i < PER_CHANNEL {
-                        (coeffs[channel * PER_CHANNEL + i] * 128.0 + 128.0).round()
-                    } else {
-                        0.0
-                    };
-                    (bits << 8) | quantized.clamp(0.0, 255.0) as u32
-                })
-            })
-        })
-        .collect()
-}
-
 /// Number of `u32` words a single splat's SH-3 rest occupies once packed as
 /// f16 pairs: 45 coefficients → 23 words (the 46th f16 slot is unused).
 pub(crate) const SH_REST_PAIRS_PER_SPLAT: usize = 23;
@@ -240,25 +195,4 @@ pub(crate) fn pack_sh_rest_f16(
             })
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use gaussamer_types::ShDegree;
-
-    use super::{SH_REST_U8_WORDS_PER_SPLAT, pack_sh_rest_u8};
-
-    #[test]
-    fn sh_rest_u8_keeps_every_8bit_value() {
-        let bytes: Vec<u8> = (0..45 * 256).map(|i| (i % 256) as u8).collect();
-        let sh_rest: Vec<f32> = bytes.iter().map(|&b| (b as f32 - 128.0) / 128.0).collect();
-        let words = pack_sh_rest_u8(&sh_rest, ShDegree::new(3));
-        assert_eq!(words.len(), 256 * SH_REST_U8_WORDS_PER_SPLAT);
-        for (i, &byte) in bytes.iter().enumerate() {
-            let (splat, k) = (i / 45, i % 45);
-            let slot = k % 15 * 3 + k / 15;
-            let word = words[splat * SH_REST_U8_WORDS_PER_SPLAT + slot / 4];
-            assert_eq!((word >> (8 * (slot % 4))) as u8, byte);
-        }
-    }
 }

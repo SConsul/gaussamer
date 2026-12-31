@@ -5,15 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_channel::oneshot;
+use gaussamer_render::{CompactBatch, CompactScene};
 use gaussamer_types::Gaussians;
 use gaussamer_viewer::{BenchSpec, IoTimings, SceneOp, SceneUpdate, run_app_with_options};
-use pspz::{DecompressedTier, TierPiece, TierSplitter};
+use pspz::{DecompressedTier, ProgHeader, TierPiece, TierSplitter};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{ReadableStreamDefaultReader, Response};
 use web_time::{Duration, Instant};
 
 use super::background::{TierJob, run};
+use super::compact;
 use super::{log, read_chunk};
 
 /// WebAssembly memory never shrinks, so the largest batch ever decoded sets the page's footprint.
@@ -59,7 +61,7 @@ fn ms_since(start: Instant) -> f64 {
 struct Feeder {
     fetch_start: Instant,
     has_started: bool,
-    num_points: usize,
+    header: Arc<ProgHeader>,
     scene_update: SceneUpdate,
     transform: glam::Mat4,
     viewer_paused: bool,
@@ -67,6 +69,7 @@ struct Feeder {
 
 impl Feeder {
     async fn feed_tiers(mut self, tiers: Vec<oneshot::Receiver<DecompressedTier>>) {
+        let compact_scene = self.compact_scene().await;
         for (index, tier) in tiers.into_iter().enumerate() {
             let tier = Arc::new(tier.await.unwrap());
             let count = tier.count();
@@ -76,12 +79,51 @@ impl Feeder {
                 while batches.len() < MAX_AHEAD
                     && let Some(start) = starts.next()
                 {
-                    batches.push_back(self.decode(Arc::clone(&tier), start));
+                    let batch = Batch {
+                        start,
+                        tier: Arc::clone(&tier),
+                        transform: self.transform,
+                    };
+                    batches.push_back(match &compact_scene {
+                        Some(scene) => {
+                            let sh_start = scene.sh_start(index);
+                            run(move || SceneOp::AppendCompact(batch.pack(sh_start)))
+                        }
+                        None => run(move || SceneOp::AppendTier(batch.decode())),
+                    });
                 }
                 let Some(batch) = batches.pop_front() else {
                     break;
                 };
-                self.push(batch.await.unwrap()).await;
+                let op = batch.await.unwrap();
+                if !self.has_started {
+                    self.has_started = true;
+                    log(&format!(
+                        "gaussamer-web: io.first_renderable_ms={:.1}",
+                        ms_since(self.fetch_start),
+                    ));
+                    let preview = Batch {
+                        start: 0,
+                        tier: Arc::clone(&tier),
+                        transform: self.transform,
+                    }
+                    .decode();
+                    self.push(match &compact_scene {
+                        Some(scene) => SceneOp::OpenCompact {
+                            scene: scene.clone(),
+                            preview,
+                        },
+                        None => SceneOp::ReplaceWithCapacity {
+                            gaussians: preview,
+                            capacity: self.header.num_points,
+                        },
+                    })
+                    .await;
+                    if compact_scene.is_none() {
+                        continue;
+                    }
+                }
+                self.push(op).await;
             }
             log(&format!(
                 "gaussamer-web: progressive.tier{index}_ms={:.1} tier_splats={count}",
@@ -94,39 +136,59 @@ impl Feeder {
         ));
     }
 
-    fn decode(&self, tier: Arc<DecompressedTier>, start: usize) -> oneshot::Receiver<Gaussians> {
-        let transform = self.transform;
-        run(move || {
-            let end = (start + BATCH_SPLATS).min(tier.count());
-            let mut gaussians = tier.decode_range(start, end);
-            if transform != glam::Mat4::IDENTITY {
-                gaussamer_io::apply_transform(&mut gaussians, &transform);
+    /// The scene in its compact form, if the file and the renderer support that.
+    async fn compact_scene(&self) -> Option<CompactScene> {
+        let max_binding_bytes = loop {
+            match self.scene_update.max_compact_binding_bytes() {
+                Some(bytes) => break bytes?,
+                None => sleep(POLL_MS).await,
             }
-            gaussians
-        })
+        };
+        if !self.header.has_columns() || !compact::is_rotation(&self.transform) {
+            return None;
+        }
+        let scene = compact::scene(&self.header);
+        (scene.max_binding_bytes() <= max_binding_bytes).then_some(scene)
     }
 
-    async fn push(&mut self, gaussians: Gaussians) {
+    async fn push(&mut self, op: SceneOp) {
         let max_wait = if self.viewer_paused {
             Duration::ZERO
         } else {
             MAX_WAIT
         };
         self.viewer_paused = !viewer_caught_up(&self.scene_update, max_wait).await;
-        let op = if self.has_started {
-            SceneOp::AppendTier(gaussians)
-        } else {
-            log(&format!(
-                "gaussamer-web: io.first_renderable_ms={:.1}",
-                ms_since(self.fetch_start),
-            ));
-            SceneOp::ReplaceWithCapacity {
-                gaussians,
-                capacity: self.num_points,
-            }
-        };
-        self.has_started = true;
         self.scene_update.push(op);
+    }
+}
+
+/// Up to [`BATCH_SPLATS`] splats of a tier.
+struct Batch {
+    start: usize,
+    tier: Arc<DecompressedTier>,
+    transform: glam::Mat4,
+}
+
+impl Batch {
+    fn end(&self) -> usize {
+        (self.start + BATCH_SPLATS).min(self.tier.count())
+    }
+
+    fn decode(&self) -> Gaussians {
+        let mut gaussians = self.tier.decode_range(self.start, self.end());
+        if self.transform != glam::Mat4::IDENTITY {
+            gaussamer_io::apply_transform(&mut gaussians, &self.transform);
+        }
+        gaussians
+    }
+
+    fn pack(&self, sh_start: usize) -> CompactBatch {
+        compact::pack(
+            &self.tier.columns(),
+            self.start..self.end(),
+            &self.transform,
+            sh_start,
+        )
     }
 }
 
@@ -227,7 +289,7 @@ pub(super) async fn launch(
                         let feeder = Feeder {
                             fetch_start,
                             has_started: false,
-                            num_points,
+                            header,
                             scene_update: pending_for_task.clone(),
                             transform,
                             viewer_paused: false,

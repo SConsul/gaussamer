@@ -723,6 +723,9 @@ async fn build_state(
     let renderer_start = Instant::now();
     let renderer = Renderer::from_device(device, queue, format);
     let renderer_init_ms = renderer_start.elapsed().as_secs_f64() * 1e3;
+    if let Some(scene_update) = pending_scene.as_ref() {
+        scene_update.set_max_compact_binding_bytes(renderer.max_compact_binding_bytes());
+    }
     let build_start = Instant::now();
     // Progressive (`SceneUpdate::with_capacity`) pre-sizes buffers for the
     // full splat count so later tiers append into the tail without a
@@ -1246,6 +1249,30 @@ fn replace_scene(state: &mut State, new_gaussians: Gaussians, start: Instant) {
     ));
 }
 
+/// Shows `resources` in place of the current scene.
+fn install_scene(state: &mut State, mut new_resources: SplatsResources, new_gaussians: Gaussians) {
+    new_resources.set_sh_rot_inv(state.sh_rot_inv);
+    new_resources.set_foveated_strength(state.foveated_strength);
+    if let Some(adaptive) = state.adaptive_lod.as_ref() {
+        new_resources.set_prefix_lod(adaptive.params(new_resources.count()));
+    }
+    #[cfg(target_arch = "wasm32")]
+    if state.adaptive_lod.is_none()
+        && let Some(params) = prefix_lod_from_query()
+    {
+        new_resources.set_prefix_lod(params);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if new_resources.uses_gpu_cull() {
+        new_resources.release_positions();
+    }
+    state.resources = new_resources;
+    state.gaussians = new_gaussians;
+    state.last_cull = None;
+    state.last_cull_importance = 0.0;
+    state.last_cull_view = None;
+}
+
 /// Time per frame for applying queued scene updates. The last one may overrun it.
 const SCENE_UPDATE_BUDGET: Duration = Duration::from_millis(4);
 
@@ -1303,33 +1330,28 @@ fn redraw(state: &mut State) {
                 gaussians: new_gaussians,
                 capacity,
             } => {
-                let mut new_resources = state
+                let new_resources = state
                     .renderer
                     .build_splats_resources_capacity(&new_gaussians, capacity);
-                new_resources.set_sh_rot_inv(state.sh_rot_inv);
-                new_resources.set_foveated_strength(state.foveated_strength);
-                if let Some(adaptive) = state.adaptive_lod.as_ref() {
-                    new_resources.set_prefix_lod(adaptive.params(new_resources.count()));
-                }
-                #[cfg(target_arch = "wasm32")]
-                if state.adaptive_lod.is_none()
-                    && let Some(params) = prefix_lod_from_query()
-                {
-                    new_resources.set_prefix_lod(params);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if new_resources.uses_gpu_cull() {
-                    new_resources.release_positions();
-                }
-                state.resources = new_resources;
-                state.gaussians = new_gaussians;
-                state.last_cull = None;
-                state.last_cull_importance = 0.0;
-                state.last_cull_view = None;
+                install_scene(state, new_resources, new_gaussians);
                 boot_log(&format!(
                     "scene_swap_ms={:.1} path=capacity capacity={capacity}",
                     t.elapsed().as_secs_f64() * 1e3,
                 ));
+            }
+            SceneOp::OpenCompact { scene, preview } => {
+                let resources = state.renderer.build_compact_resources(&scene);
+                install_scene(state, resources, preview);
+                boot_log(&format!(
+                    "scene_swap_ms={:.1} path=compact",
+                    t.elapsed().as_secs_f64() * 1e3,
+                ));
+            }
+            SceneOp::AppendCompact(batch) => {
+                state.renderer.append_compact(&mut state.resources, &batch);
+                state.last_cull = None;
+                state.last_cull_importance = 0.0;
+                state.last_cull_view = None;
             }
             SceneOp::Replace(new_gaussians) => replace_scene(state, new_gaussians, t),
         }

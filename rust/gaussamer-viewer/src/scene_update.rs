@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "wgpu")]
+use gaussamer_render::{CompactBatch, CompactScene};
 use gaussamer_types::Gaussians;
 
 /// A queued scene refinement applied by the viewer's redraw.
@@ -20,6 +22,16 @@ pub enum SceneOp {
         gaussians: Gaussians,
         capacity: usize,
     },
+    /// Replace the whole scene by an empty one of known size, for [`SceneOp::AppendCompact`].
+    #[cfg(feature = "wgpu")]
+    OpenCompact {
+        scene: CompactScene,
+        /// The first splats, for what the viewer computes on the CPU.
+        preview: Gaussians,
+    },
+    /// Append splats to the scene of the last [`SceneOp::OpenCompact`].
+    #[cfg(feature = "wgpu")]
+    AppendCompact(CompactBatch),
     /// Append a progressive tier's splats to the tail of capacity-built
     /// resources — cheap incremental GPU upload, no rebuild.
     AppendTier(Gaussians),
@@ -42,6 +54,7 @@ pub struct SceneUpdate {
     /// build incrementally (progressive). `None` → build sized to the
     /// initial scene (the eager / NGSP-swap path).
     capacity: Option<usize>,
+    max_compact_binding_bytes: Arc<OnceLock<Option<u64>>>,
 }
 
 impl SceneUpdate {
@@ -55,11 +68,22 @@ impl SceneUpdate {
         Self {
             inner: Arc::new(Mutex::new(VecDeque::new())),
             capacity: Some(capacity),
+            max_compact_binding_bytes: Arc::default(),
         }
     }
 
     pub const fn capacity(&self) -> Option<usize> {
         self.capacity
+    }
+
+    /// Result of `Renderer::max_compact_binding_bytes`, or `None` before there is a renderer.
+    pub fn max_compact_binding_bytes(&self) -> Option<Option<u64>> {
+        self.max_compact_binding_bytes.get().copied()
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn set_max_compact_binding_bytes(&self, bytes: Option<u64>) {
+        self.max_compact_binding_bytes.set(bytes).unwrap();
     }
 
     /// Enqueue an op for the viewer to apply on a later frame, in push order.
