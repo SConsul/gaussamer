@@ -267,3 +267,40 @@ impl Renderer {
         resources.extend_bbox(positions, first, capacity);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiers_do_not_overlap() {
+        let tiers =
+            [(10, false), (1_000, true), (3, false)].map(|(count, has_codebook)| CompactTier {
+                count,
+                has_codebook,
+            });
+        let scene = CompactScene::new(ShDegree::new(3), &tiers);
+        let directory = 1 + 2 * tiers.len();
+        assert_eq!(scene.sh_start(0), directory);
+        assert_eq!(scene.sh_start(1), directory + 10 * SH_ROW_WORDS);
+        assert_eq!(scene.sh_start(2), scene.sh_start(1) + CODEBOOK_WORDS);
+        assert_eq!(scene.sh_words, scene.sh_start(2) + 3 * SH_ROW_WORDS);
+        assert_eq!(scene.count, 1_013);
+        let is_codebook = |tier: usize| scene.sh_directory[2 + 2 * tier] & CODEBOOK_BIT != 0;
+        assert_eq!([0, 1, 2].map(is_codebook), [false, true, false]);
+    }
+
+    #[test]
+    fn scenes_without_sh_store_only_the_directory() {
+        let tiers = [CompactTier {
+            count: 5,
+            has_codebook: false,
+        }];
+        let scene = CompactScene::new(ShDegree::new(0), &tiers);
+        assert_eq!(scene.sh_words, 3);
+        assert_eq!(
+            scene.max_binding_bytes(),
+            5 * size_of::<CompactSplat>() as u64
+        );
+    }
+}
