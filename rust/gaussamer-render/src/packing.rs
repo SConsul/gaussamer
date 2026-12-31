@@ -158,6 +158,8 @@ pub(crate) fn depth_key_range(view: Mat4, bbox: &Bbox) -> (f32, f32) {
 /// Number of `u32` words a single splat's SH-3 rest occupies once packed as
 /// f16 pairs: 45 coefficients → 23 words (the 46th f16 slot is unused).
 pub(crate) const SH_REST_PAIRS_PER_SPLAT: usize = 23;
+/// Coefficients of one colour channel in the layout the shaders read.
+const SH_REST_PER_CHANNEL: usize = 15;
 
 /// Pack the SH-rest coefficients as half-precision pairs, two f16 per `u32`.
 ///
@@ -166,6 +168,9 @@ pub(crate) const SH_REST_PAIRS_PER_SPLAT: usize = 23;
 /// width directly halves that read. SH coefficients live in a small range
 /// (≈[-1, 1]); f16's ~3 significant digits are well inside the existing
 /// 8-bit-on-the-wire quantisation, so this is visually lossless.
+///
+/// Channels sit at the same offsets for every degree, so that the shaders need
+/// only one layout. Lower degrees leave the end of each channel zero.
 ///
 /// At SH-0 the VS never reads `sh_rest`, but the binding still needs a
 /// non-empty backing buffer — return a one-word stub.
@@ -179,20 +184,23 @@ pub(crate) fn pack_sh_rest_f16(
     if rest_per == 0 {
         return vec![0u32];
     }
-    assert_eq!(rest_per, 45, "only SH-0 and SH-3 corpora are supported");
     assert_eq!(sh_rest.len(), count * rest_per);
+    let per_channel = rest_per / 3;
+    let sources: [Option<usize>; 2 * SH_REST_PAIRS_PER_SPLAT] = std::array::from_fn(|slot| {
+        let (channel, i) = (slot / SH_REST_PER_CHANNEL, slot % SH_REST_PER_CHANNEL);
+        (channel < 3 && i < per_channel).then_some(channel * per_channel + i)
+    });
     sh_rest
         .par_chunks_exact(rest_per)
         .flat_map_iter(|coeffs| {
-            (0..SH_REST_PAIRS_PER_SPLAT).map(move |w| {
-                let lo = half::f16::from_f32(coeffs[2 * w]).to_bits() as u32;
-                // The final word's high half (coefficient 45) has no source;
-                // pad it with zero.
-                let hi = coeffs
-                    .get(2 * w + 1)
-                    .map_or(0, |&c| half::f16::from_f32(c).to_bits() as u32);
-                lo | (hi << 16)
-            })
+            let half_bits = move |source: Option<usize>| {
+                source.map_or(0, |i| half::f16::from_f32(coeffs[i]).to_bits() as u32)
+            };
+            (0..SH_REST_PAIRS_PER_SPLAT)
+                .map(move |w| half_bits(sources[2 * w]) | (half_bits(sources[2 * w + 1]) << 16))
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;
