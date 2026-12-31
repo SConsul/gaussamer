@@ -349,7 +349,7 @@ async fn launch_streaming(
         .take_partial()
         .expect("decoder past FIRST RENDERABLE but no partial");
     let num_points = partial.num_points;
-    let sh_degree_full = gaussamer_types::ShDegree::new(3);
+    let sh_degree_full = partial.sh_degree;
     // The coarse frame already shows these (rotations identity until
     // swap 1). Cloned into swap 1; moved into swap 2.
     let (opacity, positions, scale, sh_dc) = (
