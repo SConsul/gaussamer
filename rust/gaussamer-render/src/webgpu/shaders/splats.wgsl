@@ -37,11 +37,8 @@ struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     // Position in the quad in standard deviations along the ellipse axes.
     @location(0) sigmas: vec2<f32>,
-    // (color.rg, (color.b, opacity)) as f16 pairs, then alpha_floor as f32 bits:
-    // the Gaussian's value at the quad's edge, exp(-k²/2). The FS subtracts it
-    // so alpha tapers to *exactly* zero there. A step at the edge is what made
-    // the sutro_tower antenna lattice jaggy.
-    @location(1) @interpolate(flat) shading: vec3<u32>,
+    // (color.rg, (color.b, opacity)) as f16 pairs.
+    @location(1) @interpolate(flat) shading: vec2<u32>,
 };
 
 // Joint size·opacity importance-cull floor at a 720p reference height, scaled
@@ -90,7 +87,7 @@ fn degenerate() -> VsOut {
     var out: VsOut;
     out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     out.sigmas = vec2<f32>(0.0);
-    out.shading = vec3<u32>(0u);
+    out.shading = vec2<u32>(0u);
     return out;
 }
 
@@ -243,23 +240,21 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     );
     out.sigmas = qv * k;
     let color = eval_sh(view_dir, g, g_idx, sh_degree_lod);
-    out.shading = vec3<u32>(
-        pack2x16float(color.rg),
-        pack2x16float(vec2<f32>(color.b, opacity)),
-        bitcast<u32>(exp(-0.5 * k * k)),
-    );
+    out.shading = vec2<u32>(pack2x16float(color.rg), pack2x16float(vec2<f32>(color.b, opacity)));
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let alpha_floor = bitcast<f32>(in.shading.z);
+    let blue_opacity = unpack2x16float(in.shading.y);
+    // The Gaussian's value at the edge of the quad, exp(-k²/2). Subtracting it tapers alpha to
+    // zero there: a step made the sutro_tower antenna lattice jaggy.
+    let alpha_floor = clamp(1.0 / (255.0 * blue_opacity.y), exp(-4.5), 1.0);
     let gaussian = exp(-0.5 * dot(in.sigmas, in.sigmas));
     let alpha_unscaled = max(gaussian - alpha_floor, 0.0) / max(1.0 - alpha_floor, 1e-6);
     if alpha_unscaled <= 0.0 {
         discard;
     }
-    let blue_opacity = unpack2x16float(in.shading.y);
     let alpha = blue_opacity.y * alpha_unscaled;
     return vec4<f32>(vec3<f32>(unpack2x16float(in.shading.x), blue_opacity.x) * alpha, alpha);
 }
