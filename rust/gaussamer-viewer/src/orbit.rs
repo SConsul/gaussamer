@@ -124,7 +124,9 @@ impl Orbit {
         Self {
             far: diag * 100.0,
             fov_y,
-            near: diag * 0.01,
+            // The planes only cull, so this can be small: cameras inside a capture
+            // have splats right in front of them.
+            near: diag * 0.001,
             pitch,
             radius,
             roll,
