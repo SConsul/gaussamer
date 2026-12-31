@@ -8,10 +8,13 @@ use wgpu::util::DeviceExt;
 pub use wgpu::Color;
 
 pub use self::prefix_lod::PrefixLodParams;
+#[cfg(target_arch = "wasm32")]
 use self::upload::write_in_pieces;
 use crate::camera::{Bbox, Camera};
+#[cfg(target_arch = "wasm32")]
+use crate::packing::{GaussianGpu, SH_REST_U8_WORDS_PER_SPLAT, pack_sh_rest_u8};
 use crate::packing::{
-    GaussianGpu, SH_REST_PAIRS_PER_SPLAT, SplatsCameraUbo, build_per_splat_arrays, depth_key_range,
+    SH_REST_PAIRS_PER_SPLAT, SplatsCameraUbo, build_per_splat_arrays, depth_key_range,
     pack_sh_rest_f16,
 };
 
@@ -22,6 +25,7 @@ mod lod;
 #[cfg(not(target_arch = "wasm32"))]
 mod occlusion;
 mod prefix_lod;
+#[cfg(target_arch = "wasm32")]
 mod upload;
 // GPU radix sort: `gaussamer_gpu_sort`, written in-tree, used on every target.
 // It stays out of the inter-workgroup decoupled-lookback trap that hangs
@@ -192,11 +196,16 @@ pub struct SplatsResources {
     /// Arc-wrapped so [`start_async_cull`] can hand a cheap reference to
     /// rayon workers.
     positions: Arc<Vec<Vec3>>,
+    /// The few positions that `robust_bbox` depends on, so that the CPU need not keep them all.
+    #[cfg(target_arch = "wasm32")]
+    bbox_sample: Vec<Vec3>,
     /// Robust (2nd/98th-percentile) scene bbox, kept for per-frame depth-key
     /// normalization. Trimming outliers concentrates the 16-bit depth-key
     /// resolution on the geometry the camera actually orbits.
     robust_bbox: Bbox,
     sh_degree: u8,
+    /// `sh_rest_buf` is in the layout of `pack_sh_rest_u8`, not `pack_sh_rest_f16`.
+    sh_rest_8bit: bool,
     sh_rest_buf: wgpu::Buffer,
     /// Inverse of the scene rotation that was baked into positions+rotations
     /// at load time. The VS multiplies `view_dir` by this before SH evaluation
@@ -344,6 +353,12 @@ impl SplatsResources {
 
     pub const fn count(&self) -> u32 {
         self.count
+    }
+
+    /// Number of splats the GPU buffers have room for.
+    #[cfg(target_arch = "wasm32")]
+    fn capacity(&self) -> usize {
+        self.pos_buf.size() as usize / std::mem::size_of::<[f32; 3]>()
     }
 
     /// `true` when this scene culls + sorts entirely on the GPU, so the
@@ -825,6 +840,7 @@ impl Renderer {
             ));
         }
         resources.sh_degree = sh_degree.get();
+        resources.sh_rest_8bit = false;
     }
 
     /// Build GPU buffers + the CPU-side state needed for per-frame sort/cull.
@@ -867,7 +883,7 @@ impl Renderer {
         // The GPU cull+sort path is used when the sorter is present and (on
         // wasm) the scene's storage bindings fit the device limits; otherwise
         // we fall back to the CPU cull + upload into `sort_buf`.
-        let gpu_ok = gpu_cull_fits_limits(&self.device, count as u32);
+        let gpu_ok = gpu_cull_fits_limits(&self.device, count as u32, SH_REST_PAIRS_PER_SPLAT);
         let gpu_sort_stuff = self
             .gpu_sorter
             .as_ref()
@@ -1037,10 +1053,13 @@ impl Renderer {
             pos_buf,
             positions: Arc::new(gaussians.positions.clone()),
             prefix_lod: prefix_lod::PrefixLodParams::platform_default(),
+            #[cfg(target_arch = "wasm32")]
+            bbox_sample: Vec::new(),
             robust_bbox: Bbox::from_positions_robust(&gaussians.positions),
             #[cfg(target_arch = "wasm32")]
             wasm_prepass,
             sh_degree: gaussians.sh_degree.get(),
+            sh_rest_8bit: false,
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
             sort_buf,
@@ -1144,11 +1163,11 @@ impl Renderer {
 
         let sh_rest_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splats.sh_rest.capacity"),
-            size: (capacity * SH_REST_PAIRS_PER_SPLAT * 4) as u64,
+            size: (capacity * SH_REST_U8_WORDS_PER_SPLAT * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let sh_rest_packed = pack_sh_rest_f16(&first.sh_rest, n0, first.sh_degree);
+        let sh_rest_packed = pack_sh_rest_u8(&first.sh_rest, first.sh_degree);
         write_in_pieces(
             &self.queue,
             &sh_rest_buf,
@@ -1165,7 +1184,8 @@ impl Renderer {
 
         // Buffers are pre-sized to the full capacity, so the limits check uses
         // `capacity` (not `n0`): a later tier can't grow past it.
-        let gpu_ok = gpu_cull_fits_limits(&self.device, capacity as u32);
+        let gpu_ok =
+            gpu_cull_fits_limits(&self.device, capacity as u32, SH_REST_U8_WORDS_PER_SPLAT);
         let gpu_sort_stuff = self
             .gpu_sorter
             .as_ref()
@@ -1229,10 +1249,16 @@ impl Renderer {
             .as_ref()
             .map(|sb| self.build_wasm_prepass(&ubo, &gbuf, &pos_buf, sb, &sh_rest_buf, capacity));
 
-        let mut positions = Vec::with_capacity(capacity);
-        positions.extend_from_slice(&first.positions);
-        let robust_bbox = Bbox::from_positions_robust(&positions);
+        let bbox_sample: Vec<Vec3> = sample_for_bbox(&first.positions, 0, capacity).collect();
+        let robust_bbox = Bbox::from_positions_robust(&bbox_sample);
+        // Only the CPU cull reads the full copies.
+        let (positions, cpu_cull_proxy) = if gpu_cull_stuff.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            (first.positions.clone(), cpu_cull_proxy)
+        };
         SplatsResources {
+            bbox_sample,
             bind_group,
             count: n0 as u32,
             cpu_cull_proxy: Arc::new(cpu_cull_proxy),
@@ -1246,6 +1272,7 @@ impl Renderer {
             robust_bbox,
             wasm_prepass,
             sh_degree: first.sh_degree.get(),
+            sh_rest_8bit: true,
             sh_rest_buf,
             sh_rot_inv: Mat4::IDENTITY,
             sort_buf,
@@ -1259,6 +1286,7 @@ impl Renderer {
     /// depth-sort iterates. No bind-group rebuild, no re-pack of loaded
     /// splats. The caller guarantees the running total stays within the
     /// `capacity` the buffers were sized for.
+    #[cfg(target_arch = "wasm32")]
     pub fn append_tier(&self, resources: &mut SplatsResources, tier: &Gaussians) {
         let offset = resources.count as usize;
         let (gpu_data, cull_proxy) = build_per_splat_arrays(tier);
@@ -1274,11 +1302,11 @@ impl Renderer {
             offset * std::mem::size_of::<[f32; 3]>(),
             bytemuck::cast_slice(&flatten_positions(&tier.positions)),
         );
-        let packed = pack_sh_rest_f16(&tier.sh_rest, tier.count(), tier.sh_degree);
+        let packed = pack_sh_rest_u8(&tier.sh_rest, tier.sh_degree);
         write_in_pieces(
             &self.queue,
             &resources.sh_rest_buf,
-            offset * SH_REST_PAIRS_PER_SPLAT * 4,
+            offset * SH_REST_U8_WORDS_PER_SPLAT * 4,
             bytemuck::cast_slice(&packed),
         );
         // The GPU cull reads the appended tier straight from `cull_proxy_buf`
@@ -1301,12 +1329,26 @@ impl Renderer {
             self.queue
                 .write_buffer(&cull_stuff.params_buf, 0, bytemuck::bytes_of(&params));
         }
-        Arc::make_mut(&mut resources.positions).extend_from_slice(&tier.positions);
-        Arc::make_mut(&mut resources.cpu_cull_proxy).extend_from_slice(&cull_proxy);
+        if !resources.uses_gpu_cull() {
+            Arc::make_mut(&mut resources.positions).extend_from_slice(&tier.positions);
+            Arc::make_mut(&mut resources.cpu_cull_proxy).extend_from_slice(&cull_proxy);
+        }
         resources.count += tier.count() as u32;
         // Widen the depth-key range to cover the newly appended tier so its
         // splats don't all clamp to one 16-bit bucket.
-        resources.robust_bbox = Bbox::from_positions_robust(&resources.positions);
+        resources.bbox_sample.extend(sample_for_bbox(
+            &tier.positions,
+            offset,
+            resources.capacity(),
+        ));
+        resources.robust_bbox = Bbox::from_positions_robust(&resources.bbox_sample);
+    }
+
+    /// Progressive incremental upload is a web path; see
+    /// [`Self::build_splats_resources_capacity`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn append_tier(&self, _resources: &mut SplatsResources, _tier: &Gaussians) {
+        unimplemented!()
     }
 
     /// Native fallback: progressive incremental upload is a wasm/web path
@@ -1500,7 +1542,8 @@ impl Renderer {
             resources.foveated_strength,
             depth_min,
             depth_inv_range,
-        );
+        )
+        .with_sh_rest_8bit(resources.sh_rest_8bit);
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
         if let Some((keys, values)) = gpu_keys_values.as_ref() {
@@ -2043,7 +2086,8 @@ impl Renderer {
             resources.foveated_strength,
             depth_min,
             depth_inv_range,
-        );
+        )
+        .with_sh_rest_8bit(resources.sh_rest_8bit);
         self.queue
             .write_buffer(&resources.ubo, 0, bytemuck::bytes_of(&camera_ubo));
         // The GPU-cull path has no `sort_buf`; this diagnostic frame does its
@@ -3105,10 +3149,10 @@ fn gpu_cull_bind_group(
 // The native body is trivially const-eligible; the wasm body isn't. `allow`
 // (not `expect`) so the wasm build doesn't see an unfulfilled expectation.
 #[allow(clippy::missing_const_for_fn)]
-fn gpu_cull_fits_limits(device: &wgpu::Device, count: u32) -> bool {
+fn gpu_cull_fits_limits(device: &wgpu::Device, count: u32, sh_rest_words: usize) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (device, count);
+        let _ = (device, count, sh_rest_words);
         true
     }
     #[cfg(target_arch = "wasm32")]
@@ -3119,7 +3163,7 @@ fn gpu_cull_fits_limits(device: &wgpu::Device, count: u32) -> bool {
         let cap = (count.div_ceil(gaussamer_gpu_sort::BLOCK_KEYS).max(1)
             * gaussamer_gpu_sort::BLOCK_KEYS) as u64;
         let largest = (n * std::mem::size_of::<GaussianGpu>() as u64)
-            .max(n * SH_REST_PAIRS_PER_SPLAT as u64 * 4)
+            .max(n * sh_rest_words as u64 * 4)
             .max(n * 12)
             .max(cap * 4);
         if largest > limit {
@@ -4267,6 +4311,19 @@ fn build_lod_stuff(
 
 /// Flatten world positions to the split positions buffer layout: 3 contiguous
 /// f32 per splat (12 B/splat), read in WGSL as `array<f32>` via `pos_at`.
+/// The positions that [`Bbox::from_positions_robust`] would look at in the complete scene of
+/// `capacity` splats, out of a part of it that starts at splat `offset`.
+#[cfg(target_arch = "wasm32")]
+fn sample_for_bbox(
+    positions: &[Vec3],
+    offset: usize,
+    capacity: usize,
+) -> impl Iterator<Item = Vec3> {
+    let step = Bbox::robust_sample_step(capacity);
+    let first = offset.next_multiple_of(step) - offset;
+    positions.iter().skip(first).step_by(step).copied()
+}
+
 fn flatten_positions(positions: &[Vec3]) -> Vec<[f32; 3]> {
     positions.iter().map(|p| p.to_array()).collect()
 }
