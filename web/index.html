@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>gaussamer</title>
+  <link rel="modulepreload" href="./pkg/gaussamer_web.js">
+  <link rel="preload" href="./pkg/gaussamer_web_bg.wasm" as="fetch" type="application/wasm" crossorigin>
   <style>
     html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; color: #ddd; font: 13px/1.4 system-ui, -apple-system, sans-serif; }
     canvas#gaussamer-canvas { display: block; width: 100vw; height: 100dvh; outline: none; touch-action: none; }

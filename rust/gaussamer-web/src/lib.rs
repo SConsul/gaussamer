@@ -93,6 +93,14 @@ pub async fn start() -> Result<(), JsValue> {
         return Ok(());
     };
 
+    let scene_url = scene_url_from_query(&win).unwrap_or_else(|| "scene.ply".to_string());
+    let sidecar_url = format!("{scene_url}.transform.txt");
+    let start = Instant::now();
+    // Requested before the pool starts, so that the bytes arrive meanwhile.
+    log(&format!("gaussamer-web: fetching {scene_url}"));
+    let sidecar_fetch = win.fetch_with_str(&sidecar_url);
+    let scene_fetch = win.fetch_with_str(&scene_url);
+
     // Spin up the rayon pool BEFORE any rayon work (parse + per-frame cull
     // + per-frame sort are all parallelized through it). Workers are spawned
     // as ES modules; they share the wasm linear memory via SharedArrayBuffer,
@@ -151,14 +159,9 @@ pub async fn start() -> Result<(), JsValue> {
         );
     }
 
-    let scene_url = scene_url_from_query(&win).unwrap_or_else(|| "scene.ply".to_string());
-    let start = Instant::now();
-
-    // Fetch the sidecar first — it's a few hundred bytes, and the
-    // transform + camera pose it carries are needed before we can
+    // The transform + camera pose in the sidecar are needed before we can
     // launch the viewer.
-    let sidecar_url = format!("{scene_url}.transform.txt");
-    let (transform, camera_pose) = match fetch_sidecar(&win, &sidecar_url).await {
+    let (transform, camera_pose) = match read_sidecar(sidecar_fetch).await {
         Some(pose) => {
             log(&format!(
                 "gaussamer-web: io.sidecar={sidecar_url} transform={}, camera={:?}",
@@ -179,9 +182,8 @@ pub async fn start() -> Result<(), JsValue> {
         }
     };
 
-    log(&format!("gaussamer-web: fetching {scene_url}"));
-    let fetch_start = Instant::now();
-    let resp_value = JsFuture::from(win.fetch_with_str(&scene_url)).await?;
+    let fetch_start = start;
+    let resp_value = JsFuture::from(scene_fetch).await?;
     let resp: Response = resp_value.dyn_into()?;
     if !resp.ok() {
         return Err(JsValue::from_str(&format!(
@@ -661,11 +663,11 @@ fn log_event(ev: DecodeEvent, fetch_start: Instant) {
     }
 }
 
-/// Fetch and parse the sidecar at `url`. Returns `None` on any failure
+/// Read and parse the sidecar that `fetch` requested. Returns `None` on any failure
 /// (404, network error, parse failure) — callers fall through to the
 /// identity transform + default camera pose.
-async fn fetch_sidecar(win: &web_sys::Window, url: &str) -> Option<gaussamer_io::ScenePose> {
-    let resp_value = JsFuture::from(win.fetch_with_str(url)).await.ok()?;
+async fn read_sidecar(fetch: js_sys::Promise) -> Option<gaussamer_io::ScenePose> {
+    let resp_value = JsFuture::from(fetch).await.ok()?;
     let resp: Response = resp_value.dyn_into().ok()?;
     if !resp.ok() {
         return None;
