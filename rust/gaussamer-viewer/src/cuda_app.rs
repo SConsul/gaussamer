@@ -81,6 +81,10 @@ impl App {
                 gaussians
             }
             SceneOp::Replace(gaussians) => gaussians,
+            #[cfg(feature = "wgpu")]
+            SceneOp::AppendCompact(_) | SceneOp::OpenCompact { .. } => {
+                unimplemented!("progressive loading is for the browser")
+            }
             SceneOp::AppendTier(_) | SceneOp::ReplaceWithCapacity { .. } => {
                 unimplemented!("progressive loading is for the browser")
             }
