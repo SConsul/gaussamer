@@ -22,7 +22,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SConsul/gaussamer"
 rust-version = "1.101"
-version = "0.4.0"
+version = "0.4.2"
 
 [workspace.lints.clippy]
 missing_const_for_fn = "warn"
@@ -54,10 +54,10 @@ futures-channel = { version = "0.3", default-features = false, features = [
   "std",
 ] }
 glam = { version = "0.34", features = ["bytemuck"] }
-gaussamer = { path = "gaussamer-viewer", version = "0.4.1" }
-gaussamer-gpu-sort = { path = "gaussamer-gpu-sort", version = "0.4.0" }
-gaussamer-io = { path = "gaussamer-io", version = "0.4.0" }
-gaussamer-render = { path = "gaussamer-render", version = "0.4.0", default-features = false }
+gaussamer = { path = "gaussamer-viewer", version = "0.4.2" }
+gaussamer-gpu-sort = { path = "gaussamer-gpu-sort", version = "0.4.2" }
+gaussamer-io = { path = "gaussamer-io", version = "0.4.2" }
+gaussamer-render = { path = "gaussamer-render", version = "0.4.2", default-features = false }
 gaussamer-types = { path = "gaussamer-types", version = "0.3.1" }
 half = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
