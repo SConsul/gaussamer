@@ -154,9 +154,12 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     }
 
     let mid = 0.5 * (a + c);
-    let disc = sqrt(max(mid * mid - det, 0.0));
+    // None of these subtract nearly equal numbers. The FS shades along the axes, so rounding
+    // errors in them would bend long splats.
+    let half_diff = 0.5 * (a - c);
+    let disc = length(vec2<f32>(half_diff, b));
     let lambda1 = mid + disc;
-    let lambda2 = max(mid - disc, 0.0);
+    let lambda2 = det / lambda1;
     // Opacity-adaptive oriented quad. An axis-aligned square sized by the major
     // axis wastes fragment area ∝ sqrt(λ1/λ2) on elongated splats — most of the
     // quad sits outside the ellipse and gets discarded. Sizing a rectangle to
@@ -173,12 +176,15 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let k = min(3.0, sqrt(max(2.0 * log(255.0 * opacity), 0.0)));
     let r1 = k * sqrt(lambda1);
     let r2 = k * sqrt(lambda2);
-    // Major-axis eigenvector of [[a,b],[b,c]]. `vec2(b, λ1 − a)` is degenerate
-    // when b ≈ 0 (already axis-aligned); fall back to the axis of the larger
-    // diagonal entry. e2 is perpendicular.
-    var e1 = vec2<f32>(b, lambda1 - a);
+    // Major-axis eigenvector of [[a,b],[b,c]]; any direction will do for a circle.
+    // e2 is perpendicular.
+    var e1 = select(
+        vec2<f32>(b, disc - half_diff),
+        vec2<f32>(half_diff + disc, b),
+        half_diff >= 0.0,
+    );
     if dot(e1, e1) < 1e-12 {
-        e1 = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), a >= c);
+        e1 = vec2<f32>(1.0, 0.0);
     }
     e1 = normalize(e1);
     let e2 = vec2<f32>(-e1.y, e1.x);

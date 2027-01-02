@@ -4436,7 +4436,52 @@ fn flatten_positions(positions: &[Vec3]) -> Vec<[f32; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalized_depth_key;
+    use gaussamer_types::{Gaussians, ShDegree};
+    use glam::Vec3;
+
+    use super::{Camera, Renderer, normalized_depth_key};
+
+    const SIZE: (u32, u32) = (640, 360);
+
+    fn render_needle(renderer: &Renderer, distance: f32, roll: f32) -> Vec<u8> {
+        // The second splat is invisible, and there because a scene needs some depth.
+        let needle = Gaussians::new(
+            vec![10.0, -20.0],
+            vec![Vec3::ZERO, Vec3::NEG_Z],
+            vec![[1.0, 0.0, 0.0, 0.0]; 2],
+            vec![Vec3::new(1.0, 0.002, 0.002).map(f32::ln); 2],
+            vec![Vec3::ONE; 2],
+            ShDegree::new(0),
+            Vec::new(),
+        );
+        let camera = Camera::look_at(
+            Vec3::new(0.0, 0.0, distance),
+            Vec3::ZERO,
+            Vec3::new(roll, 1.0, 0.0),
+            1.0,
+            SIZE.0 as f32 / SIZE.1 as f32,
+            0.01,
+            100.0,
+        );
+        let texture = renderer.make_output_texture(SIZE.0, SIZE.1);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let resources = renderer.build_splats_resources(&needle);
+        renderer.render_splats_to_view(&view, &resources, &camera, SIZE);
+        renderer.read_back_texture(SIZE.0, SIZE.1, &texture)
+    }
+
+    #[test]
+    fn long_splats_stay_straight_when_almost_level() {
+        let renderer = Renderer::new();
+        for distance in (0..8).map(|i| 1.5 + 0.13 * i as f32) {
+            let level = render_needle(&renderer, distance, 0.0);
+            for roll in [1e-6, 1e-5] {
+                let rolled = render_needle(&renderer, distance, roll);
+                let max = level.iter().zip(&rolled).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(max.unwrap() <= 3, "{distance} {roll} {max:?}");
+            }
+        }
+    }
 
     #[test]
     fn depth_keys_order_splats_outside_the_robust_range() {
